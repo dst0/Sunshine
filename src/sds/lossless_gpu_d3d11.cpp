@@ -598,6 +598,7 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
           std::memcpy(ms.pData, curr_cpu_.data(), frame_bytes);
           ctx_->Unmap(curr_upload_.Get(), 0);
         }
+        const auto copy_rect_count = static_cast<std::uint32_t>(std::min<std::size_t>(copy_rects.size(), MAX_COPY_RECTS));
         {
           D3D11_MAPPED_SUBRESOURCE ms {};
           if (FAILED(ctx_->Map(cb_params_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -610,7 +611,7 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
           p->tiles_x = static_cast<std::uint32_t>(tiles_x);
           p->tiles_y = static_cast<std::uint32_t>(tiles_y);
           p->is_keyframe = is_keyframe ? 1u : 0u;
-          p->copy_rect_count = static_cast<std::uint32_t>(std::min<std::size_t>(copy_rects.size(), MAX_COPY_RECTS));
+          p->copy_rect_count = copy_rect_count;
           for (std::uint32_t i = 0; i < p->copy_rect_count; ++i) {
             p->copy_rects[i].src_x = copy_rects[i].src_x;
             p->copy_rects[i].src_y = copy_rects[i].src_y;
@@ -623,7 +624,7 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
         }
 
         ctx_->CSSetConstantBuffers(0, 1, cb_params_.GetAddressOf());
-        const bool use_copy_rects = (!is_keyframe && p->copy_rect_count > 0u);
+        const bool use_copy_rects = (!is_keyframe && copy_rect_count > 0u);
         if (use_copy_rects) {
           ID3D11ShaderResourceView *srvs[2] = {curr_srv_.Get(), prev_srv_.Get()};
           ID3D11UnorderedAccessView *uavs[1] = {pred_uav_.Get()};
