@@ -1731,3 +1731,26 @@ TEST_F(SdsLazyOfferModuleTest, ClientOfferStagingSharesTheDropBudgetUntilRelease
   ASSERT_EQ(call(clipboard_offer_cancel, std::move(cancel)).status, 200);
   EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("more.bin", 1))).status, 201) << "cancelling released the reservation";
 }
+
+TEST_F(SdsLazyOfferModuleTest, OnlyThePublisherCanCancelAClipboardOffer) {
+  using enum sds::op_e;
+  publish_and_start("offer_owner", 1000);
+
+  auto foreign_cancel = req(CERT_B);
+  foreign_cancel.id = "offer_owner";
+  const auto refused = call(clipboard_offer_cancel, std::move(foreign_cancel));
+  EXPECT_EQ(refused.status, 404);
+  EXPECT_EQ(refused.error, "not_found");
+  auto still_open = req(CERT_A);
+  still_open.id = "offer_owner";
+  still_open.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(still_open)).status, 200) << "the offer survived another client's cancel";
+
+  auto own_cancel = req(CERT_A);
+  own_cancel.id = "offer_owner";
+  EXPECT_EQ(call(clipboard_offer_cancel, std::move(own_cancel)).status, 200);
+  auto gone = req(CERT_A);
+  gone.id = "offer_owner";
+  gone.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(gone)).status, 404);
+}

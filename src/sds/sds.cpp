@@ -2215,9 +2215,21 @@ namespace sds {
               }
 
               if (op == op_e::clipboard_offer_cancel) {
+                {
+                  std::lock_guard lock {offer->mutex};
+                  if (!offer->from_client || offer->cert != cert) {
+                    // Only the client that published an offer may withdraw it.
+                    respond(reply_t::failure(404, "not_found", "unknown offer"));
+                    return;
+                  }
+                }
                 retire_offer_object(offer);
-                std::lock_guard lock {lazy_mutex_};
-                lazy_offers_.erase(offer_id);
+                {
+                  std::lock_guard lock {lazy_mutex_};
+                  if (const auto it = lazy_offers_.find(offer_id); it != lazy_offers_.end() && it->second == offer) {
+                    lazy_offers_.erase(it);
+                  }
+                }
                 respond(reply_t::success(200, nlohmann::json {{"cancelled", true}}));
                 return;
               }
