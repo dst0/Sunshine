@@ -598,6 +598,7 @@ namespace stream {
     sds::mic::session_handle_t mic;  ///< Running microphone passthrough, stopped with the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
     bool tile_refinement = false;  ///< Adaptive dirty-tile lossless refinement negotiated on launch/resume.
+    int tile_refinement_threshold = 10;  ///< Negotiated 4:2:0 chroma error threshold (`0..32`).
     bool lossless_mode = false;  ///< Dedicated bit-exact SDLL v1 lossless video mode.
     std::uint8_t lossless_hash_algo = 1;  ///< Lossless hash algorithm (0=none, 1=crc32c, 2=blake3).
     std::string lossless_encoder_pref = "auto";  ///< Lossless host encoder preference.
@@ -2356,6 +2357,10 @@ namespace stream {
       return session.tile_refinement;
     }
 
+    int tile_refinement_threshold(session_t &session) {
+      return session.tile_refinement_threshold;
+    }
+
     bool lossless_enabled(session_t &session) {
       return session.lossless_mode;
     }
@@ -2524,6 +2529,7 @@ namespace stream {
       session->client_cert = launch_session.client_cert;
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
       session->tile_refinement = launch_session.tile_refinement;
+      session->tile_refinement_threshold = launch_session.tile_refinement_threshold;
       session->lossless_mode = launch_session.lossless_mode;
       session->lossless_hash_algo = launch_session.lossless_hash_algo;
       session->lossless_encoder_pref = launch_session.lossless_encoder_pref;

@@ -480,6 +480,9 @@ namespace sds {
         if (!deps_.any_tile_refinement_active) {
           deps_.any_tile_refinement_active = rtsp_stream::any_tile_refinement_session;
         }
+        if (!deps_.tile_refinement_threshold) {
+          deps_.tile_refinement_threshold = rtsp_stream::get_tile_refinement_threshold;
+        }
         if (!deps_.lossless_active) {
           deps_.lossless_active = rtsp_stream::has_lossless_session;
         }
@@ -2668,6 +2671,11 @@ namespace sds {
                             deps_.any_tile_refinement_active &&
                             deps_.any_tile_refinement_active();
         if (tile_refiner_) {
+          if (active && deps_.tile_refinement_threshold) {
+            tile_refiner_->set_chroma_error_threshold(deps_.tile_refinement_threshold());
+          } else if (!active) {
+            tile_refiner_->set_chroma_error_threshold(tile_wire::CHROMA_ERROR_THRESHOLD);
+          }
           tile_refiner_->set_active(active);
         }
         tile_refinement_enabled_atomic.store(active, std::memory_order_release);

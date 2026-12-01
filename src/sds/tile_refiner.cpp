@@ -99,6 +99,15 @@ namespace sds {
     }
   }
 
+  void tile_refiner_t::set_chroma_error_threshold(int threshold) {
+    const int clamped = std::clamp(threshold, 0, tile_wire::MAX_CHROMA_ERROR_THRESHOLD);
+    chroma_error_threshold_.store(clamped, std::memory_order_release);
+  }
+
+  int tile_refiner_t::chroma_error_threshold() const {
+    return chroma_error_threshold_.load(std::memory_order_acquire);
+  }
+
   void tile_refiner_t::submit_bgra_frame(
     const std::uint8_t *bgra,
     int stride,
@@ -186,10 +195,14 @@ namespace sds {
     int tile_x,
     int tile_y,
     int tile_w,
-    int tile_h
+    int tile_h,
+    int threshold
   ) {
     if (!bgra || tile_w <= 0 || tile_h <= 0 || stride < (tile_x + tile_w) * 4) {
       return false;
+    }
+    if (threshold <= 0) {
+      return true;
     }
 
     for (int y0 = 0; y0 < tile_h; y0 += 2) {
@@ -239,9 +252,9 @@ namespace sds {
           const int rec_g = clamp_u8(ys[k] + dg_chroma);
           const int rec_b = clamp_u8(ys[k] + db_chroma);
 
-          if (std::abs(orig_r[k] - rec_r) >= tile_wire::CHROMA_ERROR_THRESHOLD ||
-              std::abs(orig_g[k] - rec_g) >= tile_wire::CHROMA_ERROR_THRESHOLD ||
-              std::abs(orig_b[k] - rec_b) >= tile_wire::CHROMA_ERROR_THRESHOLD) {
+          if (std::abs(orig_r[k] - rec_r) >= threshold ||
+              std::abs(orig_g[k] - rec_g) >= threshold ||
+              std::abs(orig_b[k] - rec_b) >= threshold) {
             return true;
           }
         }
@@ -344,6 +357,7 @@ namespace sds {
     std::optional<clock::time_point> next_wake;
     {
       std::lock_guard lock {state_mutex_};
+      const int threshold = chroma_error_threshold_.load(std::memory_order_acquire);
 
       if (width != grid_w_ || height != grid_h_) {
         grid_w_ = width;
@@ -356,7 +370,14 @@ namespace sds {
         invalidation_order_.clear();
         pending_invalidations_.clear();
         pending_reset_all_ = true;
+      } else if (threshold < last_applied_threshold_) {
+        for (auto &t : tiles_) {
+          if (t.settled_frames == 2 && !t.client_active) {
+            t.refined_sent = false;
+          }
+        }
       }
+      last_applied_threshold_ = threshold;
 
       const bool has_cursor = cursor_rect && cursor_rect->w > 0 && cursor_rect->h > 0;
 
@@ -405,7 +426,7 @@ namespace sds {
           }
 
           if (state.settled_frames == 2 && !state.refined_sent) {
-            if (!has_high_chroma_error_bgra(bgra, stride, tile_x, tile_y, tile_w, tile_h)) {
+            if (!has_high_chroma_error_bgra(bgra, stride, tile_x, tile_y, tile_w, tile_h, threshold)) {
               state.refined_sent = true;
               if (state.client_active) {
                 enqueue_invalidation_locked(tx, ty);

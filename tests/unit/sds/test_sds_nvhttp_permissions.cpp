@@ -290,3 +290,45 @@ TEST_F(SdsNvhttpPermissionsTest, CipherAndMicClearKeyMaterialOnTeardown) {
   ASSERT_TRUE(header);
   EXPECT_FALSE(cipher.decrypt(datagram, *header).has_value());
 }
+
+TEST_F(SdsNvhttpPermissionsTest, ValidatesTileRefinementThresholdQueryContract) {
+  bool enabled = false;
+  int threshold = -1;
+  std::string err;
+
+  // Omitted threshold preserves backward-compatible default 10
+  EXPECT_TRUE(nvhttp::test_support::validate_tile_refinement_params("", std::nullopt, false, "", enabled, threshold, err));
+  EXPECT_FALSE(enabled);
+  EXPECT_EQ(threshold, 10);
+
+  EXPECT_TRUE(nvhttp::test_support::validate_tile_refinement_params("1", std::nullopt, false, "", enabled, threshold, err));
+  EXPECT_TRUE(enabled);
+  EXPECT_EQ(threshold, 10);
+
+  // Valid range 0..32 when sdsTileRefinement=1
+  for (const auto &[raw, expected] : std::vector<std::pair<std::string_view, int>> {{"0", 0}, {"10", 10}, {"26", 26}, {"32", 32}}) {
+    EXPECT_TRUE(nvhttp::test_support::validate_tile_refinement_params("1", raw, false, "", enabled, threshold, err)) << raw;
+    EXPECT_TRUE(enabled);
+    EXPECT_EQ(threshold, expected);
+  }
+
+  // Reject non-integer, out-of-range, empty, or threshold supplied when sdsTileRefinement != "1"
+  for (const auto bad : std::vector<std::string_view> {"", "-1", "33", "abc", "10abc", "+10", " 10", "10.5"}) {
+    EXPECT_FALSE(nvhttp::test_support::validate_tile_refinement_params("1", bad, false, "", enabled, threshold, err)) << bad;
+    EXPECT_EQ(err, "Invalid sdsTileRefinementThreshold parameter");
+  }
+  for (const auto flag : std::vector<std::string_view> {"", "0"}) {
+    EXPECT_FALSE(nvhttp::test_support::validate_tile_refinement_params(flag, std::string_view {"10"}, false, "", enabled, threshold, err));
+    EXPECT_EQ(err, "Invalid sdsTileRefinementThreshold parameter");
+  }
+
+  // Invalid sdsTileRefinement and HDR/chroma conflict checks remain enforced
+  EXPECT_FALSE(nvhttp::test_support::validate_tile_refinement_params("2", std::nullopt, false, "", enabled, threshold, err));
+  EXPECT_EQ(err, "Invalid sdsTileRefinement parameter");
+
+  EXPECT_FALSE(nvhttp::test_support::validate_tile_refinement_params("1", std::string_view {"10"}, true, "", enabled, threshold, err));
+  EXPECT_EQ(err, "sdsTileRefinement cannot be combined with HDR or sdsChromaMode");
+
+  EXPECT_FALSE(nvhttp::test_support::validate_tile_refinement_params("1", std::string_view {"10"}, false, "ycocgr_p010_a1", enabled, threshold, err));
+  EXPECT_EQ(err, "sdsTileRefinement cannot be combined with HDR or sdsChromaMode");
+}

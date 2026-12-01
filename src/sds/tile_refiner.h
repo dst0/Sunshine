@@ -41,6 +41,7 @@ namespace sds {
     inline constexpr std::size_t MAX_PER_TILE_INVALIDATIONS = 128;  ///< Bulk dirty threshold before collapsing to reset_all.
     inline constexpr int TILE_SIZE = tile_qoi::TILE_SIZE;  ///< 64x64 tile edge length.
     inline constexpr int CHROMA_ERROR_THRESHOLD = 10;  ///< Min 4:2:0 round-trip abs RGB error (out of 255).
+    inline constexpr int MAX_CHROMA_ERROR_THRESHOLD = 32;  ///< Max client-requested chroma error threshold.
     inline constexpr std::size_t BANDWIDTH_BYTES_PER_SEC = 4 * 1024 * 1024;  ///< Soft ~4 MiB/s output cap.
     inline constexpr std::size_t BANDWIDTH_BURST_BYTES = MAX_BATCH_BYTES;  ///< Token bucket burst ceiling.
   }  // namespace tile_wire
@@ -98,6 +99,18 @@ namespace sds {
     [[nodiscard]] bool active() const {
       return active_.load(std::memory_order_acquire);
     }
+
+    /**
+     * @brief Set the 4:2:0 chroma error threshold (clamped to `0..MAX_CHROMA_ERROR_THRESHOLD`).
+     *
+     * @param threshold Threshold in 8-bit RGB units (`0` refines every settled tile to bit-exact RGB24).
+     */
+    void set_chroma_error_threshold(int threshold);
+
+    /**
+     * @brief Return the currently configured 4:2:0 chroma error threshold.
+     */
+    [[nodiscard]] int chroma_error_threshold() const;
 
     /**
      * @brief Non-blocking single-slot BGRA submission from the capture/encode thread.
@@ -194,7 +207,8 @@ namespace sds {
       int tile_x,
       int tile_y,
       int tile_w,
-      int tile_h
+      int tile_h,
+      int threshold = tile_wire::CHROMA_ERROR_THRESHOLD
     );
 
   private:
@@ -240,6 +254,7 @@ namespace sds {
     void reset_grid_locked();
 
     std::atomic_bool active_ {false};
+    std::atomic_int chroma_error_threshold_ {tile_wire::CHROMA_ERROR_THRESHOLD};
     schedule_wake_t schedule_wake_;
 
     // Single-slot staging between capture thread and refiner worker
@@ -262,6 +277,7 @@ namespace sds {
     int grid_h_ = 0;
     int tiles_x_ = 0;
     int tiles_y_ = 0;
+    int last_applied_threshold_ = tile_wire::CHROMA_ERROR_THRESHOLD;
     bool pending_reset_all_ = false;
     std::uint32_t seq_counter_ = 0;
     std::vector<tile_state_t> tiles_;

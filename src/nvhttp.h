@@ -647,6 +647,19 @@ namespace nvhttp {
      * @brief Reload paired-client authorization state from the configured state file.
      */
     void reload_client_state();
+
+    /**
+     * @brief Validate `sdsTileRefinement` and `sdsTileRefinementThreshold` launch/resume parameters.
+     */
+    bool validate_tile_refinement_params(
+      std::string_view sds_tile_refinement,
+      std::optional<std::string_view> sds_tile_refinement_threshold,
+      bool enable_hdr,
+      std::string_view sds_chroma_mode,
+      bool &tile_refinement_out,
+      int &tile_refinement_threshold_out,
+      std::string &error_msg_out
+    );
   }  // namespace test_support
 #endif
 }  // namespace nvhttp

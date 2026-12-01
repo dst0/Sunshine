@@ -73,6 +73,7 @@ namespace sds {
     std::function<bool(std::string_view cert)> stream_active;  ///< Default: rtsp_stream::has_running_session.
     std::function<bool(std::string_view cert)> tile_refinement_active;  ///< Default: rtsp_stream::has_tile_refinement_session.
     std::function<bool()> any_tile_refinement_active;  ///< Default: rtsp_stream::any_tile_refinement_session.
+    std::function<int()> tile_refinement_threshold;  ///< Default: rtsp_stream::get_tile_refinement_threshold.
     std::function<bool(std::string_view cert)> lossless_active;  ///< Default: rtsp_stream::has_lossless_session.
     std::function<bool()> any_lossless_active;  ///< Default: rtsp_stream::any_lossless_session.
     std::function<bool(std::string_view cert, std::uint8_t &hash_algo, std::string &encoder_pref)> lossless_config;  ///< Default: rtsp_stream::get_lossless_session_config.
