@@ -7,10 +7,13 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 // lib includes
@@ -278,6 +281,40 @@ TEST_F(LoginLimiterTest, BoundsTrackedSourcesAndKeepsLockouts) {
   EXPECT_TRUE(bounded.locked_for("192.0.2.99", t0 + 1s)) << "eviction must prefer unlocked sources";
 }
 
+TEST_F(LoginLimiterTest, AttemptsAreReservedOneAtATimePerSourceAndCountAsFailures) {
+  using enum webui_auth::login_limiter_t::begin_e;
+  std::chrono::seconds remaining {0};
+  std::uint64_t generation = 0;
+
+  fail("192.0.2.1", 4, t0);
+  ASSERT_EQ(limiter.try_begin("192.0.2.1", t0, remaining, generation), started);
+  EXPECT_EQ(limiter.try_begin("192.0.2.1", t0, remaining, generation), busy) << "one password evaluation per source at a time";
+  EXPECT_FALSE(limiter.wait_for_finish(generation, clock::now() + std::chrono::milliseconds {20}));
+  limiter.finish("192.0.2.1", false, true, t0);
+  EXPECT_TRUE(limiter.wait_for_finish(generation, clock::now()));
+  ASSERT_EQ(limiter.try_begin("192.0.2.1", t0, remaining, generation), locked) << "the fifth reserved failure locks the source";
+  EXPECT_EQ(remaining, 15min);
+
+  // Attempts in progress count against the global ceiling too.
+  webui_auth::limiter_config_t config;
+  config.max_failures_global = 3;
+  config.max_failures_per_source = 100;
+  webui_auth::login_limiter_t global {config};
+  global.record_failure("198.51.100.1", t0);
+  ASSERT_EQ(global.try_begin("198.51.100.2", t0, remaining, generation), started);
+  ASSERT_EQ(global.try_begin("198.51.100.3", t0, remaining, generation), started);
+  EXPECT_EQ(global.try_begin("198.51.100.4", t0, remaining, generation), busy);
+  global.finish("198.51.100.2", true, true, t0);
+  EXPECT_EQ(global.try_begin("198.51.100.4", t0, remaining, generation), started);
+}
+
+TEST_F(LoginLimiterTest, SuccessCanKeepASharedSourcesFailureHistory) {
+  fail("127.0.0.1", 4, t0);
+  limiter.record_success("127.0.0.1", false);
+  limiter.record_failure("127.0.0.1", t0 + 1s);
+  EXPECT_TRUE(limiter.locked_for("127.0.0.1", t0 + 1s));
+}
+
 /**
  * @brief Run webui_auth::authenticate() against temporary credentials.
  */
@@ -389,6 +426,72 @@ TEST_F(WebUiAuthenticateTest, LocksOutAndStopsEvaluatingPasswords) {
 
   // Another source is not locked out.
   EXPECT_EQ(attempt(basic("admin:let me in"), "192.0.2.11").outcome, webui_auth::outcome_e::authenticated);
+}
+
+TEST_F(WebUiAuthenticateTest, ParallelGuessesCannotOutrunTheLockout) {
+  constexpr int guesses = 16;
+  const auto before = webui_auth::password_evaluations_for_testing();
+  std::atomic_bool go {false};
+  std::vector<std::future<webui_auth::outcome_e>> outcomes;
+  for (int i = 0; i < guesses; ++i) {
+    outcomes.push_back(std::async(std::launch::async, [&go, i]() {
+      while (!go.load()) {
+        std::this_thread::yield();
+      }
+      return attempt(basic(std::format("admin:guess {}", i))).outcome;
+    }));
+  }
+  go = true;
+  int rejected = 0;
+  int locked = 0;
+  for (auto &outcome : outcomes) {
+    const auto result = outcome.get();
+    rejected += result == webui_auth::outcome_e::rejected;
+    locked += result == webui_auth::outcome_e::locked_out;
+  }
+  EXPECT_EQ(webui_auth::password_evaluations_for_testing() - before, 5u) << "parallel guesses must not all pass the lockout check";
+  EXPECT_EQ(rejected, 5);
+  EXPECT_EQ(locked, guesses - 5);
+}
+
+TEST_F(WebUiAuthenticateTest, ParallelCorrectLoginsShareOnePasswordEvaluation) {
+  constexpr int logins = 8;
+  const auto before = webui_auth::password_evaluations_for_testing();
+  std::atomic_bool go {false};
+  std::vector<std::future<webui_auth::outcome_e>> outcomes;
+  for (int i = 0; i < logins; ++i) {
+    outcomes.push_back(std::async(std::launch::async, [&go]() {
+      while (!go.load()) {
+        std::this_thread::yield();
+      }
+      return attempt(basic("admin:let me in")).outcome;
+    }));
+  }
+  go = true;
+  for (auto &outcome : outcomes) {
+    EXPECT_EQ(outcome.get(), webui_auth::outcome_e::authenticated);
+  }
+  EXPECT_EQ(webui_auth::password_evaluations_for_testing() - before, 1u) << "waiting attempts reuse the cached verification";
+}
+
+TEST_F(WebUiAuthenticateTest, LoopbackLoginsKeepTheSharedFailureHistory) {
+  for (const auto *loopback : {"127.0.0.1", "::1"}) {
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_EQ(attempt(basic("admin:guess"), loopback).outcome, webui_auth::outcome_e::rejected);
+    }
+    // The admin's own successful login on the same (shared) source must not wipe the guesses.
+    ASSERT_EQ(attempt(basic("admin:let me in"), loopback).outcome, webui_auth::outcome_e::authenticated);
+    EXPECT_EQ(attempt(basic("admin:guess"), loopback).outcome, webui_auth::outcome_e::rejected);
+    EXPECT_EQ(attempt(basic("admin:let me in"), loopback).outcome, webui_auth::outcome_e::locked_out) << loopback;
+  }
+
+  // A LAN source's own success still forgets its failures.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(attempt(basic("admin:guess"), "192.0.2.20").outcome, webui_auth::outcome_e::rejected);
+  }
+  ASSERT_EQ(attempt(basic("admin:let me in"), "192.0.2.20").outcome, webui_auth::outcome_e::authenticated);
+  EXPECT_EQ(attempt(basic("admin:guess"), "192.0.2.20").outcome, webui_auth::outcome_e::rejected);
+  EXPECT_EQ(attempt(basic("admin:let me in"), "192.0.2.20").outcome, webui_auth::outcome_e::authenticated);
 }
 
 TEST_F(WebUiAuthenticateTest, CachedSessionsDoNotBypassALockout) {

@@ -122,18 +122,43 @@ namespace webui_auth {
     }
 
     /**
-     * @brief Fingerprint the currently configured credentials.
+     * @brief Copy of the configured credentials taken under the credentials lock.
+     */
+    struct stored_credentials_t {
+      std::string username;  ///< Configured username.
+      std::string password;  ///< Stored password hash.
+      std::string salt;  ///< Legacy salt.
+    };
+
+    /**
+     * @brief Read the configured credentials under a shared credentials lock.
      *
+     * @return Snapshot.
+     */
+    stored_credentials_t read_stored_credentials() {
+      std::shared_lock lock {credentials_mutex()};
+      return {config::sunshine.username, config::sunshine.password, config::sunshine.salt};
+    }
+
+    /**
+     * @brief Fingerprint a credentials snapshot.
+     *
+     * @param stored Credentials snapshot.
      * @return MAC binding cache entries to the stored username and hash.
      */
-    std::string credentials_fingerprint() {
-      std::string material = ascii_lower(config::sunshine.username);
+    std::string credentials_fingerprint(const stored_credentials_t &stored) {
+      std::string material = ascii_lower(stored.username);
       material.push_back('\0');
-      material += config::sunshine.password;
+      material += stored.password;
       material.push_back('\0');
-      material += config::sunshine.salt;
+      material += stored.salt;
       return keyed_digest(material);
     }
+
+    /**
+     * @brief Longest time an attempt waits for another attempt of its source to finish.
+     */
+    constexpr std::chrono::seconds MAX_ATTEMPT_WAIT {10};
 
     /**
      * @brief Bounded cache of successful verifications keyed by a MAC of the Authorization header.
@@ -384,7 +409,10 @@ namespace webui_auth {
 
   void login_limiter_t::record_failure(const std::string &source, const clock::time_point now) {
     std::scoped_lock lock {mutex_};
+    record_failure_locked(source, now);
+  }
 
+  void login_limiter_t::record_failure_locked(const std::string &source, const clock::time_point now) {
     std::erase_if(global_failures_, [&](const auto failure) {
       return failure + config_.global_window <= now;
     });
@@ -421,18 +449,96 @@ namespace webui_auth {
     }
   }
 
-  void login_limiter_t::record_success(const std::string &source) {
+  void login_limiter_t::record_success(const std::string &source, const bool forget_failures) {
     std::scoped_lock lock {mutex_};
+    record_success_locked(source, forget_failures);
+  }
+
+  void login_limiter_t::record_success_locked(const std::string &source, const bool forget_failures) {
+    if (!forget_failures) {
+      return;
+    }
     if (const auto it = sources_.find(source); it != sources_.end() && it->second.locked_until <= clock::now()) {
-      sources_.erase(it);
+      if (it->second.in_flight) {
+        it->second.failures.clear();
+      } else {
+        sources_.erase(it);
+      }
     }
   }
 
-  void login_limiter_t::reset() {
+  login_limiter_t::begin_e login_limiter_t::try_begin(const std::string &source, const clock::time_point now, std::chrono::seconds &remaining, std::uint64_t &generation) {
     std::scoped_lock lock {mutex_};
-    sources_.clear();
-    global_failures_.clear();
-    global_locked_until_ = {};
+    generation = finished_;
+    auto locked = clock::duration::zero();
+    if (global_locked_until_ > now) {
+      locked = global_locked_until_ - now;
+    }
+    auto it = sources_.find(source);
+    if (it != sources_.end() && it->second.locked_until > now) {
+      locked = std::max(locked, it->second.locked_until - now);
+    }
+    if (locked > clock::duration::zero()) {
+      remaining = ceil_seconds(locked);
+      return begin_e::locked;
+    }
+    if (it != sources_.end() && it->second.in_flight) {
+      return begin_e::busy;
+    }
+    // Attempts in progress may all fail: count them so that parallel guesses from several
+    // sources cannot overshoot the global ceiling either.
+    std::erase_if(global_failures_, [&](const auto failure) {
+      return failure + config_.global_window <= now;
+    });
+    if (global_failures_.size() + global_in_flight_ >= config_.max_failures_global) {
+      return begin_e::busy;
+    }
+    if (it == sources_.end()) {
+      make_room(now);
+      it = sources_.emplace(source, source_state_t {}).first;
+    }
+    it->second.in_flight = true;
+    it->second.last_seen = now;
+    ++global_in_flight_;
+    return begin_e::started;
+  }
+
+  void login_limiter_t::finish(const std::string &source, const bool success, const bool forget_failures, const clock::time_point now) {
+    {
+      std::scoped_lock lock {mutex_};
+      if (global_in_flight_ > 0) {
+        --global_in_flight_;
+      }
+      if (const auto it = sources_.find(source); it != sources_.end()) {
+        it->second.in_flight = false;
+      }
+      ++finished_;
+      if (success) {
+        record_success_locked(source, forget_failures);
+      } else {
+        record_failure_locked(source, now);
+      }
+    }
+    finished_cv_.notify_all();
+  }
+
+  bool login_limiter_t::wait_for_finish(const std::uint64_t generation, const clock::time_point deadline) {
+    std::unique_lock lock {mutex_};
+    return finished_cv_.wait_until(lock, deadline, [&]() {
+      return finished_ != generation;
+    });
+  }
+
+  void login_limiter_t::reset() {
+    {
+      std::scoped_lock lock {mutex_};
+      sources_.clear();
+      global_failures_.clear();
+      global_locked_until_ = {};
+      global_in_flight_ = 0;
+      ++finished_;
+    }
+    finished_cv_.notify_all();
   }
 
   std::size_t login_limiter_t::tracked_sources() {
@@ -444,13 +550,14 @@ namespace webui_auth {
     // Forget sources that are neither locked nor have failures inside the window.
     std::erase_if(sources_, [&](const auto &entry) {
       const auto &state = entry.second;
-      return state.locked_until <= now && (state.failures.empty() || state.failures.back() + config_.source_window <= now);
+      return !state.in_flight && state.locked_until <= now && (state.failures.empty() || state.failures.back() + config_.source_window <= now);
     });
     while (!sources_.empty() && sources_.size() >= config_.max_tracked_sources) {
       // Evict unlocked sources first (oldest activity), then the lockout that ends soonest.
+      // A source with an attempt in progress is treated like a locked one.
       const auto victim = std::ranges::min_element(sources_, [now](const auto &a, const auto &b) {
-        const bool a_locked = a.second.locked_until > now;
-        const bool b_locked = b.second.locked_until > now;
+        const bool a_locked = a.second.locked_until > now || a.second.in_flight;
+        const bool b_locked = b.second.locked_until > now || b.second.in_flight;
         if (a_locked != b_locked) {
           return !a_locked;
         }
@@ -481,44 +588,86 @@ namespace webui_auth {
       return {outcome_e::missing};
     }
 
-    const auto now = login_limiter_t::clock::now();
+    auto now = login_limiter_t::clock::now();
     const auto source = source_key(remote);
     if (const auto remaining = limiter().locked_for(source, now)) {
       // Do not evaluate anything (not even the cache) while locked.
       return {outcome_e::locked_out, *remaining};
     }
 
+    const auto stored = read_stored_credentials();
     auto credentials = parse_basic_authorization(*authorization);
-    if (credentials && credentials->username == LOGOUT_USERNAME && !constant_time_equals(ascii_lower(config::sunshine.username), LOGOUT_USERNAME)) {
+    if (credentials && credentials->username == LOGOUT_USERNAME && !constant_time_equals(ascii_lower(stored.username), LOGOUT_USERNAME)) {
       // The Web UI's logout sends these credentials on purpose; it is not a guess.
       return {outcome_e::rejected};
     }
 
+    // Every local user shares the loopback source: an admin's login must not erase failures
+    // that another local user's guesses left there.
+    const bool forget_failures = !net::normalize_address(remote).is_loopback();
     const auto header_mac = keyed_digest(*authorization);
-    if (credentials && verification_cache().contains(header_mac, credentials_fingerprint(), now)) {
-      limiter().record_success(source);
-      return {outcome_e::authenticated};
+    const auto fingerprint = credentials_fingerprint(stored);
+    const auto deadline = now + MAX_ATTEMPT_WAIT;
+    for (;;) {
+      now = login_limiter_t::clock::now();
+      std::chrono::seconds remaining {0};
+      std::uint64_t generation = 0;
+      if (const auto locked = limiter().locked_for(source, now)) {
+        return {outcome_e::locked_out, *locked};
+      }
+      if (credentials && verification_cache().contains(header_mac, fingerprint, now)) {
+        limiter().record_success(source, forget_failures);
+        return {outcome_e::authenticated};
+      }
+      const auto begun = limiter().try_begin(source, now, remaining, generation);
+      if (begun == login_limiter_t::begin_e::started) {
+        break;
+      }
+      if (begun == login_limiter_t::begin_e::locked) {
+        return {outcome_e::locked_out, remaining};
+      }
+      // Another attempt of this source is being evaluated: wait for its outcome (and the cache
+      // entry a correct password leaves) instead of evaluating in parallel.
+      if (!limiter().wait_for_finish(generation, deadline)) {
+        return {outcome_e::locked_out, std::chrono::seconds {1}};
+      }
     }
+
+    // The reserved attempt always finishes, as a failure if anything below throws.
+    bool settled = false;
+    const auto settle = [&](const bool success) {
+      settled = true;
+      limiter().finish(source, success, forget_failures, login_limiter_t::clock::now());
+    };
+    const auto settle_guard = util::fail_guard([&]() {
+      if (!settled) {
+        limiter().finish(source, false, forget_failures, login_limiter_t::clock::now());
+      }
+    });
 
     auto match = password_match_e::mismatch;
     bool username_matches = false;
-    if (credentials && !config::sunshine.username.empty()) {
+    if (credentials && !stored.username.empty()) {
       ++password_evaluations;
       // Always evaluate the password so that timing does not reveal whether the username exists.
-      username_matches = constant_time_equals(ascii_lower(credentials->username), ascii_lower(config::sunshine.username));
-      match = verify_password(credentials->password, config::sunshine.password, config::sunshine.salt);
+      username_matches = constant_time_equals(ascii_lower(credentials->username), ascii_lower(stored.username));
+      match = verify_password(credentials->password, stored.password, stored.salt);
     }
 
     if (!username_matches || match == password_match_e::mismatch) {
       if (credentials) {
         std::fill(credentials->password.begin(), credentials->password.end(), '\0');
       }
-      limiter().record_failure(source, now);
+      settle(false);
       return {outcome_e::rejected};
     }
 
     if (match == password_match_e::match_needs_upgrade) {
-      if (http::save_user_creds(config::sunshine.credentials_file, config::sunshine.username, credentials->password) == 0 && http::reload_user_creds(config::sunshine.credentials_file) == 0) {
+      std::unique_lock lock {credentials_mutex()};
+      // Skip the upgrade if the credentials changed while the password was being checked.
+      if (config::sunshine.password != stored.password || config::sunshine.salt != stored.salt) {
+        BOOST_LOG(info) << "Web UI: credentials changed during login; the stored hash is not upgraded"sv;
+      } else if (http::save_user_creds(config::sunshine.credentials_file, stored.username, credentials->password) == 0 && http::reload_user_creds(config::sunshine.credentials_file) == 0) {
         BOOST_LOG(info) << "Web UI: upgraded the stored password hash to PBKDF2-SHA256"sv;
       } else {
         BOOST_LOG(warning) << "Web UI: could not upgrade the stored password hash; the old hash remains in use"sv;
@@ -526,13 +675,18 @@ namespace webui_auth {
     }
     std::fill(credentials->password.begin(), credentials->password.end(), '\0');
 
-    limiter().record_success(source);
-    verification_cache().insert(header_mac, credentials_fingerprint(), now);
+    verification_cache().insert(header_mac, credentials_fingerprint(read_stored_credentials()), login_limiter_t::clock::now());
+    settle(true);
     return {outcome_e::authenticated};
   }
 
   void clear_verification_cache() {
     verification_cache().clear();
+  }
+
+  std::shared_mutex &credentials_mutex() {
+    static std::shared_mutex mutex;
+    return mutex;
   }
 
 #ifdef SUNSHINE_TESTS
