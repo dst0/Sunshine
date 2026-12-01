@@ -11,10 +11,16 @@
 
 #include <src/sds/lossless_codec.h>
 #include <src/sds/lossless_hash.h>
+#ifndef SDS_STANDALONE_TEST
+  #include <src/sds/lossless_gpu_encoder.h>
+  #include <src/sds/lossless_stream.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -178,3 +184,176 @@ TEST(LosslessCodec, ScrollDownZeroDirtyAndMalformedKeyframeRejection) {
   bad_pkt[6] |= static_cast<std::uint8_t>(sds::lossless::FLAG_KEYFRAME & 0xFFu);
   EXPECT_FALSE(dec.decode_frame(bad_pkt.data(), bad_pkt.size(), false, nullptr, nullptr));
 }
+
+#ifndef SDS_STANDALONE_TEST
+TEST(LosslessGpuEncoder, GpuVsCpuBitExactParity) {
+  auto gpu_enc = sds::lossless::make_gpu_encoder_backend();
+  if (!gpu_enc) {
+    GTEST_SKIP() << "No hardware GPU lossless encoder available";
+  }
+  ASSERT_TRUE(gpu_enc->is_gpu());
+
+  const int w = 1366;
+  const int h = 768;
+  const int stride = w * 4;
+
+  // Frame 1: keyframe
+  const auto f1 = make_pattern_bgra(w, h, 11);
+
+  // Frame 2: identical RGB with scrambled alpha channel -> 0 dirty tiles
+  auto f2 = f1;
+  for (std::size_t idx = 3; idx < f2.size(); idx += 4u) {
+    f2[idx] = static_cast<std::uint8_t>(f2[idx] ^ 0xA5u ^ ((idx >> 2) & 0xFFu));
+  }
+
+  // Frame 3: scroll up by 40 rows + new bottom strip -> copy_rects >= 1
+  auto f3 = f2;
+  for (int y = 0; y < h - 40; ++y) {
+    std::memcpy(
+      f3.data() + static_cast<std::size_t>(y) * stride,
+      f2.data() + static_cast<std::size_t>(y + 40) * stride,
+      static_cast<std::size_t>(stride)
+    );
+  }
+  const auto bottom_strip = make_pattern_bgra(w, 40, 29);
+  std::memcpy(
+    f3.data() + static_cast<std::size_t>(h - 40) * stride,
+    bottom_strip.data(),
+    bottom_strip.size()
+  );
+
+  // Frame 4: scroll down by 32 rows + new top strip + BLAKE3 hash
+  auto f4 = f3;
+  for (int y = h - 1; y >= 32; --y) {
+    std::memcpy(
+      f4.data() + static_cast<std::size_t>(y) * stride,
+      f3.data() + static_cast<std::size_t>(y - 32) * stride,
+      static_cast<std::size_t>(stride)
+    );
+  }
+  const auto top_strip = make_pattern_bgra(w, 32, 47);
+  std::memcpy(f4.data(), top_strip.data(), top_strip.size());
+
+  struct step_t {
+    const std::vector<std::uint8_t> *frame;
+    std::uint64_t frame_id;
+    std::uint64_t ts_us;
+    sds::lossless::hash_algo_e hash_algo;
+    bool force_keyframe;
+  };
+  const std::array<step_t, 4> steps {{
+    {&f1, 1, 1000, sds::lossless::hash_algo_e::crc32c, true},
+    {&f2, 2, 2000, sds::lossless::hash_algo_e::crc32c, false},
+    {&f3, 3, 3000, sds::lossless::hash_algo_e::crc32c, false},
+    {&f4, 4, 4000, sds::lossless::hash_algo_e::blake3, false},
+  }};
+
+  sds::lossless::cpu_encoder_t cpu_enc(2);
+  sds::lossless::cpu_decoder_t cpu_dec(2);
+  std::vector<std::uint8_t> gpu_pkt;
+  std::vector<std::uint8_t> cpu_pkt;
+
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    const auto &s = steps[i];
+    sds::lossless::encode_stats_t gpu_stats {};
+    sds::lossless::encode_stats_t cpu_stats {};
+
+    ASSERT_TRUE(gpu_enc->encode_frame(
+      s.frame->data(), stride, w, h, s.frame_id, s.ts_us, s.hash_algo, s.force_keyframe, gpu_pkt, &gpu_stats
+    )) << "frame " << (i + 1);
+    ASSERT_TRUE(cpu_enc.encode_frame(
+      s.frame->data(), stride, w, h, s.frame_id, s.ts_us, s.hash_algo, s.force_keyframe, cpu_pkt, &cpu_stats
+    )) << "frame " << (i + 1);
+
+    if (i == 1) {
+      EXPECT_EQ(gpu_stats.dirty_tiles, 0u);
+    }
+    if (i == 2 || i == 3) {
+      EXPECT_GE(gpu_stats.copy_rects, 1u) << "frame " << (i + 1);
+    }
+
+    sds::lossless::frame_header_t gpu_hdr {};
+    sds::lossless::frame_header_t cpu_hdr {};
+    ASSERT_TRUE(sds::lossless::parse_frame_header(gpu_pkt.data(), gpu_pkt.size(), gpu_hdr));
+    ASSERT_TRUE(sds::lossless::parse_frame_header(cpu_pkt.data(), cpu_pkt.size(), cpu_hdr));
+    EXPECT_NE((gpu_hdr.flags & sds::lossless::FLAG_GPU_ENCODED), 0u) << "frame " << (i + 1);
+    EXPECT_EQ((cpu_hdr.flags & sds::lossless::FLAG_GPU_ENCODED), 0u) << "frame " << (i + 1);
+    EXPECT_EQ(gpu_hdr.hash_algo, s.hash_algo) << "frame " << (i + 1);
+    EXPECT_EQ(gpu_hdr.frame_hash, cpu_hdr.frame_hash) << "frame " << (i + 1);
+
+    sds::lossless::frame_header_t dec_hdr {};
+    sds::lossless::decode_stats_t dec_stats {};
+    ASSERT_TRUE(cpu_dec.decode_frame(gpu_pkt.data(), gpu_pkt.size(), true, &dec_hdr, &dec_stats))
+      << "frame " << (i + 1);
+    EXPECT_TRUE(dec_stats.hash_verified) << "frame " << (i + 1);
+    EXPECT_TRUE(dec_stats.hash_matched) << "frame " << (i + 1);
+
+    const std::uint8_t *decoded = cpu_dec.current_bgra();
+    ASSERT_NE(decoded, nullptr);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+        ASSERT_EQ(decoded[off + 0], (*s.frame)[off + 0]) << "B mismatch at (" << x << "," << y << ")";
+        ASSERT_EQ(decoded[off + 1], (*s.frame)[off + 1]) << "G mismatch at (" << x << "," << y << ")";
+        ASSERT_EQ(decoded[off + 2], (*s.frame)[off + 2]) << "R mismatch at (" << x << "," << y << ")";
+      }
+    }
+  }
+}
+
+TEST(LosslessStream, ControlMessagesAndLifecycle) {
+  sds::lossless::lossless_stream_t stream;
+  EXPECT_FALSE(stream.active());
+  EXPECT_EQ(stream.active_backend_name(), "none");
+
+  stream.configure_session("client-cert-a", sds::lossless::hash_algo_e::crc32c, "cpu");
+  stream.set_active(true);
+  EXPECT_TRUE(stream.active());
+
+  const int w = 64;
+  const int h = 64;
+  const auto f1 = make_pattern_bgra(w, h, 3);
+  const auto f2 = make_pattern_bgra(w, h, 4);
+
+  // Invalid frame parameters are ignored safely.
+  stream.submit_bgra_frame(nullptr, w * 4, w, h, 100);
+  stream.submit_bgra_frame(f1.data(), w * 4 - 1, w, h, 100);
+  stream.submit_bgra_frame(f1.data(), w * 4, 0, h, 100);
+
+  // Latest-frame-wins staging while active without an attached raw transport.
+  stream.submit_bgra_frame(f1.data(), w * 4, w, h, 1000);
+  stream.submit_bgra_frame(f2.data(), w * 4, w, h, 2000);
+
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> msg_kf {};
+  sds::lossless::serialize_control_msg(sds::lossless::control_msg_e::request_keyframe, 0, msg_kf.data());
+  stream.on_client_bytes(msg_kf.data(), msg_kf.size());
+
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> msg_hash {};
+  sds::lossless::serialize_control_msg(
+    sds::lossless::control_msg_e::set_hash_algo,
+    static_cast<std::uint32_t>(sds::lossless::hash_algo_e::blake3),
+    msg_hash.data()
+  );
+  stream.on_client_bytes(msg_hash.data(), msg_hash.size());
+
+  // Misaligned noise bytes before a valid control message must resync cleanly.
+  std::vector<std::uint8_t> noisy {'J', 'U', 'N', 'K', 'S', 'D', 0xFF};
+  noisy.insert(noisy.end(), msg_kf.begin(), msg_kf.end());
+  stream.on_client_bytes(noisy.data(), noisy.size());
+
+  // Oversized (> 4096 bytes) control buffer must be dropped without breaking subsequent messages.
+  std::vector<std::uint8_t> oversized(4097, 0xAB);
+  stream.on_client_bytes(oversized.data(), oversized.size());
+  stream.on_client_bytes(msg_hash.data(), msg_hash.size());
+
+  stream.end_stream("other-client");
+  stream.end_stream("client-cert-a");
+
+  stream.set_active(false);
+  EXPECT_FALSE(stream.active());
+  stream.submit_bgra_frame(f1.data(), w * 4, w, h, 3000);
+
+  stream.shutdown();
+  stream.shutdown();
+}
+#endif

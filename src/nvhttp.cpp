@@ -2697,6 +2697,14 @@ namespace nvhttp {
       cancel(std::move(response), std::move(request));
     }
 
+    void launch_https(bool &host_audio, resp_https_t response, req_https_t request) {
+      launch(host_audio, std::move(response), std::move(request));
+    }
+
+    void resume_https(bool &host_audio, resp_https_t response, req_https_t request) {
+      resume(host_audio, std::move(response), std::move(request));
+    }
+
     void pair_https(resp_https_t response, req_https_t request) {
       pair<SunshineHTTPS>(std::move(response), std::move(request));
     }

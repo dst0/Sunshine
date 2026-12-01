@@ -10,18 +10,21 @@
 #include "sds_test_utils.h"
 
 // standard includes
-#include <chrono>
 #include <array>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 // lib includes
 #include <boost/asio.hpp>
@@ -35,6 +38,8 @@
 #include <src/crypto.h>
 #include <src/nvhttp.h>
 #include <src/sds/http.h>
+#include <src/sds/lossless_codec.h>
+#include <src/sds/lossless_hash.h>
 #include <src/sds/sds.h>
 
 namespace fs = std::filesystem;
@@ -129,6 +134,154 @@ namespace {
     boost::asio::ssl::stream<boost::asio::ip::tcp::socket> socket;  ///< Actual encrypted socket.
   };
 
+  /** @brief Full-duplex mTLS peer supporting HTTP/1.1 101 upgrades and SDLL/SDLC binary framing. */
+  class lossless_peer_t {
+  public:
+    /** @brief Connect and complete mTLS handshake with the test server. */
+    lossless_peer_t(unsigned short port, const credential_files_t &credentials):
+        context(make_context(credentials)), socket(io, context) {
+      socket.lowest_layer().open(boost::asio::ip::tcp::v4());
+      socket.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port}, error);
+      if (!error) {
+        socket.handshake(boost::asio::ssl::stream_base::client, error);
+      }
+    }
+
+    ~lossless_peer_t() {
+      close();
+    }
+
+    /** @brief Write raw bytes synchronously over the TLS stream. */
+    void send(std::string_view bytes) {
+      boost::asio::write(socket, boost::asio::buffer(bytes.data(), bytes.size()), error);
+    }
+
+    /** @brief Write binary bytes synchronously over the TLS stream. */
+    void send_bytes(const std::uint8_t *data, std::size_t len) {
+      boost::asio::write(socket, boost::asio::buffer(data, len), error);
+    }
+
+    /** @brief Read until `\r\n\r\n`, preserving any trailing bytes in `rx_buf_`. */
+    bool read_http_head(std::string &out_head, std::chrono::seconds timeout = 5s) {
+      out_head.clear();
+      const std::string marker = "\r\n\r\n";
+      while (true) {
+        const auto pos = find_marker(marker);
+        if (pos != std::string::npos) {
+          const std::size_t head_len = pos + marker.size();
+          out_head.assign(reinterpret_cast<const char *>(rx_buf_.data()), head_len);
+          rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<std::ptrdiff_t>(head_len));
+          return true;
+        }
+        if (!read_more(timeout)) {
+          return false;
+        }
+      }
+    }
+
+    /** @brief Read exactly `n` bytes from the TLS stream (consuming buffered bytes first). */
+    bool read_exact(std::size_t n, std::vector<std::uint8_t> &out, std::chrono::seconds timeout = 5s) {
+      while (rx_buf_.size() < n) {
+        if (!read_more(timeout)) {
+          return false;
+        }
+      }
+      out.assign(rx_buf_.begin(), rx_buf_.begin() + static_cast<std::ptrdiff_t>(n));
+      rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<std::ptrdiff_t>(n));
+      return true;
+    }
+
+    /** @brief Read one complete SDLL v1 frame packet and its parsed header. */
+    bool read_sdll_frame(
+      std::vector<std::uint8_t> &out_packet,
+      sds::lossless::frame_header_t &out_header,
+      std::chrono::seconds timeout = 5s
+    ) {
+      std::vector<std::uint8_t> hdr_bytes;
+      if (!read_exact(sds::lossless::HEADER_SIZE, hdr_bytes, timeout)) {
+        return false;
+      }
+      if (!sds::lossless::parse_frame_header(hdr_bytes.data(), hdr_bytes.size(), out_header)) {
+        return false;
+      }
+      std::vector<std::uint8_t> payload;
+      if (!read_exact(out_header.payload_len, payload, timeout)) {
+        return false;
+      }
+      out_packet.clear();
+      out_packet.reserve(hdr_bytes.size() + payload.size());
+      out_packet.insert(out_packet.end(), hdr_bytes.begin(), hdr_bytes.end());
+      out_packet.insert(out_packet.end(), payload.begin(), payload.end());
+      return true;
+    }
+
+    /** @brief Wait for the server to close the upgraded TLS stream. */
+    bool wait_closed(std::chrono::seconds timeout = 5s) {
+      while (read_more(timeout)) {
+        rx_buf_.clear();
+      }
+      return error && error != boost::asio::error::timed_out;
+    }
+
+    /** @brief Close the underlying socket. */
+    void close() {
+      boost::system::error_code ignored;
+      if (socket.lowest_layer().is_open()) {
+        socket.lowest_layer().close(ignored);
+      }
+    }
+
+    boost::system::error_code error;  ///< Last socket error.
+
+  private:
+    std::size_t find_marker(std::string_view marker) const {
+      const std::string_view view(reinterpret_cast<const char *>(rx_buf_.data()), rx_buf_.size());
+      return view.find(marker);
+    }
+
+    bool read_more(std::chrono::seconds timeout) {
+      std::array<std::uint8_t, 8192> buf {};
+      std::size_t got = 0;
+      bool done = false;
+      boost::system::error_code read_ec;
+      socket.async_read_some(boost::asio::buffer(buf), [&](const boost::system::error_code &ec, std::size_t n) {
+        read_ec = ec;
+        got = n;
+        done = true;
+      });
+      io.restart();
+      io.run_for(timeout);
+      if (!done) {
+        close();
+        io.restart();
+        io.run();
+        error = boost::asio::error::timed_out;
+        return false;
+      }
+      if (got > 0) {
+        rx_buf_.insert(rx_buf_.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
+      }
+      if (read_ec) {
+        error = read_ec;
+        return false;
+      }
+      return got > 0;
+    }
+
+    static boost::asio::ssl::context make_context(const credential_files_t &credentials) {
+      boost::asio::ssl::context result(boost::asio::ssl::context::tls_client);
+      result.set_verify_mode(boost::asio::ssl::verify_none);
+      result.use_certificate_chain_file(credentials.cert.string());
+      result.use_private_key_file(credentials.key.string(), boost::asio::ssl::context::pem);
+      return result;
+    }
+
+    boost::asio::io_context io;  ///< Test peer event loop.
+    boost::asio::ssl::context context;  ///< Client TLS context.
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> socket;  ///< Upgraded TLS socket.
+    std::vector<std::uint8_t> rx_buf_;  ///< Read-ahead buffer across HTTP/binary boundary.
+  };
+
   /**
    * @brief Paired HTTPS server with the sds routes and a plain HTTP server with the guard.
    */
@@ -170,6 +323,24 @@ namespace {
       deps.stream_active = [this](std::string_view cert) {
         std::lock_guard lock {mutex};
         return streaming.contains(std::string {cert});
+      };
+      deps.lossless_active = [this](std::string_view cert) {
+        std::lock_guard lock {mutex};
+        return lossless_sessions.contains(std::string {cert});
+      };
+      deps.any_lossless_active = [this]() {
+        std::lock_guard lock {mutex};
+        return !lossless_sessions.empty();
+      };
+      deps.lossless_config = [this](std::string_view cert, std::uint8_t &hash_algo, std::string &encoder_pref) {
+        std::lock_guard lock {mutex};
+        const auto it = lossless_sessions.find(std::string {cert});
+        if (it == lossless_sessions.end()) {
+          return false;
+        }
+        hash_algo = it->second.hash_algo;
+        encoder_pref = it->second.encoder_pref;
+        return true;
       };
       deps.make_clipboard_backend = test_utils::sds::fake_backend_factory(std::make_shared<test_utils::sds::fake_clipboard_state_t>());
       deps.observe_sessions = false;
@@ -324,6 +495,41 @@ namespace {
       }
     }
 
+    /**
+     * @brief Configure whether a client certificate has an active lossless video session.
+     *
+     * @param cert Certificate PEM.
+     * @param active Lossless session state.
+     * @param hash_algo Initial frame hash algorithm.
+     * @param encoder_pref Preferred encoder backend.
+     */
+    void set_lossless_session(
+      const std::string &cert,
+      bool active,
+      sds::lossless::hash_algo_e hash_algo = sds::lossless::hash_algo_e::crc32c,
+      std::string encoder_pref = "cpu"
+    ) {
+      {
+        std::lock_guard lock {mutex};
+        if (active) {
+          lossless_sessions[cert] = lossless_session_cfg_t {
+            static_cast<std::uint8_t>(hash_algo),
+            std::move(encoder_pref),
+          };
+        } else {
+          lossless_sessions.erase(cert);
+        }
+      }
+      sds::on_lossless_sessions_changed(active ? std::string_view {} : std::string_view {cert});
+      sds::drain_for_test();
+    }
+
+    /** @brief Per-client lossless configuration stored in the test fixture. */
+    struct lossless_session_cfg_t {
+      std::uint8_t hash_algo = static_cast<std::uint8_t>(sds::lossless::hash_algo_e::crc32c);  ///< Hash algorithm.
+      std::string encoder_pref = "cpu";  ///< Encoder preference.
+    };
+
     fs::path base;  ///< Scratch root.
     std::string saved_state_file;  ///< Restored after the test.
     bool saved_fresh_state = false;  ///< Restored after the test.
@@ -338,6 +544,7 @@ namespace {
     std::shared_ptr<sds::http::transport_budget_t> transport;  ///< Lifetime accounting observer.
     std::mutex mutex;  ///< Protects streaming.
     std::set<std::string> streaming;  ///< Active streams.
+    std::map<std::string, lossless_session_cfg_t> lossless_sessions;  ///< Active lossless sessions by cert.
     std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope;  ///< HTTPS handler scope.
     std::unique_ptr<SimpleWeb::ServerBase<nvhttp::SunshineHTTPS>> https_server;  ///< Paired server.
     std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTP>> http_server;  ///< Plain server.
@@ -718,4 +925,143 @@ TEST_F(SdsHttpTest, ParkedLongPollDoesNotBlockOtherRequestsAndEndsWithTheStream)
   const auto ended = poll.get();
   ASSERT_EQ(ended.status, 200);
   EXPECT_EQ(nlohmann::json::parse(ended.body)["events"][0]["type"], "stream_ended");
+}
+
+TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
+  // Missing or invalid Upgrade / Connection headers must fail with 400.
+  {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/lossless-stream").status, 400);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/lossless-stream", "", {{"Upgrade", "websocket"}, {"Connection", "Upgrade"}}).status, 400);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/lossless-stream", "", {{"Upgrade", "sds-lossless-v1"}}).status, 400);
+  }
+
+  // Valid upgrade headers without an active lossless session must fail with 409 no_active_stream.
+  {
+    lossless_peer_t peer(https_port, client_a);
+    ASSERT_FALSE(peer.error);
+    peer.send(
+      "GET /sds/v1/lossless-stream HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\n"
+      "Upgrade: sds-lossless-v1\r\n"
+      "Connection: Upgrade\r\n"
+      "\r\n"
+    );
+    ASSERT_FALSE(peer.error);
+    std::string head;
+    ASSERT_TRUE(peer.read_http_head(head));
+    EXPECT_NE(head.find("HTTP/1.1 409 "), std::string::npos) << head;
+  }
+
+  // Activate lossless session for client A and upgrade over mTLS.
+  set_lossless_session(client_a.cert_pem, true, sds::lossless::hash_algo_e::crc32c, "cpu");
+
+  lossless_peer_t peer(https_port, client_a);
+  ASSERT_FALSE(peer.error);
+  peer.send(
+    "GET /sds/v1/lossless-stream HTTP/1.1\r\n"
+    "Host: 127.0.0.1\r\n"
+    "Upgrade: sds-lossless-v1\r\n"
+    "Connection: Upgrade\r\n"
+    "\r\n"
+  );
+  ASSERT_FALSE(peer.error);
+
+  std::string upgrade_head;
+  ASSERT_TRUE(peer.read_http_head(upgrade_head));
+  EXPECT_TRUE(upgrade_head.starts_with("HTTP/1.1 101 Switching Protocols\r\n")) << upgrade_head;
+  EXPECT_NE(upgrade_head.find("Upgrade: sds-lossless-v1\r\n"), std::string::npos) << upgrade_head;
+  EXPECT_NE(upgrade_head.find("Connection: Upgrade\r\n"), std::string::npos) << upgrade_head;
+
+  sds::drain_for_test();
+  ASSERT_TRUE(sds::lossless_wanted());
+
+  const int w = 160;
+  const int h = 96;
+  const int stride = w * 4;
+  auto make_bgra = [&](std::uint8_t base_r, std::uint8_t base_g, std::uint8_t base_b) {
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(stride) * h);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+        buf[off + 0] = static_cast<std::uint8_t>((base_b + x * 3 + y) & 0xFFu);
+        buf[off + 1] = static_cast<std::uint8_t>((base_g + x + y * 5) & 0xFFu);
+        buf[off + 2] = static_cast<std::uint8_t>((base_r + x * 7 + y * 2) & 0xFFu);
+        buf[off + 3] = static_cast<std::uint8_t>((x ^ y) & 0xFFu);
+      }
+    }
+    return buf;
+  };
+
+  auto verify_rgb24 = [&](const std::uint8_t *decoded, const std::vector<std::uint8_t> &expected) {
+    ASSERT_NE(decoded, nullptr);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+        ASSERT_EQ(decoded[off + 0], expected[off + 0]) << "B (" << x << "," << y << ")";
+        ASSERT_EQ(decoded[off + 1], expected[off + 1]) << "G (" << x << "," << y << ")";
+        ASSERT_EQ(decoded[off + 2], expected[off + 2]) << "R (" << x << "," << y << ")";
+      }
+    }
+  };
+
+  const auto f1 = make_bgra(10, 40, 80);
+  auto f2 = f1;
+  for (int y = 16; y < 48; ++y) {
+    for (int x = 32; x < 96; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+      f2[off + 0] = 220;
+      f2[off + 1] = 15;
+      f2[off + 2] = 250;
+    }
+  }
+
+  sds::lossless::cpu_decoder_t dec(2);
+  std::vector<std::uint8_t> pkt;
+  sds::lossless::frame_header_t hdr {};
+  sds::lossless::decode_stats_t dstats {};
+
+  // Frame 1: keyframe with CRC32C
+  sds::submit_lossless_bgra_frame(f1.data(), stride, w, h, 1000);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  EXPECT_NE((hdr.flags & sds::lossless::FLAG_KEYFRAME), 0u);
+  EXPECT_EQ(hdr.hash_algo, sds::lossless::hash_algo_e::crc32c);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
+  verify_rgb24(dec.current_bgra(), f1);
+
+  // Frame 2: delta with CRC32C
+  sds::submit_lossless_bgra_frame(f2.data(), stride, w, h, 2000);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  EXPECT_EQ((hdr.flags & sds::lossless::FLAG_KEYFRAME), 0u);
+  EXPECT_EQ(hdr.hash_algo, sds::lossless::hash_algo_e::crc32c);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
+  verify_rgb24(dec.current_bgra(), f2);
+
+  // Send set_hash_algo(blake3) followed by request_keyframe and verify next frame is a BLAKE3 keyframe.
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE * 2> ctrl {};
+  sds::lossless::serialize_control_msg(
+    sds::lossless::control_msg_e::set_hash_algo,
+    static_cast<std::uint32_t>(sds::lossless::hash_algo_e::blake3),
+    ctrl.data()
+  );
+  sds::lossless::serialize_control_msg(
+    sds::lossless::control_msg_e::request_keyframe,
+    0,
+    ctrl.data() + sds::lossless::CONTROL_MSG_SIZE
+  );
+  peer.send_bytes(ctrl.data(), ctrl.size());
+  ASSERT_FALSE(peer.error);
+
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  EXPECT_NE((hdr.flags & sds::lossless::FLAG_KEYFRAME), 0u);
+  EXPECT_EQ(hdr.hash_algo, sds::lossless::hash_algo_e::blake3);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
+  verify_rgb24(dec.current_bgra(), f2);
+
+  // Stop the lossless session and verify the upgraded TLS stream closes cleanly.
+  set_lossless_session(client_a.cert_pem, false);
+  EXPECT_TRUE(peer.wait_closed());
 }
