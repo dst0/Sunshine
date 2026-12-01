@@ -1077,6 +1077,45 @@ TEST_F(SdsMicTest, ReceiverRoutesPingsAndPacketsOverRealUdp) {
   h.session->shutdown();
 }
 
+TEST_F(SdsMicTest, AnEndpointBoundToOneSessionCannotBeBoundByAnother) {
+  const auto loopback = boost::asio::ip::address_v4::loopback();
+  auto victim_cfg = make_config();
+  victim_cfg.expected_address = loopback;
+  auto victim = make_session(std::move(victim_cfg));
+  auto attacker_cfg = make_config();
+  attacker_cfg.expected_address = loopback;
+  attacker_cfg.ping_payload = "00112233445566FF";
+  auto attacker = make_session(std::move(attacker_cfg));
+  ASSERT_EQ(victim.session->start(), 0);
+  ASSERT_EQ(attacker.session->start(), 0);
+
+  // The other client's session is registered first, so it would win routing by endpoint.
+  sds::mic::receiver_t receiver;
+  ASSERT_EQ(receiver.add(attacker.session, {loopback, 0}), 0);
+  ASSERT_EQ(receiver.add(victim.session, {loopback, 0}), 0);
+
+  const udp::endpoint shared {loopback, 50123};
+  EXPECT_EQ(receiver.route(make_ping(test_ping_payload), shared), result_e::ping_bound);
+  EXPECT_EQ(receiver.route(make_ping("00112233445566FF"), shared), result_e::ping_rejected) << "the endpoint is already bound";
+  EXPECT_FALSE(attacker.session->bound_endpoint());
+  EXPECT_EQ(receiver.route(make_ping(test_ping_payload, 2), shared), result_e::ping_keepalive);
+
+  // The victim's audio still reaches its own session.
+  sds::mic::packet_cipher_t encryptor {test_key};
+  EXPECT_EQ(receiver.route(encryptor.encrypt(1, 960, std::vector<std::uint8_t> {7}), shared), result_e::accepted);
+  EXPECT_EQ(victim.session->count(result_e::accepted), 1u);
+  EXPECT_EQ(attacker.session->count(result_e::dropped_auth), 0u);
+
+  // Another endpoint of the same address is still free for the second session.
+  const udp::endpoint other {loopback, 50124};
+  EXPECT_EQ(receiver.route(make_ping("00112233445566FF"), other), result_e::ping_bound);
+
+  receiver.remove(attacker.session);
+  receiver.remove(victim.session);
+  attacker.session->shutdown();
+  victim.session->shutdown();
+}
+
 TEST_F(SdsMicTest, AdvertisingRequiresSwitchPermissionAndSink) {
   const auto &cert = paired_certificate();
   bool sink_available = true;
@@ -1401,3 +1440,4 @@ TEST(SdsMicPipewireLiveTest, VirtualSourceCarriesAudioToARecorder) {
   EXPECT_EQ(run_command("pw-cli ls Node 2>/dev/null").find("sunshine-mic"), std::string::npos);
 }
 #endif
+
