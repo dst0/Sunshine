@@ -266,6 +266,98 @@ namespace http {
     return std::unique_lock<std::mutex> {*host_state_mutex()};
   }
 
+  std::string connection_source_key(const std::string_view remote_address) {
+    boost::system::error_code ec;
+    const auto address = boost::asio::ip::make_address(std::string {remote_address}, ec);
+    return ec ? std::string {remote_address} : net::addr_to_normalized_string(address);
+  }
+
+  /**
+   * @brief Counters shared by an admission and its connection slots.
+   */
+  struct connection_slot_t::state_t {
+    std::mutex mutex;  ///< Protects the counters.
+    admission_limits_t limits;  ///< Immutable limits.
+    std::size_t pre_auth = 0;  ///< Unauthenticated connections.
+    std::size_t authenticated = 0;  ///< Authenticated connections.
+    std::map<std::string, std::size_t, std::less<>> sources;  ///< Unauthenticated connections per source (entries erased at zero).
+
+    /**
+     * @brief Return one pre-authentication slot while the mutex is held.
+     *
+     * @param source Source key.
+     */
+    void release_pre_auth_locked(const std::string &source) {
+      --pre_auth;
+      if (const auto it = sources.find(source); it != sources.end() && --it->second == 0) {
+        sources.erase(it);
+      }
+    }
+  };
+
+  connection_slot_t::~connection_slot_t() {
+    if (!state_) {
+      return;
+    }
+    std::lock_guard lock {state_->mutex};
+    if (authenticated_) {
+      --state_->authenticated;
+    } else {
+      state_->release_pre_auth_locked(source_);
+    }
+  }
+
+  bool connection_slot_t::promote() {
+    if (!state_) {
+      return false;
+    }
+    std::lock_guard lock {state_->mutex};
+    if (authenticated_) {
+      return true;
+    }
+    if (state_->authenticated >= state_->limits.authenticated) {
+      return false;
+    }
+    ++state_->authenticated;
+    state_->release_pre_auth_locked(source_);
+    authenticated_ = true;
+    return true;
+  }
+
+  bool connection_slot_t::authenticated() const {
+    if (!state_) {
+      return false;
+    }
+    std::lock_guard lock {state_->mutex};
+    return authenticated_;
+  }
+
+  connection_admission_t::connection_admission_t(const admission_limits_t limits):
+      state_(std::make_shared<connection_slot_t::state_t>()) {
+    state_->limits = limits;
+  }
+
+  std::shared_ptr<connection_slot_t> connection_admission_t::try_admit(const std::string_view remote_address) {
+    auto source = connection_source_key(remote_address);
+    std::lock_guard lock {state_->mutex};
+    const auto it = state_->sources.find(source);
+    const auto from_source = it == state_->sources.end() ? 0 : it->second;
+    if (state_->pre_auth >= state_->limits.pre_auth || from_source >= state_->limits.pre_auth_per_source) {
+      return nullptr;
+    }
+    auto slot = std::make_shared<connection_slot_t>();
+    ++state_->pre_auth;
+    ++state_->sources[source];
+    slot->state_ = state_;
+    slot->source_ = std::move(source);
+    return slot;
+  }
+
+  admission_usage_t connection_admission_t::usage() const {
+    std::lock_guard lock {state_->mutex};
+    return {state_->pre_auth, state_->authenticated};
+  }
+
   connection_limiter_t::connection_limiter_t(const std::size_t max_connections):
       state_(std::make_shared<state_t>(max_connections)) {}
 

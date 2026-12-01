@@ -557,6 +557,9 @@ namespace SimpleWeb {
       std::size_t thread_pool_size {1};
       long timeout_request {5};
       long timeout_content {300};
+      /// TLS handshake and first-byte deadline in milliseconds, so silent unauthenticated sockets
+      /// release their admission slot quickly; 0 falls back to timeout_request.
+      long timeout_handshake_ms {2000};
       std::size_t max_request_streambuf_size {std::numeric_limits<std::size_t>::max()};
       std::size_t max_request_header_size {64 * 1024};
       std::string address;
@@ -919,6 +922,7 @@ namespace SimpleWeb {
         cfg.key_file = config.key_file.empty() ? nullptr : config.key_file.c_str();
         cfg.verify_file = config.verify_file.empty() ? nullptr : config.verify_file.c_str();
         cfg.require_client_cert = config.require_client_cert || static_cast<bool>(on_verify_client);
+        cfg.timeout_handshake_ms = config.timeout_handshake_ms > 0 ? static_cast<std::uint64_t>(config.timeout_handshake_ms) : 0;
 
         SdsHttpServerCallbacks cbs {};
         cbs.user_data = this;

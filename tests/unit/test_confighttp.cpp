@@ -2838,3 +2838,28 @@ TEST_F(ConfigHttpTest, StateChangingHandlersRunUnderTheHostStateLockAfterAuthent
   }
 }
 
+// Test: one peer's silent sockets only fill its share of the pre-auth pool, and a login moves the
+// connection to the authenticated budget.
+TEST_F(ConfigHttpTest, SilentSocketsFromOnePeerDoNotLockOutTheWebUi) {
+  boost::asio::io_context io;
+  std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> silent;
+  for (int i = 0; i < 70; ++i) {
+    auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+    boost::system::error_code ec;
+    socket->open(boost::asio::ip::tcp::v4(), ec);
+    socket->bind({boost::asio::ip::make_address("127.0.0.2"), 0}, ec);
+    socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    silent.push_back(std::move(socket));
+  }
+
+  // The admin gets in at once instead of waiting for the silent sockets to time out.
+  SimpleWeb::CaseInsensitiveMultimap auth_headers;
+  auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  SimpleWeb::Client<SimpleWeb::HTTPS> admin {std::format("127.0.0.1:{}", port), false};
+  admin.config.timeout = 10;
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(admin.request("GET", "/auth-test", "", auth_headers)->status_code, "200 OK");
+  EXPECT_EQ(admin.request("GET", "/auth-test", "", auth_headers)->status_code, "200 OK");
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {2});
+}

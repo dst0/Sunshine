@@ -85,6 +85,7 @@ typedef struct {
   const char *key_file;
   const char *verify_file;
   bool require_client_cert;
+  uint64_t timeout_handshake_ms;  ///< TLS handshake and first-byte deadline; 0 uses timeout_request_secs.
 } SdsHttpServerConfig;
 
 typedef struct {

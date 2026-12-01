@@ -11,8 +11,10 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // lib includes
 #include <Simple-Web-Server/utility.hpp>
@@ -193,6 +195,71 @@ TEST_F(BaseTest, ConnectionLimiterEnforcesCapAndReleasesSlotsOnDestruction) {
   auto lease3 = limiter.try_acquire();
   ASSERT_NE(lease3, nullptr);
   EXPECT_EQ(limiter.try_acquire(), nullptr);
+}
+
+TEST_F(BaseTest, ConnectionAdmissionCapsUnauthenticatedSocketsPerSourceAndOverall) {
+  http::connection_admission_t admission {{.pre_auth = 6, .pre_auth_per_source = 2, .authenticated = 3}};
+  std::vector<std::shared_ptr<http::connection_slot_t>> held;
+
+  // One source only gets its share of the pre-auth pool...
+  held.push_back(admission.try_admit("192.0.2.1"));
+  held.push_back(admission.try_admit("::ffff:192.0.2.1"));  // IPv4-mapped is the same source.
+  EXPECT_EQ(admission.try_admit("192.0.2.1"), nullptr);
+  // ...while other sources still get in until the pool itself is full.
+  held.push_back(admission.try_admit("192.0.2.2"));
+  held.push_back(admission.try_admit("192.0.2.2"));
+  held.push_back(admission.try_admit("2001:db8::1"));
+  held.push_back(admission.try_admit("2001:db8::2"));
+  for (const auto &slot : held) {
+    ASSERT_NE(slot, nullptr);
+  }
+  EXPECT_EQ(admission.try_admit("198.51.100.7"), nullptr);
+  EXPECT_EQ(admission.usage().pre_auth, 6u);
+  EXPECT_EQ(admission.usage().authenticated, 0u);
+
+  // Closing a pre-auth socket returns its source's slot.
+  held.erase(held.begin());
+  auto again = admission.try_admit("192.0.2.1");
+  ASSERT_NE(again, nullptr);
+  EXPECT_EQ(admission.usage().pre_auth, 6u);
+}
+
+TEST_F(BaseTest, ConnectionAdmissionChargesTheAuthenticatedBudgetOnlyAfterPromotion) {
+  http::connection_admission_t admission {{.pre_auth = 2, .pre_auth_per_source = 2, .authenticated = 2}};
+  auto first = admission.try_admit("192.0.2.1");
+  auto second = admission.try_admit("192.0.2.1");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(admission.try_admit("192.0.2.1"), nullptr);
+
+  // Promotion frees the pre-auth slot for the next unauthenticated socket.
+  EXPECT_TRUE(first->promote());
+  EXPECT_TRUE(first->authenticated());
+  EXPECT_TRUE(first->promote()) << "promotion is idempotent";
+  EXPECT_EQ(admission.usage().pre_auth, 1u);
+  EXPECT_EQ(admission.usage().authenticated, 1u);
+  auto third = admission.try_admit("192.0.2.1");
+  ASSERT_NE(third, nullptr);
+
+  // The authenticated budget is enforced at promotion; a refused socket keeps its pre-auth slot.
+  EXPECT_TRUE(second->promote());
+  EXPECT_FALSE(third->promote());
+  EXPECT_FALSE(third->authenticated());
+  EXPECT_EQ(admission.usage().authenticated, 2u);
+  EXPECT_EQ(admission.usage().pre_auth, 1u);
+
+  first.reset();
+  EXPECT_TRUE(third->promote());
+  second.reset();
+  third.reset();
+  EXPECT_EQ(admission.usage().pre_auth, 0u);
+  EXPECT_EQ(admission.usage().authenticated, 0u);
+
+  http::connection_slot_t detached;
+  EXPECT_FALSE(detached.promote());
+  EXPECT_FALSE(detached.authenticated());
+  EXPECT_EQ(http::connection_source_key("::ffff:203.0.113.9"), "203.0.113.9");
+  EXPECT_EQ(http::connection_source_key("not an address"), "not an address");
 }
 
 TEST_F(BaseTest, HostStateLockIsOneProcessWideMutex) {

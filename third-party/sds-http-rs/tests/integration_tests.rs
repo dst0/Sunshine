@@ -443,6 +443,7 @@ fn pq_tls13_only_rejects_tls12_and_classical_kx() {
             key_file: Some(srv_creds.key_path.to_string_lossy().into_owned()),
             verify_file: None,
             require_client_cert: false,
+            timeout_handshake_ms: 0,
         },
         false,
     );
@@ -610,6 +611,7 @@ fn mtls_rejects_missing_cert_mismatched_signature_and_calls_verify_failed() {
             key_file: Some(srv_creds.key_path.to_string_lossy().into_owned()),
             verify_file: None,
             require_client_cert: true,
+            timeout_handshake_ms: 0,
         },
         true,
     );
@@ -728,6 +730,7 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
             key_file: None,
             verify_file: None,
             require_client_cert: false,
+            timeout_handshake_ms: 0,
         },
         false,
     );
@@ -857,6 +860,7 @@ fn slowloris_header_drip_times_out_within_single_deadline() {
             key_file: None,
             verify_file: None,
             require_client_cert: false,
+            timeout_handshake_ms: 0,
         },
         false,
     );
@@ -898,6 +902,74 @@ fn slowloris_header_drip_times_out_within_single_deadline() {
     srv.stop();
 }
 
+/// Blocks until the peer closes `sock` (EOF or reset) or `limit` elapses; returns the wait.
+fn wait_for_peer_close(sock: &mut std::net::TcpStream, limit: Duration) -> Option<Duration> {
+    let start = std::time::Instant::now();
+    sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut buf = [0u8; 256];
+    while start.elapsed() < limit {
+        match std::io::Read::read(sock, &mut buf) {
+            Ok(0) => return Some(start.elapsed()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => return Some(start.elapsed()),
+        }
+    }
+    None
+}
+
+#[test]
+fn silent_sockets_are_closed_by_the_handshake_and_first_byte_deadline() {
+    let srv_creds = generate_cert("hs_deadline_srv", "localhost");
+    let settings = |is_https: bool| ServerSettings {
+        port: 0,
+        thread_pool_size: 2,
+        timeout_request_secs: 5,
+        timeout_content_secs: 5,
+        max_request_streambuf_size: 4096,
+        max_request_header_size: 4096,
+        address: "127.0.0.1".into(),
+        reuse_address: true,
+        is_https,
+        cert_file: is_https.then(|| srv_creds.cert_path.to_string_lossy().into_owned()),
+        key_file: is_https.then(|| srv_creds.key_path.to_string_lossy().into_owned()),
+        verify_file: None,
+        require_client_cert: false,
+        timeout_handshake_ms: 300,
+    };
+
+    // Plain HTTP: a socket that never sends its first byte is closed after ~300 ms, well
+    // before the 5 s request timeout that used to bound it.
+    let mut plain = RunningTestServer::start(settings(false), false);
+    let mut silent = std::net::TcpStream::connect(("127.0.0.1", plain.port)).unwrap();
+    let waited = wait_for_peer_close(&mut silent, Duration::from_secs(4)).expect("silent plain socket stays open");
+    assert!(waited < Duration::from_secs(2), "closed after {waited:?}");
+    assert!(wait_until(|| plain.state.errors.lock().unwrap().contains(&ErrorKind::TimedOut)));
+    assert_eq!(plain.state.dispatched_count.load(Ordering::SeqCst), 0);
+
+    // The deadline only covers the first request: an idle keep-alive gap longer than it is fine.
+    let mut keep_alive = std::net::TcpStream::connect(("127.0.0.1", plain.port)).unwrap();
+    keep_alive.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0u8; 256];
+    for _ in 0..2 {
+        keep_alive.write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let n = std::io::Read::read(&mut keep_alive, &mut buf).unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+        thread::sleep(Duration::from_millis(700));
+    }
+    assert_eq!(plain.state.dispatched_count.load(Ordering::SeqCst), 2);
+    plain.stop();
+
+    // HTTPS: a TCP peer that never sends a ClientHello is dropped by the handshake deadline.
+    let mut tls = RunningTestServer::start(settings(true), false);
+    let mut no_hello = std::net::TcpStream::connect(("127.0.0.1", tls.port)).unwrap();
+    let waited = wait_for_peer_close(&mut no_hello, Duration::from_secs(4)).expect("silent TLS socket stays open");
+    assert!(waited < Duration::from_secs(2), "closed after {waited:?}");
+    assert!(wait_until(|| tls.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert_eq!(tls.state.dispatched_count.load(Ordering::SeqCst), 0);
+    tls.stop();
+}
+
 #[test]
 fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
     let mut srv = RunningTestServer::start(
@@ -915,6 +987,7 @@ fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
             key_file: None,
             verify_file: None,
             require_client_cert: false,
+            timeout_handshake_ms: 0,
         },
         false,
     );
@@ -990,6 +1063,7 @@ fn client_default_port_crlf_rejection_and_response_smuggling_rejection() {
             key_file: None,
             verify_file: None,
             require_client_cert: false,
+            timeout_handshake_ms: 0,
         },
         false,
     );
@@ -1215,6 +1289,7 @@ fn pq_tls13_http_upgrade_raw_binary_stream_and_backpressure() {
                 key_file: Some(srv_cert.key_path.to_string_lossy().into_owned()),
                 verify_file: None,
                 require_client_cert: true,
+                timeout_handshake_ms: 0,
             },
             cbs,
         )
@@ -1429,6 +1504,7 @@ fn upgrade_stream_closes_cleanly_on_server_shutdown_and_fires_on_closed_once() {
                 key_file: Some(srv_cert.key_path.to_string_lossy().into_owned()),
                 verify_file: None,
                 require_client_cert: true,
+                timeout_handshake_ms: 0,
             },
             cbs,
         )

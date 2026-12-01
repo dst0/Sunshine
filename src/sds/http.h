@@ -16,8 +16,10 @@
 namespace sds::http {
   /** @brief Limits spanning socket admission, body buffering and asynchronous response writes. */
   struct transport_limits_t {
-    std::size_t connections = 64;  ///< Accepted sockets, including TLS/header work.
+    std::size_t connections = 64;  ///< Connections with a verified client certificate (charged after TLS verification).
     std::size_t client_connections = 8;  ///< Connections per verified certificate.
+    std::size_t pre_auth_connections = 32;  ///< Sockets still in the TLS handshake or client verification, all peers.
+    std::size_t pre_auth_per_source = 8;  ///< Unverified sockets per source address (a client opens up to six at once).
     std::size_t bytes = 256 * 1024 * 1024;  ///< Aggregate body/output copy reservations.
     std::size_t client_bytes = 128 * 1024 * 1024;  ///< Reservations per certificate.
     long content_timeout = 35;  ///< Finite body/send timeout, above the maximum event poll.
@@ -25,7 +27,8 @@ namespace sds::http {
 
   /** @brief Current transport reservations; counters remain readable after server shutdown. */
   struct transport_usage_t {
-    std::size_t connections = 0;  ///< Accepted connections.
+    std::size_t connections = 0;  ///< Connections with a verified client certificate.
+    std::size_t pre_auth_connections = 0;  ///< Accepted sockets that have not been verified yet.
     std::size_t requests = 0;  ///< Admitted requests still buffering, executing or sending.
     std::size_t bytes = 0;  ///< Reserved body/output copies.
   };

@@ -703,6 +703,10 @@ namespace confighttp {
 
     switch (const auto result = webui_auth::authenticate(authorization, remote); result.outcome) {
       case webui_auth::outcome_e::authenticated:
+        if (auto slot = std::static_pointer_cast<http::connection_slot_t>(request->connection_context())) {
+          // A full authenticated budget keeps the connection in the pre-auth pool; the request still proceeds.
+          slot->promote();
+        }
         return true;
       case webui_auth::outcome_e::locked_out:
         send_too_many_requests(response, request, result.retry_after);
@@ -2716,15 +2720,9 @@ namespace confighttp {
     server.config.max_request_streambuf_size = MAX_REQUEST_SIZE;
     server.config.max_request_header_size = 64 * 1024;
     server.config.timeout_content = 30;
-    auto limiter = std::make_shared<http::connection_limiter_t>(64);
-    server.on_connection_accepted = [limiter](const req_https_t &request) {
-      auto lease = limiter->try_acquire();
-      if (!lease) {
-        return false;
-      }
-      request->connection_context(std::move(lease));
-      return true;
-    };
+    // Connections stay in the small per-source pre-auth pool until a request on them passes
+    // authenticate(), which charges the authenticated budget instead.
+    http::connection_admission_t::install(server, http::admission_limits_t {}, false);
     server.on_request_header = [](const req_https_t &request) {
       return http::validate_request_framing(request->raw_header, request->header, MAX_REQUEST_SIZE);
     };

@@ -122,15 +122,8 @@ namespace nvhttp {
       config.max_request_streambuf_size = HTTPS_MAX_REQUEST_SIZE;
       config.max_request_header_size = 64 * 1024;
       config.timeout_content = 30;
-      auto limiter = std::make_shared<http::connection_limiter_t>(64);
-      on_connection_accepted = [limiter](const std::shared_ptr<Request> &request) {
-        auto lease = limiter->try_acquire();
-        if (!lease) {
-          return false;
-        }
-        request->connection_context(std::move(lease));
-        return true;
-      };
+      // Unauthenticated sockets get a small per-source pool; verified clients a separate budget.
+      http::connection_admission_t::install(*this, http::admission_limits_t {}, true);
       serialize_gamestream_handlers(*this);
       on_connection_closed = [](const std::uint64_t connection_id) {
         forget_verified_client(connection_id);
@@ -187,15 +180,8 @@ namespace nvhttp {
       config.max_request_streambuf_size = HTTP_MAX_REQUEST_SIZE;
       config.max_request_header_size = 64 * 1024;
       config.timeout_content = 30;
-      auto limiter = std::make_shared<http::connection_limiter_t>(64);
-      on_connection_accepted = [limiter](const std::shared_ptr<Request> &request) {
-        auto lease = limiter->try_acquire();
-        if (!lease) {
-          return false;
-        }
-        request->connection_context(std::move(lease));
-        return true;
-      };
+      // Nothing on this port authenticates: every connection stays in the per-source-capped pool.
+      http::connection_admission_t::install(*this, http::admission_limits_t {}, false);
       serialize_gamestream_handlers(*this);
       on_request_header = [](const std::shared_ptr<Request> &request) {
         return http::validate_request_framing(request->raw_header, request->header, HTTP_MAX_REQUEST_SIZE);

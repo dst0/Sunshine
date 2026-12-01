@@ -337,6 +337,10 @@ pub struct ServerSettings {
     pub key_file: Option<String>,
     pub verify_file: Option<String>,
     pub require_client_cert: bool,
+    /// Deadline for the TLS handshake and for the first byte of the first request, in
+    /// milliseconds, so silent unauthenticated sockets release their admission slot quickly.
+    /// Zero falls back to `timeout_request_secs`.
+    pub timeout_handshake_ms: u64,
 }
 
 struct CxxConnectionGuard {
@@ -637,6 +641,27 @@ fn timeout_duration(secs: i64) -> Option<Duration> {
     }
 }
 
+/// Handshake and first-byte deadline; falls back to the request timeout when unset.
+fn handshake_duration(settings: &ServerSettings) -> Option<Duration> {
+    if settings.timeout_handshake_ms > 0 {
+        Some(Duration::from_millis(settings.timeout_handshake_ms))
+    } else {
+        timeout_duration(settings.timeout_request_secs)
+    }
+}
+
+/// Earlier of two optional deadlines.
+fn earliest(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
 async fn run_with_timeout<F, T>(dur: Option<Duration>, fut: F) -> Result<T, ()>
 where
     F: std::future::Future<Output = T>,
@@ -715,13 +740,13 @@ async fn handle_connection(
         }
     }
 
-    let req_timeout = timeout_duration(settings.timeout_request_secs);
+    let hs_timeout = handshake_duration(&settings);
 
     if let Some(acceptor) = tls_acceptor {
         let hs_res = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown_rx) => return,
-            res = run_with_timeout(req_timeout, acceptor.accept(stream)) => res,
+            res = run_with_timeout(hs_timeout, acceptor.accept(stream)) => res,
         };
 
         let mut tls_stream = match hs_res {
@@ -865,6 +890,7 @@ async fn run_http_loop<S>(
     S: AsyncRead + AsyncWrite + StreamSockOpt + Unpin,
 {
     let req_timeout = timeout_duration(settings.timeout_request_secs);
+    let first_byte_timeout = handshake_duration(settings);
     let content_timeout = timeout_duration(settings.timeout_content_secs);
     let max_header = settings.max_request_header_size.max(1);
     let max_body = settings.max_request_streambuf_size;
@@ -876,6 +902,13 @@ async fn run_http_loop<S>(
         // 1. Read request head up to \r\n\r\n within a single req_timeout deadline across reads
         //    so slowloris 1-byte drips cannot extend the header deadline.
         let head_deadline = req_timeout.map(|d| tokio::time::Instant::now() + d);
+        // The first request must start within the short pre-authentication deadline; later
+        // keep-alive requests only use the regular header deadline.
+        let first_byte_deadline = if served_any {
+            None
+        } else {
+            first_byte_timeout.map(|d| tokio::time::Instant::now() + d)
+        };
         let head_end = loop {
             match scan_head_end(&read_buf, max_header) {
                 Ok(Some(idx)) => break idx,
@@ -904,10 +937,15 @@ async fn run_http_loop<S>(
                 }
             }
 
+            let read_deadline = if read_buf.is_empty() {
+                earliest(head_deadline, first_byte_deadline)
+            } else {
+                head_deadline
+            };
             let read_res = tokio::select! {
                 biased;
                 _ = wait_shutdown(shutdown_rx) => return,
-                res = run_until_deadline(head_deadline, stream.read(&mut tmp)) => res,
+                res = run_until_deadline(read_deadline, stream.read(&mut tmp)) => res,
             };
 
             match read_res {
