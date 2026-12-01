@@ -667,3 +667,165 @@ TEST(TileRefinerTest, BulkInvalidationCollapsesToResetAllAndExcludesCursorTiles)
   ASSERT_TRUE(parse_batch(body, reset_b));
   EXPECT_EQ(reset_b.flags & sds::tile_wire::FLAG_RESET_ALL, sds::tile_wire::FLAG_RESET_ALL);
 }
+
+TEST(TileRefinerTest, ThresholdZeroRefinesSubtleChromaTileToExactRgb24) {
+  sds::tile_refiner_t refiner(false);
+  EXPECT_EQ(refiner.chroma_error_threshold(), sds::tile_wire::CHROMA_ERROR_THRESHOLD);
+
+  // Subtle alternating chroma variation: error < 10 (skipped at default threshold 10)
+  constexpr int w = 128;
+  constexpr int h = 64;
+  std::vector<std::uint8_t> frame;
+  fill_bgra(frame, w, h, 120, 120, 120);
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::uint8_t r = (x % 2 == 0) ? 120 : 126;
+      set_pixel_bgra(frame, w, x, y, r, 120, 120);
+    }
+  }
+  ASSERT_FALSE(sds::tile_refiner_t::has_high_chroma_error_bgra(frame.data(), w * 4, 0, 0, 64, 64, 10));
+  ASSERT_TRUE(sds::tile_refiner_t::has_high_chroma_error_bgra(frame.data(), w * 4, 0, 0, 64, 64, 0));
+
+  refiner.set_chroma_error_threshold(0);
+  EXPECT_EQ(refiner.chroma_error_threshold(), 0);
+
+  const auto t0 = sds::tile_refiner_t::clock::now();
+  for (int i = 0; i < 3; ++i) {
+    refiner.process_frame_at(frame.data(), w * 4, w, h, t0 + i * 16ms);
+  }
+  // At threshold 0, both the subtle gradient tile (0,0) and flat tile (64,0) are refined
+  EXPECT_EQ(refiner.ready_queue_size(), 2u);
+
+  int st = 0;
+  std::string body;
+  refiner.poll_at("c1", std::nullopt, t0 + 32ms, [&](int s, std::string b) {
+    st = s;
+    body = std::move(b);
+  });
+  ASSERT_EQ(st, 200);
+  decoded_batch_t batch;
+  ASSERT_TRUE(parse_batch(body, batch));
+  ASSERT_EQ(batch.tiles.size(), 2u);
+
+  const auto &t00 = (batch.tiles[0].x == 0) ? batch.tiles[0] : batch.tiles[1];
+  EXPECT_EQ(t00.x, 0);
+  EXPECT_EQ(t00.y, 0);
+  EXPECT_FALSE(t00.is_clear);
+  ASSERT_EQ(t00.rgb.size(), 64u * 64u * 3u);
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::size_t idx = (static_cast<std::size_t>(y) * 64u + static_cast<std::size_t>(x)) * 3u;
+      const std::uint8_t expected_r = (x % 2 == 0) ? 120 : 126;
+      EXPECT_EQ(t00.rgb[idx + 0], expected_r);
+      EXPECT_EQ(t00.rgb[idx + 1], 120);
+      EXPECT_EQ(t00.rgb[idx + 2], 120);
+    }
+  }
+}
+
+TEST(TileRefinerTest, HigherThresholdSkipsModerateChromaTileAndClampsBounds) {
+  sds::tile_refiner_t refiner(false);
+  refiner.set_chroma_error_threshold(-5);
+  EXPECT_EQ(refiner.chroma_error_threshold(), 0);
+  refiner.set_chroma_error_threshold(99);
+  EXPECT_EQ(refiner.chroma_error_threshold(), sds::tile_wire::MAX_CHROMA_ERROR_THRESHOLD);
+
+  constexpr int w = 128;
+  constexpr int h = 64;
+  std::vector<std::uint8_t> frame;
+  fill_bgra(frame, w, h, 30, 32, 36);
+  // Tile (0,0): moderate chroma error (refined at 10, skipped at 26)
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::uint8_t r = (x % 2 == 0) ? 100 : 136;
+      set_pixel_bgra(frame, w, x, y, r, 120, 120);
+    }
+  }
+  ASSERT_TRUE(sds::tile_refiner_t::has_high_chroma_error_bgra(frame.data(), w * 4, 0, 0, 64, 64, 10));
+  ASSERT_FALSE(sds::tile_refiner_t::has_high_chroma_error_bgra(frame.data(), w * 4, 0, 0, 64, 64, 26));
+
+  // Tile (64,0): saturated 1px colored text (error >> 26)
+  draw_colored_text_glyph(frame, w, 64, 0);
+
+  refiner.set_chroma_error_threshold(26);
+  EXPECT_EQ(refiner.chroma_error_threshold(), 26);
+
+  const auto t0 = sds::tile_refiner_t::clock::now();
+  for (int i = 0; i < 3; ++i) {
+    refiner.process_frame_at(frame.data(), w * 4, w, h, t0 + i * 16ms);
+  }
+  ASSERT_EQ(refiner.ready_queue_size(), 1u);
+
+  int st = 0;
+  std::string body;
+  refiner.poll_at("c1", std::nullopt, t0 + 32ms, [&](int s, std::string b) {
+    st = s;
+    body = std::move(b);
+  });
+  ASSERT_EQ(st, 200);
+  decoded_batch_t batch;
+  ASSERT_TRUE(parse_batch(body, batch));
+  ASSERT_EQ(batch.tiles.size(), 1u);
+  EXPECT_EQ(batch.tiles[0].x, 64);
+  EXPECT_EQ(batch.tiles[0].y, 0);
+}
+
+TEST(TileRefinerTest, LoweringThresholdDynamicallyRefinesAlreadySettledTiles) {
+  sds::tile_refiner_t refiner(false);
+  refiner.set_chroma_error_threshold(26);
+
+  constexpr int w = 128;
+  constexpr int h = 64;
+  std::vector<std::uint8_t> frame;
+  fill_bgra(frame, w, h, 30, 32, 36);
+  // Tile (0,0): moderate chroma error (skipped at 26, refined at <= 10)
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::uint8_t r = (x % 2 == 0) ? 100 : 136;
+      set_pixel_bgra(frame, w, x, y, r, 120, 120);
+    }
+  }
+  // Tile (64,0): high chroma text (refined immediately at 26)
+  draw_colored_text_glyph(frame, w, 64, 0);
+
+  const auto t0 = sds::tile_refiner_t::clock::now();
+  for (int i = 0; i < 3; ++i) {
+    refiner.process_frame_at(frame.data(), w * 4, w, h, t0 + i * 16ms);
+  }
+
+  // Drain tile (64,0) so it becomes client_active = true while tile (0,0) remains skipped
+  {
+    int st = 0;
+    std::string body;
+    refiner.poll_at("c1", std::nullopt, t0 + 32ms, [&](int s, std::string b) {
+      st = s;
+      body = std::move(b);
+    });
+    ASSERT_EQ(st, 200);
+    decoded_batch_t b;
+    ASSERT_TRUE(parse_batch(body, b));
+    ASSERT_EQ(b.tiles.size(), 1u);
+    EXPECT_EQ(b.tiles[0].x, 64);
+  }
+  EXPECT_EQ(refiner.ready_queue_size(), 0u);
+
+  // Lower threshold from 26 -> 0 and process one identical frame:
+  // previously skipped settled tile (0,0) must refine immediately, while client_active (64,0) is not re-sent.
+  refiner.set_chroma_error_threshold(0);
+  refiner.process_frame_at(frame.data(), w * 4, w, h, t0 + 48ms);
+  ASSERT_EQ(refiner.ready_queue_size(), 1u);
+
+  int st = 0;
+  std::string body;
+  refiner.poll_at("c1", std::nullopt, t0 + 48ms, [&](int s, std::string b) {
+    st = s;
+    body = std::move(b);
+  });
+  ASSERT_EQ(st, 200);
+  decoded_batch_t lowered_batch;
+  ASSERT_TRUE(parse_batch(body, lowered_batch));
+  ASSERT_EQ(lowered_batch.tiles.size(), 1u);
+  EXPECT_EQ(lowered_batch.tiles[0].x, 0);
+  EXPECT_EQ(lowered_batch.tiles[0].y, 0);
+  EXPECT_FALSE(lowered_batch.tiles[0].is_clear);
+}

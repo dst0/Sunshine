@@ -106,6 +106,13 @@ namespace stream {
      */
     bool tile_refinement_enabled(session_t &session);
     /**
+     * @brief Return the negotiated 4:2:0 chroma error threshold for this session (`0..32`).
+     *
+     * @param session Active streaming session.
+     * @return Chroma error threshold (default `10`).
+     */
+    int tile_refinement_threshold(session_t &session);
+    /**
      * @brief Return whether dedicated bit-exact SDLL v1 lossless mode is active for this session.
      *
      * @param session Active streaming session.

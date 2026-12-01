@@ -116,6 +116,7 @@ namespace rtsp_stream {
 
     // Adaptive dirty-tile lossless refinement negotiated on /launch or /resume
     bool tile_refinement = false;  ///< Adaptive dirty-tile refinement enabled for this launch session.
+    int tile_refinement_threshold = 10;  ///< Adaptive dirty-tile 4:2:0 chroma error threshold (0..32).
 
     // Dedicated bit-exact SDLL v1 lossless video mode negotiated on /launch or /resume
     bool lossless_mode = false;  ///< True bit-exact SDLL v1 lossless video mode enabled for this launch session.
@@ -175,6 +176,11 @@ namespace rtsp_stream {
    * @brief Check whether any running session uses adaptive tile refinement.
    */
   bool any_tile_refinement_session();
+
+  /**
+   * @brief Return the minimum chroma error threshold across running tile-refinement sessions (or `10` if none).
+   */
+  int get_tile_refinement_threshold();
 
   /**
    * @brief Check whether a running session of this client certificate uses SDLL lossless mode.

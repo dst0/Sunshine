@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -44,6 +45,7 @@
 #include "sds/http.h"
 #include "sds/permissions.h"
 #include "sds/sds.h"
+#include "sds/tile_refiner.h"
 #include "string_hash.h"
 #include "system_tray.h"
 #include "utility.h"
@@ -1451,23 +1453,51 @@ namespace nvhttp {
       return value.empty() || value == "0" || value == "1";
     }
 
+    bool parse_tile_refinement_threshold(std::string_view value, int &threshold_out) {
+      if (value.empty()) {
+        return false;
+      }
+      int parsed = 0;
+      const auto *begin = value.data();
+      const auto *end = value.data() + value.size();
+      const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+      if (ec != std::errc {} || ptr != end) {
+        return false;
+      }
+      if (parsed < 0 || parsed > sds::tile_wire::MAX_CHROMA_ERROR_THRESHOLD) {
+        return false;
+      }
+      threshold_out = parsed;
+      return true;
+    }
+
     bool validate_tile_refinement_request(
       std::string_view sds_tile_refinement,
+      std::optional<std::string_view> sds_tile_refinement_threshold,
       const rtsp_stream::launch_session_t &launch_session,
       std::string_view sds_chroma_mode,
       bool &tile_refinement_out,
+      int &tile_refinement_threshold_out,
       std::string_view &error_msg
     ) {
       tile_refinement_out = false;
-      if (sds_tile_refinement.empty()) {
-        return true;
-      }
+      tile_refinement_threshold_out = sds::tile_wire::CHROMA_ERROR_THRESHOLD;
       if (!is_binary_flag_or_empty(sds_tile_refinement)) {
         error_msg = "Invalid sdsTileRefinement parameter";
         return false;
       }
       tile_refinement_out = (sds_tile_refinement == "1");
-      if (tile_refinement_out && (launch_session.enable_hdr || !sds_chroma_mode.empty())) {
+      if (sds_tile_refinement_threshold.has_value()) {
+        if (!tile_refinement_out ||
+            !parse_tile_refinement_threshold(*sds_tile_refinement_threshold, tile_refinement_threshold_out)) {
+          error_msg = "Invalid sdsTileRefinementThreshold parameter";
+          return false;
+        }
+      }
+      if (!tile_refinement_out) {
+        return true;
+      }
+      if (launch_session.enable_hdr || !sds_chroma_mode.empty()) {
         error_msg = "sdsTileRefinement cannot be combined with HDR or sdsChromaMode";
         return false;
       }
@@ -1955,6 +1985,10 @@ namespace nvhttp {
       return;
     }
     const auto sds_tile_refinement = get_arg(args, "sdsTileRefinement", "");
+    std::optional<std::string_view> sds_tile_refinement_threshold;
+    if (const auto it = args.find("sdsTileRefinementThreshold"); it != args.end()) {
+      sds_tile_refinement_threshold = std::string_view {it->second};
+    }
     const auto sds_lossless_mode = get_arg(args, "sdsLosslessMode", "");
     const auto sds_lossless_hash = get_arg(args, "sdsLosslessHash", "");
     const auto sds_lossless_encoder = get_arg(args, "sdsLosslessEncoder", "");
@@ -1982,9 +2016,11 @@ namespace nvhttp {
     }
     if (!validate_tile_refinement_request(
           sds_tile_refinement,
+          sds_tile_refinement_threshold,
           *launch_session,
           sds_chroma_mode,
           launch_session->tile_refinement,
+          launch_session->tile_refinement_threshold,
           chroma_error
         )) {
       tree.put("root.gamesession", 0);
@@ -2166,6 +2202,10 @@ namespace nvhttp {
       return;
     }
     const auto sds_tile_refinement = get_arg(args, "sdsTileRefinement", "");
+    std::optional<std::string_view> sds_tile_refinement_threshold;
+    if (const auto it = args.find("sdsTileRefinementThreshold"); it != args.end()) {
+      sds_tile_refinement_threshold = std::string_view {it->second};
+    }
     const auto sds_lossless_mode = get_arg(args, "sdsLosslessMode", "");
     const auto sds_lossless_hash = get_arg(args, "sdsLosslessHash", "");
     const auto sds_lossless_encoder = get_arg(args, "sdsLosslessEncoder", "");
@@ -2188,9 +2228,11 @@ namespace nvhttp {
     }
     if (!validate_tile_refinement_request(
           sds_tile_refinement,
+          sds_tile_refinement_threshold,
           *launch_session,
           sds_chroma_mode,
           launch_session->tile_refinement,
+          launch_session->tile_refinement_threshold,
           chroma_error
         )) {
       tree.put("root.resume", 0);
@@ -2744,6 +2786,31 @@ namespace nvhttp {
 
     void reload_client_state() {
       load_state();
+    }
+
+    bool validate_tile_refinement_params(
+      std::string_view sds_tile_refinement,
+      std::optional<std::string_view> sds_tile_refinement_threshold,
+      bool enable_hdr,
+      std::string_view sds_chroma_mode,
+      bool &tile_refinement_out,
+      int &tile_refinement_threshold_out,
+      std::string &error_msg_out
+    ) {
+      rtsp_stream::launch_session_t launch_session {};
+      launch_session.enable_hdr = enable_hdr;
+      std::string_view err;
+      const bool ok = validate_tile_refinement_request(
+        sds_tile_refinement,
+        sds_tile_refinement_threshold,
+        launch_session,
+        sds_chroma_mode,
+        tile_refinement_out,
+        tile_refinement_threshold_out,
+        err
+      );
+      error_msg_out = std::string {err};
+      return ok;
     }
   }  // namespace test_support
 #endif

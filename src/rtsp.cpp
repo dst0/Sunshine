@@ -677,6 +677,23 @@ namespace rtsp_stream {
       return false;
     }
 
+    int get_tile_refinement_threshold() {
+      auto lg = _session_slots.lock();
+      bool found = false;
+      int min_threshold = 10;
+      for (const auto &slot : *_session_slots) {
+        if (stream::session::state(*slot) == stream::session::state_e::RUNNING &&
+            stream::session::tile_refinement_enabled(*slot)) {
+          const int threshold = stream::session::tile_refinement_threshold(*slot);
+          if (!found || threshold < min_threshold) {
+            min_threshold = threshold;
+            found = true;
+          }
+        }
+      }
+      return min_threshold;
+    }
+
     bool has_lossless_session(std::string_view cert) {
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
@@ -815,6 +832,10 @@ namespace rtsp_stream {
 
   bool any_tile_refinement_session() {
     return server.any_tile_refinement_session();
+  }
+
+  int get_tile_refinement_threshold() {
+    return server.get_tile_refinement_threshold();
   }
 
   bool has_lossless_session(std::string_view cert_pem) {
