@@ -22,6 +22,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1441,3 +1442,53 @@ TEST(SdsMicPipewireLiveTest, VirtualSourceCarriesAudioToARecorder) {
 }
 #endif
 
+#ifdef __linux__
+  // local includes
+  #include <src/platform/linux/mic_sinks.h>
+
+  // lib includes
+  #include <pulse/def.h>
+
+TEST(SdsMicPulseSinkTest, PlaybackStreamIsNeverMovedToAnotherSink) {
+  const auto flags = sds::mic::linux_sinks::pulse_playback_stream_flags();
+  EXPECT_NE(flags & PA_STREAM_DONT_MOVE, 0u) << "module-rescue-streams must not move microphone audio to the speakers";
+  EXPECT_NE(flags & PA_STREAM_ADJUST_LATENCY, 0u);
+}
+
+TEST(SdsMicPulseSinkTest, VirtualMicrophoneModulesStayLoadedUntilTheLastSessionStops) {
+  sds::mic::linux_sinks::shared_modules_t modules;
+  int loads = 0;
+  std::vector<std::vector<std::uint32_t>> unloads;
+  const auto load = [&loads]() -> std::optional<std::vector<std::uint32_t>> {
+    ++loads;
+    return std::vector<std::uint32_t> {7, 8};
+  };
+  const auto unload = [&unloads](const std::vector<std::uint32_t> &loaded) {
+    unloads.push_back(loaded);
+  };
+
+  ASSERT_TRUE(modules.acquire(load));
+  ASSERT_TRUE(modules.acquire(load));
+  EXPECT_EQ(loads, 1) << "concurrent sessions share one null sink and remap source";
+  EXPECT_EQ(modules.users(), 2u);
+  modules.release(unload);
+  EXPECT_TRUE(unloads.empty()) << "stopping one session keeps the other session's sink";
+  modules.release(unload);
+  ASSERT_EQ(unloads.size(), 1u);
+  EXPECT_EQ(unloads.front(), (std::vector<std::uint32_t> {7, 8}));
+  modules.release(unload);
+  EXPECT_EQ(unloads.size(), 1u) << "extra releases are ignored";
+
+  // A failed load registers nobody, and the next session loads again.
+  EXPECT_FALSE(modules.acquire([&loads]() -> std::optional<std::vector<std::uint32_t>> {
+    ++loads;
+    return std::nullopt;
+  }));
+  EXPECT_EQ(modules.users(), 0u);
+  ASSERT_TRUE(modules.acquire(load));
+  EXPECT_EQ(loads, 3);
+  modules.release(unload);
+  EXPECT_EQ(unloads.size(), 2u);
+  EXPECT_EQ(&sds::mic::linux_sinks::pulse_modules(), &sds::mic::linux_sinks::pulse_modules());
+}
+#endif
