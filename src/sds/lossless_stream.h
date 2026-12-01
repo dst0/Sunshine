@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -117,13 +118,16 @@ namespace sds::lossless {
     std::string encoder_pref_ {"auto"};
     std::unique_ptr<encoder_backend_t> encoder_;
 
-    // Pre-encode latest-frame-wins staging slot
+    // Pre-encode latest-frame-wins staging slot & end-to-end ACK pacing
+    static constexpr std::size_t kMaxInFlightFrames = 2;
     mutable std::mutex slot_mutex_;
     std::condition_variable slot_cv_;
     bool stopping_ = false;
     bool has_pending_ = false;
     bool resend_last_ = false;
     bool has_last_frame_ = false;
+    bool ack_pacing_enabled_ = false;
+    std::deque<std::uint32_t> unacked_frame_ids_;
     int pending_w_ = 0;
     int pending_h_ = 0;
     int pending_stride_ = 0;

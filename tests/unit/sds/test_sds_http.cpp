@@ -223,6 +223,11 @@ namespace {
       return error && error != boost::asio::error::timed_out;
     }
 
+    /** @brief Detect an unexpected frame without consuming data or closing the TLS connection. */
+    bool frame_bytes_waiting() {
+      return !rx_buf_.empty() || SSL_pending(socket.native_handle()) > 0 || socket.lowest_layer().available() > 0;
+    }
+
     /** @brief Close the underlying socket. */
     void close() {
       boost::system::error_code ignored;
@@ -1057,6 +1062,35 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
   ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
   EXPECT_NE((hdr.flags & sds::lossless::FLAG_KEYFRAME), 0u);
   EXPECT_EQ(hdr.hash_algo, sds::lossless::hash_algo_e::blake3);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
+  verify_rgb24(dec.current_bgra(), f2);
+
+  const auto control = [&](sds::lossless::control_msg_e type, std::uint32_t arg) {
+    std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> bytes {};
+    sds::lossless::serialize_control_msg(type, arg, bytes.data());
+    peer.send_bytes(bytes.data(), bytes.size());
+  };
+  using sds::lossless::control_msg_e;
+  control(control_msg_e::ack_frame, static_cast<std::uint32_t>(hdr.frame_id));
+  control(control_msg_e::request_keyframe, 0);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  const auto first_unacked = static_cast<std::uint32_t>(hdr.frame_id);
+  sds::submit_lossless_bgra_frame(f1.data(), stride, w, h, 3000);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  ASSERT_EQ(hdr.capture_ts_us, 3000u);
+
+  control(control_msg_e::ack_frame, first_unacked - 1);
+  control(control_msg_e::request_keyframe, 0);
+  control(control_msg_e::request_keyframe, 0);
+  std::this_thread::sleep_for(250ms);
+  ASSERT_FALSE(peer.frame_bytes_waiting());
+  sds::submit_lossless_bgra_frame(f1.data(), stride, w, h, 4000);
+  sds::submit_lossless_bgra_frame(f2.data(), stride, w, h, 5000);
+  control(control_msg_e::ack_frame, first_unacked);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  EXPECT_EQ(hdr.capture_ts_us, 5000u);
+  EXPECT_NE((hdr.flags & sds::lossless::FLAG_KEYFRAME), 0u);
   ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
   EXPECT_TRUE(dstats.hash_matched);
   verify_rgb24(dec.current_bgra(), f2);

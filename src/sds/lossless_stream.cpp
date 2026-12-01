@@ -117,8 +117,12 @@ namespace sds::lossless {
       {
         std::lock_guard lock {slot_mutex_};
         has_pending_ = false;
+        resend_last_ = false;
         has_last_frame_ = false;
+        ack_pacing_enabled_ = false;
+        unacked_frame_ids_.clear();
       }
+      slot_cv_.notify_all();
       {
         std::lock_guard lock {stream_mutex_};
         close_raw_stream_locked();
@@ -219,6 +223,8 @@ namespace sds::lossless {
     force_keyframe_.store(true, std::memory_order_release);
     {
       std::lock_guard lock {slot_mutex_};
+      ack_pacing_enabled_ = false;
+      unacked_frame_ids_.clear();
       if (has_last_frame_ && !last_frame_.empty() && last_w_ > 0 && last_h_ > 0) {
         resend_last_ = true;
       }
@@ -298,6 +304,18 @@ namespace sds::lossless {
                    msg.arg <= static_cast<std::uint32_t>(hash_algo_e::blake3)) {
           hash_algo_.store(static_cast<std::uint8_t>(msg.arg), std::memory_order_release);
           force_keyframe_.store(true, std::memory_order_release);
+        } else if (msg.type == control_msg_e::ack_frame) {
+          {
+            std::lock_guard slock {slot_mutex_};
+            ack_pacing_enabled_ = true;
+            if (msg.arg != 0) {
+              const auto it = std::find(unacked_frame_ids_.begin(), unacked_frame_ids_.end(), msg.arg);
+              if (it != unacked_frame_ids_.end()) {
+                unacked_frame_ids_.erase(unacked_frame_ids_.begin(), std::next(it));
+              }
+            }
+          }
+          slot_cv_.notify_one();
         }
       } else {
         // Resync on next magic byte if misaligned
@@ -307,18 +325,42 @@ namespace sds::lossless {
   }
 
   void lossless_stream_t::on_raw_stream_closed(SdsHttpRawStream *stream) {
-    std::lock_guard lock {stream_mutex_};
-    if (active_raw_ && active_raw_->raw == stream) {
-      active_raw_.reset();
-      active_cert_.clear();
-      ctrl_rx_buf_.clear();
+    bool cleared = false;
+    {
+      std::lock_guard lock {stream_mutex_};
+      if (active_raw_ && active_raw_->raw == stream) {
+        active_raw_.reset();
+        active_cert_.clear();
+        ctrl_rx_buf_.clear();
+        cleared = true;
+      }
+    }
+    if (cleared) {
+      {
+        std::lock_guard slock {slot_mutex_};
+        ack_pacing_enabled_ = false;
+        unacked_frame_ids_.clear();
+      }
+      slot_cv_.notify_one();
     }
   }
 
   void lossless_stream_t::end_stream(std::string_view client_cert) {
-    std::lock_guard lock {stream_mutex_};
-    if (active_raw_ && (client_cert.empty() || active_cert_ == client_cert)) {
-      close_raw_stream_locked();
+    bool cleared = false;
+    {
+      std::lock_guard lock {stream_mutex_};
+      if (active_raw_ && (client_cert.empty() || active_cert_ == client_cert)) {
+        close_raw_stream_locked();
+        cleared = true;
+      }
+    }
+    if (cleared) {
+      {
+        std::lock_guard slock {slot_mutex_};
+        ack_pacing_enabled_ = false;
+        unacked_frame_ids_.clear();
+      }
+      slot_cv_.notify_one();
     }
   }
 
@@ -332,6 +374,9 @@ namespace sds::lossless {
       std::lock_guard lock {slot_mutex_};
       stopping_ = true;
       has_pending_ = false;
+      resend_last_ = false;
+      ack_pacing_enabled_ = false;
+      unacked_frame_ids_.clear();
     }
     slot_cv_.notify_all();
     {
@@ -357,7 +402,10 @@ namespace sds::lossless {
       {
         std::unique_lock lock {slot_mutex_};
         slot_cv_.wait(lock, [this]() {
-          return stopping_ || (active_.load(std::memory_order_acquire) && has_pending_);
+          return stopping_ ||
+                 (active_.load(std::memory_order_acquire) &&
+                  (has_pending_ || resend_last_) &&
+                  (!ack_pacing_enabled_ || unacked_frame_ids_.size() < kMaxInFlightFrames));
         });
         if (stopping_) {
           return;
@@ -375,6 +423,7 @@ namespace sds::lossless {
         if (!raw) {
           std::unique_lock relock {slot_mutex_};
           has_pending_ = false;
+          resend_last_ = false;
           continue;
         }
         if (!sds_http_raw_stream_can_send(raw->raw)) {
@@ -386,11 +435,11 @@ namespace sds::lossless {
         if (stopping_) {
           return;
         }
-        slot_cv_.wait(lock, [this]() {
-          return stopping_ || has_pending_ || resend_last_;
-        });
-        if (stopping_) {
-          return;
+        if (!active_.load(std::memory_order_acquire)) {
+          continue;
+        }
+        if (ack_pacing_enabled_ && unacked_frame_ids_.size() >= kMaxInFlightFrames) {
+          continue;
         }
         if (has_pending_) {
           work_frame_.swap(pending_frame_);
@@ -398,21 +447,16 @@ namespace sds::lossless {
           h = pending_h_;
           stride = pending_stride_;
           ts_us = pending_ts_us_;
-          last_frame_ = work_frame_;
-          last_w_ = w;
-          last_h_ = h;
-          last_stride_ = stride;
-          last_ts_us_ = ts_us;
           has_pending_ = false;
           resend_last_ = false;
-          has_last_frame_ = true;
         } else if (resend_last_ && has_last_frame_ && !last_frame_.empty() && last_w_ > 0 && last_h_ > 0) {
-          work_frame_ = last_frame_;
+          work_frame_.swap(last_frame_);
           w = last_w_;
           h = last_h_;
           stride = last_stride_;
           ts_us = last_ts_us_;
           resend_last_ = false;
+          has_last_frame_ = false;
         } else {
           resend_last_ = false;
           continue;
@@ -440,10 +484,11 @@ namespace sds::lossless {
         session_epoch_.load(std::memory_order_acquire) != epoch;
 
       bool encoded = false;
+      std::uint64_t fid = 0;
       if (local_enc && !stale_before_encode && has_live_raw) {
         const bool keyframe = force_keyframe_.exchange(false, std::memory_order_acq_rel);
         const auto algo = static_cast<hash_algo_e>(hash_algo_.load(std::memory_order_acquire));
-        const std::uint64_t fid = ++frame_id_counter_;
+        fid = ++frame_id_counter_;
         encoded = local_enc->encode_frame(
           work_frame_.data(),
           stride,
@@ -467,6 +512,19 @@ namespace sds::lossless {
       }
 
       {
+        std::lock_guard lock {slot_mutex_};
+        if (!stopping_ && active_.load(std::memory_order_acquire) &&
+            session_epoch_.load(std::memory_order_acquire) == epoch) {
+          last_frame_.swap(work_frame_);
+          last_w_ = w;
+          last_h_ = h;
+          last_stride_ = stride;
+          last_ts_us_ = ts_us;
+          has_last_frame_ = !last_frame_.empty();
+        }
+      }
+
+      {
         std::lock_guard lock {config_mutex_};
         if (!encoder_) {
           encoder_.swap(local_enc);
@@ -483,20 +541,39 @@ namespace sds::lossless {
         continue;
       }
 
-      std::lock_guard sl {stream_mutex_};
-      if (active_.load(std::memory_order_acquire) &&
-          session_epoch_.load(std::memory_order_acquire) == epoch &&
-          active_raw_ && active_raw_->raw && !sds_http_raw_stream_is_closed(active_raw_->raw)) {
-        const std::int32_t rc = sds_http_raw_stream_try_send(
-          active_raw_->raw,
-          packet_buf_.data(),
-          packet_buf_.size()
-        );
-        if (rc <= 0) {
-          force_keyframe_.store(true, std::memory_order_release);
+      const std::uint32_t wire_fid = static_cast<std::uint32_t>(fid);
+      {
+        std::lock_guard lock {slot_mutex_};
+        if (!ack_pacing_enabled_ && unacked_frame_ids_.size() >= 16) {
+          unacked_frame_ids_.pop_front();
         }
-      } else {
+        unacked_frame_ids_.push_back(wire_fid);
+      }
+
+      bool sent_ok = false;
+      {
+        std::lock_guard sl {stream_mutex_};
+        if (active_.load(std::memory_order_acquire) &&
+            session_epoch_.load(std::memory_order_acquire) == epoch &&
+            active_raw_ && active_raw_->raw && !sds_http_raw_stream_is_closed(active_raw_->raw)) {
+          const std::int32_t rc = sds_http_raw_stream_try_send(
+            active_raw_->raw,
+            packet_buf_.data(),
+            packet_buf_.size()
+          );
+          sent_ok = (rc > 0);
+        }
+      }
+      if (!sent_ok) {
         force_keyframe_.store(true, std::memory_order_release);
+        {
+          std::lock_guard lock {slot_mutex_};
+          const auto it = std::find(unacked_frame_ids_.begin(), unacked_frame_ids_.end(), wire_fid);
+          if (it != unacked_frame_ids_.end()) {
+            unacked_frame_ids_.erase(it);
+          }
+        }
+        slot_cv_.notify_one();
       }
     }
   }

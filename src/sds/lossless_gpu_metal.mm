@@ -527,22 +527,57 @@ kernel void cs_crc32c_rows(
     device uint* row_crcs [[buffer(1)]],
     constant uint* crc_table [[buffer(2)]],
     constant EncodeParams& params [[buffer(3)]],
-    uint y [[thread_position_in_grid]])
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
 {
-    if (y >= params.height) {
-        return;
+    threadgroup uint sh_tbl[256];
+    threadgroup uint sh_tile[32u * 33u];
+
+    for (uint i = lid; i < 256u; i += 32u) {
+        sh_tbl[i] = crc_table[i];
     }
-    device const uchar* row = bgra + ulong(y) * ulong(params.curr_stride);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint y_base = tgid.y * 32u;
+    uint seg_x = tgid.x * 256u;
+    uint seg_end = min(seg_x + 256u, params.width);
+    uint y = y_base + lid;
+    bool row_valid = (y < params.height);
     uint crc = 0xFFFFFFFFu;
-    for (uint x = 0u; x < params.width; ++x) {
-        uint b = row[x * 4u + 0u];
-        uint g = row[x * 4u + 1u];
-        uint r = row[x * 4u + 2u];
-        crc = (crc >> 8) ^ crc_table[(crc ^ r) & 0xFFu];
-        crc = (crc >> 8) ^ crc_table[(crc ^ g) & 0xFFu];
-        crc = (crc >> 8) ^ crc_table[(crc ^ b) & 0xFFu];
+    device const uint* curr_u32 = reinterpret_cast<device const uint*>(bgra);
+    uint stride_u32 = params.curr_stride >> 2;
+
+    for (uint x0 = seg_x; x0 < seg_end; x0 += 32u) {
+        uint gx = x0 + lid;
+        bool x_valid = (gx < seg_end);
+        for (uint r = 0u; r < 32u; ++r) {
+            uint gy = y_base + r;
+            sh_tile[r * 33u + lid] = (x_valid && gy < params.height)
+                ? curr_u32[ulong(gy) * ulong(stride_u32) + ulong(gx)]
+                : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (row_valid) {
+            uint n = min(32u, seg_end - x0);
+            uint row_off = lid * 33u;
+            for (uint k = 0u; k < n; ++k) {
+                uint px = sh_tile[row_off + k];
+                uint b = px & 0xFFu;
+                uint g = (px >> 8) & 0xFFu;
+                uint r = (px >> 16) & 0xFFu;
+                crc = (crc >> 8) ^ sh_tbl[(crc ^ r) & 0xFFu];
+                crc = (crc >> 8) ^ sh_tbl[(crc ^ g) & 0xFFu];
+                crc = (crc >> 8) ^ sh_tbl[(crc ^ b) & 0xFFu];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    row_crcs[y] = crc ^ 0xFFFFFFFFu;
+
+    if (row_valid) {
+        uint segs_x = (params.width + 255u) >> 8;
+        row_crcs[ulong(y) * ulong(segs_x) + ulong(tgid.x)] = crc ^ 0xFFFFFFFFu;
+    }
 }
 )METAL";
 
@@ -676,8 +711,9 @@ kernel void cs_crc32c_rows(
           const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
           const int tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
           const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
+          const int segs_x = (width + 255) / 256;
 
-          if (!ensure_buffers(width, height, frame_bytes, total_tiles)) {
+          if (!ensure_buffers(width, height, segs_x, frame_bytes, total_tiles)) {
             has_prev_ = false;
             return false;
           }
@@ -730,7 +766,8 @@ kernel void cs_crc32c_rows(
             return false;
           }
 
-          if (!is_keyframe) {
+          const bool use_copy_rects = (!is_keyframe && params->copy_rect_count > 0u);
+          if (use_copy_rects) {
             [enc setComputePipelineState:pso_copy_rects_];
             [enc setBuffer:prev_buf_ offset:0 atIndex:0];
             [enc setBuffer:pred_buf_ offset:0 atIndex:1];
@@ -741,7 +778,7 @@ kernel void cs_crc32c_rows(
 
           [enc setComputePipelineState:pso_encode_tiles_];
           [enc setBuffer:curr_buf_ offset:0 atIndex:0];
-          [enc setBuffer:pred_buf_ offset:0 atIndex:1];
+          [enc setBuffer:use_copy_rects ? pred_buf_ : prev_buf_ offset:0 atIndex:1];
           [enc setBuffer:tile_slots_buf_ offset:0 atIndex:2];
           [enc setBuffer:params_buf_ offset:0 atIndex:3];
           [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(tiles_x), static_cast<NSUInteger>(tiles_y), 1)
@@ -753,8 +790,8 @@ kernel void cs_crc32c_rows(
             [enc setBuffer:row_crcs_buf_ offset:0 atIndex:1];
             [enc setBuffer:crc_table_buf_ offset:0 atIndex:2];
             [enc setBuffer:params_buf_ offset:0 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(height), 1, 1)
-           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(segs_x), (static_cast<NSUInteger>(height) + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
           }
 
           [enc endEncoding];
@@ -771,23 +808,19 @@ kernel void cs_crc32c_rows(
           }
 
           if (hash_algo == hash_algo_e::crc32c) {
-            const auto *row_crcs = static_cast<const std::uint32_t *>([row_crcs_buf_ contents]);
-            const std::uint64_t row_bytes_rgb = static_cast<std::uint64_t>(width) * 3ULL;
-            std::uint32_t combined = row_crcs[0];
-            for (int y = 1; y < height; ++y) {
-              combined = crc32c_combine(combined, row_crcs[y], row_bytes_rgb);
-            }
+            const auto *seg_crcs = static_cast<const std::uint32_t *>([row_crcs_buf_ contents]);
+            const std::uint32_t combined = crc32c_combine_row_segments(seg_crcs, width, height, 256);
             write_u32_le(frame_hash.data(), combined);
           }
 
           const auto *tile_slots = static_cast<const std::uint8_t *>([tile_slots_buf_ contents]);
           const std::size_t copy_bytes = copy_rects.size() * COPY_RECT_WIRE_SIZE;
           const std::size_t bitmap_bytes = (total_tiles + 7u) / 8u;
-          std::uint32_t dirty_count = 0;
           std::size_t dirty_bytes = 0;
           encode_stats_t stats {};
           stats.total_tiles = static_cast<std::uint32_t>(total_tiles);
           stats.copy_rects = static_cast<std::uint32_t>(copy_rects.size());
+          dirty_slots_.clear();
 
           for (std::size_t i = 0; i < total_tiles; ++i) {
             const std::uint8_t *slot = tile_slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
@@ -799,7 +832,7 @@ kernel void cs_crc32c_rows(
             if (plen == 0 || plen > MAX_TILE_PAYLOAD) {
               return false;
             }
-            ++dirty_count;
+            dirty_slots_.push_back(dirty_slot_ref_t {static_cast<std::uint32_t>(i), slot[1], plen});
             dirty_bytes += TILE_HEADER_SIZE + plen;
             switch (static_cast<tile_mode_e>(slot[1])) {
               case tile_mode_e::solid: ++stats.solid_tiles; break;
@@ -809,6 +842,7 @@ kernel void cs_crc32c_rows(
               case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
             }
           }
+          const std::uint32_t dirty_count = static_cast<std::uint32_t>(dirty_slots_.size());
           stats.dirty_tiles = dirty_count;
 
           const std::size_t payload_len = copy_bytes + bitmap_bytes + dirty_bytes;
@@ -844,25 +878,17 @@ kernel void cs_crc32c_rows(
           }
 
           std::memset(p, 0, bitmap_bytes);
-          for (std::size_t i = 0; i < total_tiles; ++i) {
-            const std::uint8_t *slot = tile_slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
-            if (slot[0] != 0) {
-              p[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7u));
-            }
+          for (const auto &ref : dirty_slots_) {
+            p[ref.idx >> 3] |= static_cast<std::uint8_t>(1u << (ref.idx & 7u));
           }
           p += bitmap_bytes;
 
-          for (std::size_t i = 0; i < total_tiles; ++i) {
-            const std::uint8_t *slot = tile_slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
-            if (slot[0] == 0) {
-              continue;
-            }
-            const std::uint16_t plen = static_cast<std::uint16_t>(slot[2]) |
-                                       (static_cast<std::uint16_t>(slot[3]) << 8);
-            p[0] = slot[1];
-            write_u16_le(p + 1, plen);
-            std::memcpy(p + TILE_HEADER_SIZE, slot + 16, plen);
-            p += TILE_HEADER_SIZE + plen;
+          for (const auto &ref : dirty_slots_) {
+            const std::uint8_t *slot = tile_slots + static_cast<std::size_t>(ref.idx) * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
+            p[0] = ref.mode;
+            write_u16_le(p + 1, ref.plen);
+            std::memcpy(p + TILE_HEADER_SIZE, slot + 16, ref.plen);
+            p += TILE_HEADER_SIZE + ref.plen;
           }
 
           std::swap(prev_buf_, curr_buf_);
@@ -878,7 +904,13 @@ kernel void cs_crc32c_rows(
       }
 
     private:
-      bool ensure_buffers(int /*width*/, int height, std::size_t frame_bytes, std::size_t total_tiles) {
+      struct dirty_slot_ref_t {
+        std::uint32_t idx;
+        std::uint8_t mode;
+        std::uint16_t plen;
+      };
+
+      bool ensure_buffers(int /*width*/, int height, int segs_x, std::size_t frame_bytes, std::size_t total_tiles) {
         if (frame_bytes > cap_frame_bytes_) {
 #if !__has_feature(objc_arc)
           [curr_buf_ release];
@@ -908,7 +940,7 @@ kernel void cs_crc32c_rows(
           }
           cap_slots_bytes_ = slots_bytes;
         }
-        const std::size_t row_bytes = static_cast<std::size_t>(height) * sizeof(std::uint32_t);
+        const std::size_t row_bytes = static_cast<std::size_t>(height) * static_cast<std::size_t>(segs_x) * sizeof(std::uint32_t);
         if (row_bytes > cap_row_crc_bytes_) {
 #if !__has_feature(objc_arc)
           [row_crcs_buf_ release];
@@ -935,6 +967,7 @@ kernel void cs_crc32c_rows(
       id<MTLBuffer> row_crcs_buf_ = nil;
       id<MTLBuffer> crc_table_buf_ = nil;
       id<MTLBuffer> params_buf_ = nil;
+      std::vector<dirty_slot_ref_t> dirty_slots_;
       std::size_t cap_frame_bytes_ = 0;
       std::size_t cap_slots_bytes_ = 0;
       std::size_t cap_row_crc_bytes_ = 0;

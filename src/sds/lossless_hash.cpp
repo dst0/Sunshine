@@ -180,6 +180,84 @@ namespace sds::lossless {
       }
     }
 
+    /**
+     * @brief Precomputed GF(2) shift operator M^len2 expanded into an 8x16 nibble table.
+     */
+    struct gf2_combiner_t {
+      std::array<std::array<std::uint32_t, 16>, 8> nibble_lut {};
+
+      explicit gf2_combiner_t(std::uint64_t len2) {
+        std::array<std::uint32_t, 32> res {};
+        for (std::size_t n = 0; n < 32; ++n) {
+          res[n] = 1u << n;
+        }
+        if (len2 == 0) {
+          build_lut(res);
+          return;
+        }
+
+        std::array<std::uint32_t, 32> odd {};
+        std::array<std::uint32_t, 32> even {};
+        odd[0] = CRC32C_POLY;
+        std::uint32_t row = 1;
+        for (std::size_t n = 1; n < 32; ++n) {
+          odd[n] = row;
+          row <<= 1;
+        }
+        gf2_matrix_square(even, odd);
+        gf2_matrix_square(odd, even);
+
+        // odd now represents M^1 (1 zero-byte shift: odd = (M_bit)^8)
+        while (len2 != 0) {
+          gf2_matrix_square(even, odd);
+          if (len2 & 1ULL) {
+            for (std::size_t n = 0; n < 32; ++n) {
+              res[n] = gf2_matrix_times(even, res[n]);
+            }
+          }
+          len2 >>= 1;
+          if (len2 == 0) {
+            break;
+          }
+          gf2_matrix_square(odd, even);
+          if (len2 & 1ULL) {
+            for (std::size_t n = 0; n < 32; ++n) {
+              res[n] = gf2_matrix_times(odd, res[n]);
+            }
+          }
+          len2 >>= 1;
+        }
+        build_lut(res);
+      }
+
+      inline std::uint32_t apply(std::uint32_t crc) const {
+        return nibble_lut[0][crc & 0xFu] ^
+               nibble_lut[1][(crc >> 4) & 0xFu] ^
+               nibble_lut[2][(crc >> 8) & 0xFu] ^
+               nibble_lut[3][(crc >> 12) & 0xFu] ^
+               nibble_lut[4][(crc >> 16) & 0xFu] ^
+               nibble_lut[5][(crc >> 20) & 0xFu] ^
+               nibble_lut[6][(crc >> 24) & 0xFu] ^
+               nibble_lut[7][(crc >> 28) & 0xFu];
+      }
+
+    private:
+      void build_lut(const std::array<std::uint32_t, 32> &mat) {
+        for (std::size_t nib = 0; nib < 8; ++nib) {
+          const std::size_t bit_base = nib * 4;
+          for (std::uint32_t v = 0; v < 16; ++v) {
+            std::uint32_t sum = 0;
+            for (std::size_t b = 0; b < 4; ++b) {
+              if ((v >> b) & 1u) {
+                sum ^= mat[bit_base + b];
+              }
+            }
+            nibble_lut[nib][v] = sum;
+          }
+        }
+      }
+    };
+
     // -------------------------------------------------------------------------
     // Self-contained BLAKE3-256 implementation (per official spec)
     // -------------------------------------------------------------------------
@@ -461,6 +539,43 @@ namespace sds::lossless {
     } while (len2 != 0);
 
     return crc1 ^ crc2;
+  }
+
+  std::uint32_t crc32c_combine_rows(const std::uint32_t *row_crcs, std::size_t row_count, std::uint64_t row_len_bytes) {
+    if (!row_crcs || row_count == 0) {
+      return 0;
+    }
+    if (row_count == 1) {
+      return row_crcs[0];
+    }
+    const gf2_combiner_t comb(row_len_bytes);
+    std::uint32_t combined = row_crcs[0];
+    for (std::size_t i = 1; i < row_count; ++i) {
+      combined = comb.apply(combined) ^ row_crcs[i];
+    }
+    return combined;
+  }
+
+  std::uint32_t crc32c_combine_row_segments(const std::uint32_t *seg_crcs, int width, int height, int seg_width) {
+    if (!seg_crcs || width <= 0 || height <= 0 || seg_width <= 0) {
+      return 0;
+    }
+    const int segs_x = (width + seg_width - 1) / seg_width;
+    const int rem = width % seg_width;
+    const int last_seg_w = (rem == 0) ? seg_width : rem;
+    const gf2_combiner_t full_comb(static_cast<std::uint64_t>(seg_width) * 3ULL);
+    const gf2_combiner_t last_comb(static_cast<std::uint64_t>(last_seg_w) * 3ULL);
+
+    std::uint32_t combined = seg_crcs[0];
+    for (int y = 0; y < height; ++y) {
+      const std::size_t row_base = static_cast<std::size_t>(y) * static_cast<std::size_t>(segs_x);
+      const int s_start = (y == 0) ? 1 : 0;
+      for (int s = s_start; s < segs_x; ++s) {
+        const gf2_combiner_t &comb = (s + 1 < segs_x) ? full_comb : last_comb;
+        combined = comb.apply(combined) ^ seg_crcs[row_base + static_cast<std::size_t>(s)];
+      }
+    }
+    return combined;
   }
 
   std::uint32_t crc32c_rgb24_from_bgra_row(const std::uint8_t *bgra, int width) {

@@ -294,26 +294,34 @@ namespace sds::lossless {
         const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
         const int tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
         const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
+        const int segs_x = (width + 255) / 256;
 
-        if (!ensure_buffers(height, frame_bytes, total_tiles)) {
+        if (!ensure_buffers(height, segs_x, frame_bytes, total_tiles)) {
           has_prev_ = false;
           return false;
         }
 
-        curr_cpu_.resize(frame_bytes);
+        auto *curr_mapped = static_cast<std::uint8_t *>(curr_.mapped);
         if (stride == dst_stride) {
-          std::memcpy(curr_cpu_.data(), bgra, frame_bytes);
+          std::memcpy(curr_mapped, bgra, frame_bytes);
         } else {
           for (int y = 0; y < height; ++y) {
-            std::memcpy(curr_cpu_.data() + static_cast<std::size_t>(y) * dst_stride, bgra + static_cast<std::size_t>(y) * stride, dst_stride);
+            std::memcpy(curr_mapped + static_cast<std::size_t>(y) * dst_stride, bgra + static_cast<std::size_t>(y) * stride, dst_stride);
           }
         }
-        std::memcpy(curr_.mapped, curr_cpu_.data(), frame_bytes);
+
+        const bool use_cpu_shadow = !(curr_.cached && prev_.cached);
+        if (use_cpu_shadow) {
+          curr_cpu_.resize(frame_bytes);
+          std::memcpy(curr_cpu_.data(), curr_mapped, frame_bytes);
+        }
+        const std::uint8_t *curr_host_ptr = use_cpu_shadow ? curr_cpu_.data() : curr_mapped;
+        const std::uint8_t *prev_host_ptr = use_cpu_shadow ? prev_cpu_.data() : static_cast<const std::uint8_t *>(prev_.mapped);
 
         std::vector<copy_rect_t> copy_rects;
-        if (!is_keyframe && prev_cpu_.size() == frame_bytes) {
+        if (!is_keyframe && (!use_cpu_shadow || prev_cpu_.size() == frame_bytes)) {
           copy_rects = detect_scroll_copy_rects(
-            prev_cpu_.data(), dst_stride, curr_cpu_.data(), dst_stride, width, height);
+            prev_host_ptr, dst_stride, curr_host_ptr, dst_stride, width, height);
         }
 
         vulkan_push_t pc {};
@@ -353,7 +361,7 @@ namespace sds::lossless {
         vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
         vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &desc_set_, 0, nullptr);
 
-        if (!is_keyframe) {
+        if (!is_keyframe && pc.copy_rect_count > 0) {
           pc.stage = 0;
           vkCmdPushConstants(cmd_buf_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
           vkCmdDispatch(cmd_buf_, static_cast<std::uint32_t>(height), 1, 1);
@@ -373,7 +381,7 @@ namespace sds::lossless {
         if (hash_algo == hash_algo_e::crc32c) {
           pc.stage = 2;
           vkCmdPushConstants(cmd_buf_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-          vkCmdDispatch(cmd_buf_, (static_cast<std::uint32_t>(height) + 63u) / 64u, 1, 1);
+          vkCmdDispatch(cmd_buf_, static_cast<std::uint32_t>(segs_x), (static_cast<std::uint32_t>(height) + 63u) / 64u, 1);
         }
 
         VkMemoryBarrier end_bar {};
@@ -395,7 +403,7 @@ namespace sds::lossless {
 
         std::array<std::uint8_t, 32> frame_hash {};
         if (hash_algo == hash_algo_e::blake3) {
-          frame_hash = blake3_rgb24_from_bgra(curr_cpu_.data(), dst_stride, width, height);
+          frame_hash = blake3_rgb24_from_bgra(curr_host_ptr, dst_stride, width, height);
         }
 
         if (vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
@@ -403,23 +411,19 @@ namespace sds::lossless {
         }
 
         if (hash_algo == hash_algo_e::crc32c) {
-          const auto *row_crcs = static_cast<const std::uint32_t *>(row_crcs_.mapped);
-          const std::uint64_t row_bytes_rgb = static_cast<std::uint64_t>(width) * 3ULL;
-          std::uint32_t combined = row_crcs[0];
-          for (int y = 1; y < height; ++y) {
-            combined = crc32c_combine(combined, row_crcs[y], row_bytes_rgb);
-          }
+          const auto *seg_crcs = static_cast<const std::uint32_t *>(row_crcs_.mapped);
+          const std::uint32_t combined = crc32c_combine_row_segments(seg_crcs, width, height, 256);
           write_u32_le(frame_hash.data(), combined);
         }
 
         const auto *slots = static_cast<const std::uint8_t *>(slots_.mapped);
         const std::size_t copy_bytes = copy_rects.size() * COPY_RECT_WIRE_SIZE;
         const std::size_t bitmap_bytes = (total_tiles + 7u) / 8u;
-        std::uint32_t dirty_count = 0;
         std::size_t dirty_bytes = 0;
         encode_stats_t stats {};
         stats.total_tiles = static_cast<std::uint32_t>(total_tiles);
         stats.copy_rects = static_cast<std::uint32_t>(copy_rects.size());
+        dirty_slots_.clear();
 
         for (std::size_t i = 0; i < total_tiles; ++i) {
           const std::uint8_t *slot = slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
@@ -431,7 +435,7 @@ namespace sds::lossless {
           if (plen == 0 || plen > MAX_TILE_PAYLOAD) {
             return false;
           }
-          ++dirty_count;
+          dirty_slots_.push_back(dirty_slot_ref_t {static_cast<std::uint32_t>(i), slot[1], plen});
           dirty_bytes += TILE_HEADER_SIZE + plen;
           switch (static_cast<tile_mode_e>(slot[1])) {
             case tile_mode_e::solid: ++stats.solid_tiles; break;
@@ -441,6 +445,7 @@ namespace sds::lossless {
             case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
           }
         }
+        const std::uint32_t dirty_count = static_cast<std::uint32_t>(dirty_slots_.size());
         stats.dirty_tiles = dirty_count;
 
         const std::size_t payload_len = copy_bytes + bitmap_bytes + dirty_bytes;
@@ -476,29 +481,23 @@ namespace sds::lossless {
         }
 
         std::memset(p, 0, bitmap_bytes);
-        for (std::size_t i = 0; i < total_tiles; ++i) {
-          const std::uint8_t *slot = slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
-          if (slot[0] != 0) {
-            p[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7u));
-          }
+        for (const auto &ref : dirty_slots_) {
+          p[ref.idx >> 3] |= static_cast<std::uint8_t>(1u << (ref.idx & 7u));
         }
         p += bitmap_bytes;
 
-        for (std::size_t i = 0; i < total_tiles; ++i) {
-          const std::uint8_t *slot = slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
-          if (slot[0] == 0) {
-            continue;
-          }
-          const std::uint16_t plen = static_cast<std::uint16_t>(slot[2]) |
-                                     (static_cast<std::uint16_t>(slot[3]) << 8);
-          p[0] = slot[1];
-          write_u16_le(p + 1, plen);
-          std::memcpy(p + TILE_HEADER_SIZE, slot + 16, plen);
-          p += TILE_HEADER_SIZE + plen;
+        for (const auto &ref : dirty_slots_) {
+          const std::uint8_t *slot = slots + static_cast<std::size_t>(ref.idx) * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
+          p[0] = ref.mode;
+          write_u16_le(p + 1, ref.plen);
+          std::memcpy(p + TILE_HEADER_SIZE, slot + 16, ref.plen);
+          p += TILE_HEADER_SIZE + ref.plen;
         }
 
         std::swap(curr_, prev_);
-        prev_cpu_.swap(curr_cpu_);
+        if (use_cpu_shadow) {
+          prev_cpu_.swap(curr_cpu_);
+        }
         update_descriptors();
         has_prev_ = true;
         width_ = width;
@@ -516,6 +515,13 @@ namespace sds::lossless {
         VkDeviceMemory mem = VK_NULL_HANDLE;
         void *mapped = nullptr;
         std::size_t size = 0;
+        bool cached = false;
+      };
+
+      struct dirty_slot_ref_t {
+        std::uint32_t idx;
+        std::uint8_t mode;
+        std::uint16_t plen;
       };
 
       bool create_host_buf(std::size_t sz, host_buf_t &out) {
@@ -531,6 +537,7 @@ namespace sds::lossless {
         VkMemoryRequirements mr {};
         vkGetBufferMemoryRequirements(device_, out.buf, &mr);
         std::uint32_t mem_idx = UINT32_MAX;
+        bool is_cached = false;
         const VkMemoryPropertyFlags cached_want =
           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         const VkMemoryPropertyFlags fallback_want =
@@ -538,6 +545,7 @@ namespace sds::lossless {
         for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
           if ((mr.memoryTypeBits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & cached_want) == cached_want) {
             mem_idx = i;
+            is_cached = true;
             break;
           }
         }
@@ -564,6 +572,7 @@ namespace sds::lossless {
         vkBindBufferMemory(device_, out.buf, out.mem, 0);
         vkMapMemory(device_, out.mem, 0, sz, 0, &out.mapped);
         out.size = sz;
+        out.cached = is_cached;
         return out.mapped != nullptr;
       }
 
@@ -581,6 +590,7 @@ namespace sds::lossless {
           b.mem = VK_NULL_HANDLE;
         }
         b.size = 0;
+        b.cached = false;
       }
 
       void update_descriptors() {
@@ -601,7 +611,7 @@ namespace sds::lossless {
         vkUpdateDescriptorSets(device_, 6, ws, 0, nullptr);
       }
 
-      bool ensure_buffers(int height, std::size_t frame_bytes, std::size_t total_tiles) {
+      bool ensure_buffers(int height, int segs_x, std::size_t frame_bytes, std::size_t total_tiles) {
         bool need_desc = false;
         if (frame_bytes > curr_.size) {
           if (!create_host_buf(frame_bytes, curr_) ||
@@ -618,7 +628,7 @@ namespace sds::lossless {
           }
           need_desc = true;
         }
-        const std::size_t row_bytes = static_cast<std::size_t>(height) * sizeof(std::uint32_t);
+        const std::size_t row_bytes = static_cast<std::size_t>(height) * static_cast<std::size_t>(segs_x) * sizeof(std::uint32_t);
         if (row_bytes > row_crcs_.size) {
           if (!create_host_buf(row_bytes, row_crcs_)) {
             return false;
@@ -646,6 +656,7 @@ namespace sds::lossless {
       VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
       VkFence fence_ = VK_NULL_HANDLE;
       host_buf_t curr_, prev_, pred_, slots_, row_crcs_, crc_table_;
+      std::vector<dirty_slot_ref_t> dirty_slots_;
       std::vector<std::uint8_t> curr_cpu_;
       std::vector<std::uint8_t> prev_cpu_;
       int width_ = 0;

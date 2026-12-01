@@ -60,12 +60,43 @@ TEST(LosslessHash, Crc32cStandardAndCombine) {
   const int h = 1080;
   const auto bgra = make_pattern_bgra(w, h, 7);
   const std::uint32_t full = sds::lossless::crc32c_rgb24_from_bgra(bgra.data(), w * 4, w, h);
+  std::vector<std::uint32_t> row_crcs(static_cast<std::size_t>(h));
   std::uint32_t comb = sds::lossless::crc32c_rgb24_from_bgra_row(bgra.data(), w);
+  row_crcs[0] = comb;
   for (int y = 1; y < h; ++y) {
     const auto row = sds::lossless::crc32c_rgb24_from_bgra_row(bgra.data() + static_cast<std::size_t>(y) * w * 4u, w);
+    row_crcs[static_cast<std::size_t>(y)] = row;
     comb = sds::lossless::crc32c_combine(comb, row, static_cast<std::uint64_t>(w) * 3ULL);
   }
   EXPECT_EQ(comb, full);
+  EXPECT_EQ(sds::lossless::crc32c_combine_rows(row_crcs.data(), row_crcs.size(), static_cast<std::uint64_t>(w) * 3ULL), full);
+
+  const int widths[] = {1, 17, 255, 256, 257, 1366, 1920, 2560};
+  std::uint32_t rng = 0x55AA33CCu;
+  for (int tw : widths) {
+    const int th = 7;
+    std::vector<std::uint8_t> img(static_cast<std::size_t>(tw) * th * 4u);
+    for (auto &b : img) {
+      rng = rng * 1664525u + 1013904223u;
+      b = static_cast<std::uint8_t>(rng >> 24);
+    }
+    const std::uint32_t expected = sds::lossless::crc32c_rgb24_from_bgra(img.data(), tw * 4, tw, th);
+    std::vector<std::uint32_t> r_crcs(static_cast<std::size_t>(th));
+    const int segs_x = (tw + 255) / 256;
+    std::vector<std::uint32_t> seg_crcs(static_cast<std::size_t>(th) * static_cast<std::size_t>(segs_x));
+    for (int y = 0; y < th; ++y) {
+      const std::uint8_t *row_ptr = img.data() + static_cast<std::size_t>(y) * tw * 4u;
+      r_crcs[static_cast<std::size_t>(y)] = sds::lossless::crc32c_rgb24_from_bgra_row(row_ptr, tw);
+      for (int s = 0; s < segs_x; ++s) {
+        const int sx = s * 256;
+        const int sw = std::min(256, tw - sx);
+        seg_crcs[static_cast<std::size_t>(y) * segs_x + s] =
+          sds::lossless::crc32c_rgb24_from_bgra_row(row_ptr + static_cast<std::size_t>(sx) * 4u, sw);
+      }
+    }
+    EXPECT_EQ(sds::lossless::crc32c_combine_rows(r_crcs.data(), r_crcs.size(), static_cast<std::uint64_t>(tw) * 3ULL), expected);
+    EXPECT_EQ(sds::lossless::crc32c_combine_row_segments(seg_crcs.data(), tw, th, 256), expected);
+  }
 }
 
 TEST(LosslessHash, Blake3OfficialVectors) {
@@ -346,6 +377,14 @@ TEST(LosslessStream, ControlMessagesAndLifecycle) {
   stream.on_client_bytes(oversized.data(), oversized.size());
   stream.on_client_bytes(msg_hash.data(), msg_hash.size());
 
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> msg_ack0 {};
+  sds::lossless::serialize_control_msg(sds::lossless::control_msg_e::ack_frame, 0, msg_ack0.data());
+  stream.on_client_bytes(msg_ack0.data(), msg_ack0.size());
+
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> msg_ack1 {};
+  sds::lossless::serialize_control_msg(sds::lossless::control_msg_e::ack_frame, 1, msg_ack1.data());
+  stream.on_client_bytes(msg_ack1.data(), msg_ack1.size());
+
   stream.end_stream("other-client");
   stream.end_stream("client-cert-a");
 
@@ -355,5 +394,31 @@ TEST(LosslessStream, ControlMessagesAndLifecycle) {
 
   stream.shutdown();
   stream.shutdown();
+}
+
+TEST(LosslessCodec, ScrollDetectFastPathAndExactMatch) {
+  const int w = 256;
+  const int h = 256;
+  const int stride = w * 4;
+  const auto f1 = make_pattern_bgra(w, h, 11);
+
+  // 0 changed rows -> empty
+  EXPECT_TRUE(sds::lossless::detect_scroll_copy_rects(f1.data(), stride, f1.data(), stride, w, h).empty());
+
+  // 2 changed rows (below 3-row scroll vote threshold) -> empty
+  auto f_few = f1;
+  f_few[static_cast<std::size_t>(32) * stride + 4] ^= 0xFFu;
+  f_few[static_cast<std::size_t>(64) * stride + 8] ^= 0xFFu;
+  EXPECT_TRUE(sds::lossless::detect_scroll_copy_rects(f1.data(), stride, f_few.data(), stride, w, h).empty());
+
+  // Actual 32-row upward scroll -> detects CopyRect
+  auto f_scroll = f1;
+  for (int y = 0; y < h - 32; ++y) {
+    std::memcpy(f_scroll.data() + static_cast<std::size_t>(y) * stride,
+                f1.data() + static_cast<std::size_t>(y + 32) * stride,
+                static_cast<std::size_t>(stride));
+  }
+  const auto rects = sds::lossless::detect_scroll_copy_rects(f1.data(), stride, f_scroll.data(), stride, w, h);
+  EXPECT_FALSE(rects.empty());
 }
 #endif

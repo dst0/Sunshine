@@ -33,6 +33,18 @@ namespace sds::lossless {
   std::uint32_t crc32c_combine(std::uint32_t crc1, std::uint32_t crc2, std::uint64_t len2);
 
   /**
+   * @brief Combine `row_count` consecutive equal-length row CRC32C values (`row_len_bytes` each)
+   *        using a precomputed GF(2) nibble table in O(row_count).
+   */
+  std::uint32_t crc32c_combine_rows(const std::uint32_t *row_crcs, std::size_t row_count, std::uint64_t row_len_bytes);
+
+  /**
+   * @brief Combine row-major horizontal segment CRC32C values (each covering `seg_width` pixels,
+   *        or the remainder on the rightmost segment) into a single canonical RGB24 frame CRC32C.
+   */
+  std::uint32_t crc32c_combine_row_segments(const std::uint32_t *seg_crcs, int width, int height, int seg_width);
+
+  /**
    * @brief Compute CRC32C of one BGRA row interpreted as tightly packed RGB24 (`width * 3` bytes).
    *
    * Alpha / X byte at offset +3 of each pixel is ignored so garbage alpha never affects the hash.

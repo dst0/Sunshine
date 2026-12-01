@@ -623,7 +623,8 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
         }
 
         ctx_->CSSetConstantBuffers(0, 1, cb_params_.GetAddressOf());
-        if (!is_keyframe) {
+        const bool use_copy_rects = (!is_keyframe && p->copy_rect_count > 0u);
+        if (use_copy_rects) {
           ID3D11ShaderResourceView *srvs[2] = {curr_srv_.Get(), prev_srv_.Get()};
           ID3D11UnorderedAccessView *uavs[1] = {pred_uav_.Get()};
           ctx_->CSSetShader(cs_copy_rects_.Get(), nullptr, 0);
@@ -635,7 +636,11 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
         }
 
         {
-          ID3D11ShaderResourceView *enc_srvs[3] = {curr_srv_.Get(), pred_srv_.Get(), crc_table_srv_.Get()};
+          ID3D11ShaderResourceView *enc_srvs[3] = {
+            curr_srv_.Get(),
+            use_copy_rects ? pred_srv_.Get() : prev_srv_.Get(),
+            crc_table_srv_.Get()
+          };
           ID3D11UnorderedAccessView *enc_uavs[3] = {nullptr, slots_uav_.Get(), row_crc_uav_.Get()};
           ctx_->CSSetShader(cs_encode_tiles_.Get(), nullptr, 0);
           ctx_->CSSetShaderResources(0, 3, enc_srvs);
@@ -668,11 +673,8 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
             return false;
           }
           const auto *row_crcs = static_cast<const std::uint32_t *>(ms.pData);
-          const std::uint64_t row_bytes_rgb = static_cast<std::uint64_t>(width) * 3ULL;
-          std::uint32_t combined = row_crcs[0];
-          for (int y = 1; y < height; ++y) {
-            combined = crc32c_combine(combined, row_crcs[y], row_bytes_rgb);
-          }
+          const std::uint32_t combined = crc32c_combine_rows(
+            row_crcs, static_cast<std::size_t>(height), static_cast<std::uint64_t>(width) * 3ULL);
           ctx_->Unmap(row_crc_staging_.Get(), 0);
           write_u32_le(frame_hash.data(), combined);
         }

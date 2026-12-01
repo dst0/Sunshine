@@ -4,7 +4,7 @@
 // Push constant `stage`:
 //   0 = copy_rects (prev -> pred with CopyRect relocation; dispatch (height, 1, 1))
 //   1 = encode_tiles (dispatch (tiles_x, tiles_y, 1))
-//   2 = crc32c_rows (dispatch ((height + 63)/64, 1, 1))
+//   2 = crc32c_segments (dispatch ((width + 255)/256, (height + 63)/64, 1))
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -254,20 +254,53 @@ void run_copy_rects() {
 }
 
 void run_crc32c_rows() {
-    uint y = gl_GlobalInvocationID.x;
-    if (y >= pc.height) return;
+    uint lid = gl_LocalInvocationID.x;
+    sh_ycocg[lid] = crc_table[lid];
+    sh_ycocg[lid + 64u] = crc_table[lid + 64u];
+    sh_ycocg[lid + 128u] = crc_table[lid + 128u];
+    sh_ycocg[lid + 192u] = crc_table[lid + 192u];
+    memoryBarrierShared();
+    barrier();
+
+    uint y_base = gl_WorkGroupID.y * 64u;
+    uint seg_x = gl_WorkGroupID.x * 256u;
+    uint seg_end = min(seg_x + 256u, pc.width);
+    uint y = y_base + lid;
+    bool row_valid = (y < pc.height);
     uint crc = 0xFFFFFFFFu;
-    uint base = y * pc.width;
-    for (uint x = 0u; x < pc.width; ++x) {
-        uint px = curr_bgra[base + x];
-        uint b = px & 0xFFu;
-        uint g = (px >> 8) & 0xFFu;
-        uint r = (px >> 16) & 0xFFu;
-        crc = (crc >> 8) ^ crc_table[(crc ^ r) & 0xFFu];
-        crc = (crc >> 8) ^ crc_table[(crc ^ g) & 0xFFu];
-        crc = (crc >> 8) ^ crc_table[(crc ^ b) & 0xFFu];
+    uint lx = lid & 15u;
+    uint ly = lid >> 4;
+
+    for (uint x0 = seg_x; x0 < seg_end; x0 += 16u) {
+        for (uint r = ly; r < 64u; r += 4u) {
+            uint gx = x0 + lx;
+            uint gy = y_base + r;
+            sh_px[r * 16u + lx] = (gx < seg_end && gy < pc.height) ? curr_bgra[gy * pc.width + gx] : 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (row_valid) {
+            uint n = min(16u, seg_end - x0);
+            uint row_off = lid * 16u;
+            for (uint k = 0u; k < n; ++k) {
+                uint px = sh_px[row_off + k];
+                uint b = px & 0xFFu;
+                uint g = (px >> 8) & 0xFFu;
+                uint r = (px >> 16) & 0xFFu;
+                crc = (crc >> 8) ^ sh_ycocg[(crc ^ r) & 0xFFu];
+                crc = (crc >> 8) ^ sh_ycocg[(crc ^ g) & 0xFFu];
+                crc = (crc >> 8) ^ sh_ycocg[(crc ^ b) & 0xFFu];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
     }
-    row_crcs[y] = crc ^ 0xFFFFFFFFu;
+
+    if (row_valid) {
+        uint segs_x = (pc.width + 255u) >> 8;
+        row_crcs[y * segs_x + gl_WorkGroupID.x] = crc ^ 0xFFFFFFFFu;
+    }
 }
 
 void run_encode_tiles() {
@@ -301,7 +334,9 @@ void run_encode_tiles() {
         sh_px[i] = r | (g << 8) | (b << 16);
 
         if (pc.is_keyframe == 0u) {
-            uint p_raw = pred_bgra[(tile_y + y) * pc.width + (tile_x + x)] & 0x00FFFFFFu;
+            uint p_raw = (pc.copy_rect_count == 0u
+                              ? prev_bgra[(tile_y + y) * pc.width + (tile_x + x)]
+                              : pred_bgra[(tile_y + y) * pc.width + (tile_x + x)]) & 0x00FFFFFFu;
             if (p_raw != c_raw) {
                 atomicOr(sh_dirty, 1u);
             }
@@ -433,7 +468,9 @@ void run_encode_tiles() {
         for (uint i = lid; i < pixels; i += 64u) {
             uint x = i % tile_w;
             uint y = i / tile_w;
-            uint p_raw = pred_bgra[(tile_y + y) * pc.width + (tile_x + x)] & 0x00FFFFFFu;
+            uint p_raw = (pc.copy_rect_count == 0u
+                              ? prev_bgra[(tile_y + y) * pc.width + (tile_x + x)]
+                              : pred_bgra[(tile_y + y) * pc.width + (tile_x + x)]) & 0x00FFFFFFu;
             uint pr = (p_raw >> 16) & 0xFFu;
             uint pg = (p_raw >> 8) & 0xFFu;
             uint pb = p_raw & 0xFFu;

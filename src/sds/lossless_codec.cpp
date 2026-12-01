@@ -289,8 +289,20 @@ namespace sds::lossless {
     }
 
     std::uint64_t hash_bgra_row_rgb24(const std::uint8_t *row, int width) {
-      std::uint64_t h = 14695981039346656037ULL;
-      for (int x = 0; x < width; ++x) {
+      std::uint64_t h0 = 14695981039346656037ULL;
+      std::uint64_t h1 = 14695981039346656037ULL ^ 0x9e3779b97f4a7c15ULL;
+      std::uint64_t h2 = 14695981039346656037ULL ^ 0xc2b2ae3d27d4eb4fULL;
+      std::uint64_t h3 = 14695981039346656037ULL ^ 0x165667b19e3779f9ULL;
+      int x = 0;
+      for (; x + 4 <= width; x += 4) {
+        const std::uint8_t *p = row + static_cast<std::size_t>(x) * 4u;
+        h0 = (h0 ^ (read_u32_le(p + 0) & 0x00FFFFFFu)) * 1099511628211ULL;
+        h1 = (h1 ^ (read_u32_le(p + 4) & 0x00FFFFFFu)) * 1099511628211ULL;
+        h2 = (h2 ^ (read_u32_le(p + 8) & 0x00FFFFFFu)) * 1099511628211ULL;
+        h3 = (h3 ^ (read_u32_le(p + 12) & 0x00FFFFFFu)) * 1099511628211ULL;
+      }
+      std::uint64_t h = h0 ^ (h1 * 0xbf58476d1ce4e5b9ULL) ^ (h2 * 0x94d049bb133111ebULL) ^ (h3 * 0xff51afd7ed558ccdULL);
+      for (; x < width; ++x) {
         const std::uint32_t px = read_u32_le(row + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu;
         h ^= px;
         h *= 1099511628211ULL;
@@ -520,6 +532,22 @@ namespace sds::lossless {
       return rects;
     }
 
+    const int step = std::max(4, height / 96);
+    int changed_sampled_rows = 0;
+    for (int y = 32; y < height - 32; y += step) {
+      if (!rows_exact_equal_rgb24(
+            curr_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(curr_stride),
+            prev_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(prev_stride),
+            width)) {
+        if (++changed_sampled_rows >= 3) {
+          break;
+        }
+      }
+    }
+    if (changed_sampled_rows < 3) {
+      return rects;
+    }
+
     std::vector<std::uint64_t> prev_h(static_cast<std::size_t>(height));
     std::vector<std::uint64_t> curr_h(static_cast<std::size_t>(height));
     for (int y = 0; y < height; ++y) {
@@ -532,7 +560,6 @@ namespace sds::lossless {
     // Sample a stride of rows in curr and vote for dominant non-zero vertical shift dy = dst_y - src_y
     constexpr int MAX_SHIFT = 512;
     std::vector<std::pair<int, int>> candidates;
-    const int step = std::max(4, height / 96);
     for (int y = 32; y < height - 32; y += step) {
       if (curr_h[y] == prev_h[y]) {
         continue;  // unchanged stationary row
@@ -1197,11 +1224,8 @@ namespace sds::lossless {
         }
       };
       run_parallel_rows(height, hash_job);
-      const std::uint64_t row_bytes_rgb = static_cast<std::uint64_t>(width) * 3ULL;
-      std::uint32_t combined = row_crcs_[0];
-      for (int y = 1; y < height; ++y) {
-        combined = crc32c_combine(combined, row_crcs_[static_cast<std::size_t>(y)], row_bytes_rgb);
-      }
+      const std::uint32_t combined = crc32c_combine_rows(
+        row_crcs_.data(), static_cast<std::size_t>(height), static_cast<std::uint64_t>(width) * 3ULL);
       write_u32_le(frame_hash.data(), combined);
     } else if (hash_algo == hash_algo_e::blake3) {
       frame_hash = blake3_rgb24_from_bgra(bgra, stride, width, height);
@@ -1481,7 +1505,7 @@ namespace sds::lossless {
       row_crcs_.resize(static_cast<std::size_t>(h));
     }
 
-    if (!is_keyframe) {
+    if (!is_keyframe && !parsed.copy_rects.empty()) {
       // Zero-copy ping-pong: previous decoded frame in curr_bgra_ becomes prev_bgra_
       prev_bgra_.swap(curr_bgra_);
       apply_copy_rects_bgra(prev_bgra_.data(), stride, curr_bgra_.data(), stride, w, h, parsed.copy_rects);
@@ -1537,11 +1561,8 @@ namespace sds::lossless {
           }
         };
         run_parallel_jobs(h, hash_job);
-        const std::uint64_t row_bytes_rgb = static_cast<std::uint64_t>(w) * 3ULL;
-        std::uint32_t combined = row_crcs_[0];
-        for (int y = 1; y < h; ++y) {
-          combined = crc32c_combine(combined, row_crcs_[static_cast<std::size_t>(y)], row_bytes_rgb);
-        }
+        const std::uint32_t combined = crc32c_combine_rows(
+          row_crcs_.data(), static_cast<std::size_t>(h), static_cast<std::uint64_t>(w) * 3ULL);
         write_u32_le(stats.computed_hash.data(), combined);
       } else {
         stats.computed_hash = blake3_rgb24_from_bgra(curr_bgra_.data(), stride, w, h);
