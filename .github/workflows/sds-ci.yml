@@ -1,0 +1,91 @@
+---
+name: SDS CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  static-and-rust:
+    name: Static Checks & sds-http-rs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Check no external URLs or unapproved network APIs
+        run: ./scripts/check-no-external-urls.sh .
+
+      - name: Run sds-http-rs Rust tests
+        run: cargo test --manifest-path third-party/sds-http-rs/Cargo.toml
+
+  web-ui:
+    name: Web UI Vitest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run Vitest suite
+        run: npm test
+
+  linux-lossless-tests:
+    name: Linux Standalone Lossless & Shader Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install toolchain, GoogleTest, and Vulkan shader compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ \
+            libgtest-dev \
+            glslang-tools
+
+      - name: Verify Vulkan lossless compute shader compiles
+        run: |
+          glslangValidator -V \
+            src_assets/linux/assets/shaders/vulkan/sds_lossless_encode.comp \
+            -o /tmp/sds_lossless_encode.spv
+
+      - name: Compile and run standalone lossless codec & hash tests
+        run: |
+          g++ -std=c++23 -O2 -Wall -Wextra -DSDS_STANDALONE_TEST -I. \
+            src/sds/lossless_hash.cpp \
+            src/sds/lossless_codec.cpp \
+            tests/unit/sds/test_lossless_codec.cpp \
+            -lgtest -lgtest_main -pthread \
+            -o /tmp/test_lossless_codec
+          /tmp/test_lossless_codec
+
+      - name: Compile and run standalone tile refiner tests
+        run: |
+          g++ -std=c++23 -O2 -Wall -Wextra -DSDS_STANDALONE_TEST -I. \
+            src/sds/tile_qoi.cpp \
+            src/sds/tile_refiner.cpp \
+            tests/unit/sds/test_tile_refiner.cpp \
+            -lgtest -lgtest_main -pthread \
+            -o /tmp/test_tile_refiner
+          /tmp/test_tile_refiner

@@ -882,6 +882,14 @@ namespace rtsp_stream {
     void remove_session(const std::shared_ptr<stream::session_t> &session) {
       server.remove(session);
     }
+
+    std::shared_ptr<launch_session_t> pop_launch_session() {
+      auto sess = server.launch_event.view(0s);
+      if (sess) {
+        server.session_clear(sess->id);
+      }
+      return sess;
+    }
   }  // namespace test_support
 #endif
 

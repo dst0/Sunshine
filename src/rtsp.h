@@ -229,6 +229,13 @@ namespace rtsp_stream {
      * @param session Session to remove.
      */
     void remove_session(const std::shared_ptr<stream::session_t> &session);
+
+    /**
+     * @brief Pop and return the pending raised launch session, if any.
+     *
+     * @return Pending launch session, or `nullptr` if none is queued.
+     */
+    std::shared_ptr<launch_session_t> pop_launch_session();
   }  // namespace test_support
 #endif
 

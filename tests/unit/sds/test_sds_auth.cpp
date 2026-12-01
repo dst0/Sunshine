@@ -454,3 +454,28 @@ TEST_F(SdsAuthorizeTest, TileRefinementRequiresCertFeatureAndActiveStream) {
   bad_req.cert_pem = "unpaired";
   EXPECT_EQ(sds::authorize(context, bad_req, sds::op_e::tile_refinement).status, 401);
 }
+
+TEST_F(SdsAuthorizeTest, LosslessStreamRequiresCertFeatureAndActiveStream) {
+  // Missing feature -> 404 even with active stream and all permissions
+  const auto missing_feature = check(sds::op_e::lossless_stream);
+  EXPECT_EQ(missing_feature.status, 404);
+  EXPECT_EQ(missing_feature.error, "not_found");
+
+  // Feature present, paired cert, active stream, zero permissions -> authorized (steps 1-4 only)
+  features.insert(sds::feature_e::lossless_video);
+  clients[PAIRED].permissions.reset();
+  EXPECT_TRUE(check(sds::op_e::lossless_stream).ok());
+
+  // Inactive stream -> 409 no_active_stream
+  streaming.clear();
+  const auto inactive = check(sds::op_e::lossless_stream);
+  EXPECT_EQ(inactive.status, 409);
+  EXPECT_EQ(inactive.error, "no_active_stream");
+
+  // Unknown or missing certificate -> 401 unauthorized
+  sds::request_view_t bad_req;
+  bad_req.cert_pem = "unpaired";
+  EXPECT_EQ(sds::authorize(context, bad_req, sds::op_e::lossless_stream).status, 401);
+  bad_req.cert_pem.reset();
+  EXPECT_EQ(sds::authorize(context, bad_req, sds::op_e::lossless_stream).status, 401);
+}
