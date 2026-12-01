@@ -257,6 +257,15 @@ namespace http {
 #endif
   }  // namespace
 
+  std::shared_ptr<std::mutex> host_state_mutex() {
+    static const auto mutex = std::make_shared<std::mutex>();
+    return mutex;
+  }
+
+  std::unique_lock<std::mutex> lock_host_state() {
+    return std::unique_lock<std::mutex> {*host_state_mutex()};
+  }
+
   connection_limiter_t::connection_limiter_t(const std::size_t max_connections):
       state_(std::make_shared<state_t>(max_connections)) {}
 

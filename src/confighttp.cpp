@@ -686,7 +686,12 @@ namespace confighttp {
     }
 
     // Credentials are created before startup; if they are missing, show the instructions page.
-    if (config::sunshine.username.empty()) {
+    bool no_credentials = false;
+    {
+      std::shared_lock lock {webui_auth::credentials_mutex()};
+      no_credentials = config::sunshine.username.empty();
+    }
+    if (no_credentials) {
       send_redirect(response, request, "/welcome");
       return false;
     }
@@ -788,6 +793,7 @@ namespace confighttp {
    * @return A unique identifier based on username or IP address.
    */
   std::string get_client_id(const req_https_t &request) {
+    std::shared_lock credentials {webui_auth::credentials_mutex()};
     // Try to use the authenticated username as client ID
     if (const auto auth = request->header.find("authorization"); !config::sunshine.username.empty() && auth != request->header.end()) {
       if (const auto &rawAuth = auth->second; rawAuth.rfind("Basic "sv, 0) == 0) {
@@ -957,7 +963,12 @@ namespace confighttp {
 
   void getPage(const resp_https_t &response, const req_https_t &request, const bool require_auth, const bool redirect_if_username) {
     // Special handling for welcome page: redirect if the username is already set
-    if (redirect_if_username && !config::sunshine.username.empty()) {
+    bool has_credentials = false;
+    {
+      std::shared_lock lock {webui_auth::credentials_mutex()};
+      has_credentials = !config::sunshine.username.empty();
+    }
+    if (redirect_if_username && has_credentials) {
       send_redirect(response, request, "/");
       return;
     }
@@ -1314,6 +1325,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1379,6 +1391,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1405,6 +1418,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1487,6 +1501,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1529,6 +1544,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1593,6 +1609,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1639,6 +1656,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1728,6 +1746,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1873,6 +1892,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -1976,6 +1996,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -1998,6 +2019,7 @@ namespace confighttp {
       if (newUsername.empty()) {
         errors.emplace_back("Invalid Username");
       } else {
+        std::unique_lock credentials {webui_auth::credentials_mutex()};
         const bool current_valid = !config::sunshine.username.empty() &&
                                    webui_auth::constant_time_equals(boost::to_lower_copy(username), boost::to_lower_copy(config::sunshine.username)) &&
                                    webui_auth::verify_password(password, config::sunshine.password, config::sunshine.salt) != webui_auth::password_match_e::mismatch;
@@ -2078,6 +2100,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -2129,6 +2152,8 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    // No host-state lock: nvhttp::pin() waits for the client's next /pair round trip, and pairing
+    // state has its own locks.
 
     print_req(request);
 
@@ -2177,6 +2202,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -2203,6 +2229,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
 
@@ -2238,6 +2265,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    // No host-state lock: platf::restart() may not return.
 
     print_req(request);
 
@@ -2299,6 +2327,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    // No host-state lock: this only asks the OS to show a permission prompt.
     if (!check_content_type(response, request, "application/json")) {
       return;
     }
@@ -2450,6 +2479,7 @@ namespace confighttp {
     if (!validate_csrf_token(response, request, client_id)) {
       return;
     }
+    const auto host_state = http::lock_host_state();  // Serialize with GameStream handlers and other writers.
 
     print_req(request);
     try {

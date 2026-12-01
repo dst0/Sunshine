@@ -11,6 +11,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -36,6 +37,7 @@
 // local includes
 #include <src/config.h>
 #include <src/crypto.h>
+#include <src/httpcommon.h>
 #include <src/nvhttp.h>
 #include <src/sds/http.h>
 #include <src/sds/lossless_codec.h>
@@ -617,6 +619,37 @@ namespace {
     }
     std::mutex retained_mutex;  ///< Protects the test observer.
     std::shared_ptr<sds::http::https_server_t::Request> retained;  ///< Independent Request owner.
+  /** @brief Production server plus two GameStream-style handlers that expose handler concurrency. */
+  class SdsSerializedHandlersHttpTest: public SdsHttpTest {
+  protected:
+    void configure_transport_server() override {
+      https_server->resource["^/test-hold$"]["GET"] = [this](auto response, auto) {
+        entered.set_value();
+        released.wait();
+        response->write(SimpleWeb::StatusCode::success_ok, "held");
+      };
+      https_server->resource["^/test-probe$"]["GET"] = [this](auto response, auto) {
+        ++probes;
+        response->write(SimpleWeb::StatusCode::success_ok, "probe");
+      };
+    }
+    void TearDown() override {
+      release_hold();
+      SdsHttpTest::TearDown();
+    }
+    /** @brief Let `/test-hold` return. */
+    void release_hold() {
+      std::call_once(release_once, [this]() {
+        release.set_value();
+      });
+    }
+    std::promise<void> entered;  ///< Set when `/test-hold` runs.
+    std::promise<void> release;  ///< Ends `/test-hold`.
+    std::shared_future<void> released = release.get_future().share();  ///< Waited on by `/test-hold`.
+    std::once_flag release_once;  ///< Releases exactly once.
+    std::atomic_int probes {0};  ///< `/test-probe` executions.
+  };
+
   };
 
   /** @brief Two large outputs fit globally, only one fits per certificate. */
@@ -700,6 +733,54 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   EXPECT_TRUE(denied_global.error) << "global cap must refuse before TLS processing";
   first.reset(); second.reset(); third.reset(); other.reset();
   EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 0; }));
+
+TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersRunOneAtATimeWhileSdsStaysConcurrent) {
+  auto holder = client(&client_a);
+  auto held = std::async(std::launch::async, [&]() {
+    return send(*holder, "GET", "/test-hold");
+  });
+  ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+  auto prober = client(&client_b);
+  auto probe = std::async(std::launch::async, [&]() {
+    return send(*prober, "GET", "/test-probe");
+  });
+  EXPECT_EQ(probe.wait_for(300ms), std::future_status::timeout) << "a second GameStream handler must wait for the running one";
+  EXPECT_EQ(probes.load(), 0);
+
+  // `/sds` only enqueues work and never waits for a GameStream handler.
+  auto sds_client = client(&client_b);
+  EXPECT_EQ(send(*sds_client, "GET", "/sds/v1/capabilities").status, 200);
+
+  release_hold();
+  ASSERT_EQ(held.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(held.get().status, 200);
+  ASSERT_EQ(probe.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(probe.get().status, 200);
+  EXPECT_EQ(probes.load(), 1);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersShareTheHostStateLockWithTheWebUi) {
+  for (const auto *path : {"/sds", "/sds/v1/events", "/pair"}) {
+    EXPECT_TRUE(nvhttp::handler_runs_outside_host_state_lock(path)) << path;
+  }
+  for (const auto *path : {"/launch", "/resume", "/cancel", "/serverinfo", "/applist", "/sdsx", "/pairing"}) {
+    EXPECT_FALSE(nvhttp::handler_runs_outside_host_state_lock(path)) << path;
+  }
+
+  auto prober = client(&client_a);
+  std::future<result_t> probe;
+  {
+    const auto host_state = http::lock_host_state();
+    probe = std::async(std::launch::async, [&]() {
+      return send(*prober, "GET", "/test-probe");
+    });
+    EXPECT_EQ(probe.wait_for(300ms), std::future_status::timeout) << "a Web UI writer holding the lock delays GameStream handlers";
+    auto sds_client = client(&client_b);
+    EXPECT_EQ(send(*sds_client, "GET", "/sds/v1/capabilities").status, 200);
+  }
+  ASSERT_EQ(probe.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(probe.get().status, 200);
 }
 
 TEST_F(SdsHttpTest, AmbiguousFramingAndOversizedHeadersCloseBeforeDispatch) {

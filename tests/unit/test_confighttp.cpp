@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -2789,3 +2790,51 @@ TEST_F(ConfigHttpTest, HardeningRejectsSmugglingNonCanonicalHeadsAndOversizedHea
   send_and_expect_drop("GET /json-test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na");
   send_and_expect_drop("GET /json-test HTTP/1.1\r\nX-Pad: " + std::string(65 * 1024, 'a'));
 }
+
+// Test: Web UI writers wait for the host-state lock that GameStream handlers hold, but only after
+// authentication and CSRF checks, and readers never wait for it.
+TEST_F(ConfigHttpTest, StateChangingHandlersRunUnderTheHostStateLockAfterAuthentication) {
+  const auto headers = authenticated_json_headers();
+  struct writer_t {
+    const char *method;  ///< HTTP method.
+    const char *path;  ///< Route.
+    const char *body;  ///< Request body (harmless or invalid on purpose).
+  };
+
+  const std::array writers {
+    writer_t {"POST", "/api/clients/unpair", R"({"uuid":"00000000-0000-0000-0000-000000000000"})"},
+    writer_t {"POST", "/api/clients/permissions", "{}"},
+    writer_t {"POST", "/api/password", "{}"},
+    writer_t {"DELETE", "/pairing-test", R"({"pairing_id":"0123456789abcdef0123456789abcdef"})"},
+    writer_t {"POST", "/portal-token-reset-test", ""},
+  };
+  std::vector<std::future<std::string>> pending;
+  {
+    const auto host_state = http::lock_host_state();
+    for (const auto &writer : writers) {
+      pending.push_back(std::async(std::launch::async, [this, writer, headers]() {
+        SimpleWeb::Client<SimpleWeb::HTTPS> writer_client {std::format("localhost:{}", port), false};
+        writer_client.config.timeout = 10;
+        return writer_client.request(writer.method, writer.path, writer.body, headers)->status_code;
+      }));
+    }
+
+    // Authentication happens before the lock (no password check runs under it) ...
+    SimpleWeb::CaseInsensitiveMultimap json_only;
+    json_only.emplace("Content-Type", "application/json");
+    EXPECT_EQ(client->request("POST", "/api/clients/unpair", "{}", json_only)->status_code, "401 Unauthorized");
+    // ... and readers never take it.
+    SimpleWeb::CaseInsensitiveMultimap auth_headers;
+    auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    EXPECT_EQ(client->request("GET", "/pairing-test", "", auth_headers)->status_code, "200 OK");
+
+    for (auto &writer : pending) {
+      EXPECT_EQ(writer.wait_for(std::chrono::milliseconds {300}), std::future_status::timeout) << "a writer ran while the host state was locked";
+    }
+  }
+  for (auto &writer : pending) {
+    ASSERT_EQ(writer.wait_for(std::chrono::seconds {10}), std::future_status::ready);
+    EXPECT_FALSE(writer.get().empty());
+  }
+}
+

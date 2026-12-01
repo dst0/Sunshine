@@ -6,9 +6,11 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <string_view>
 
@@ -191,4 +193,17 @@ TEST_F(BaseTest, ConnectionLimiterEnforcesCapAndReleasesSlotsOnDestruction) {
   auto lease3 = limiter.try_acquire();
   ASSERT_NE(lease3, nullptr);
   EXPECT_EQ(limiter.try_acquire(), nullptr);
+}
+
+TEST_F(BaseTest, HostStateLockIsOneProcessWideMutex) {
+  EXPECT_EQ(http::host_state_mutex(), http::host_state_mutex());
+  auto held = http::lock_host_state();
+  ASSERT_TRUE(held.owns_lock());
+  auto contender = std::async(std::launch::async, []() {
+    return http::lock_host_state().owns_lock();
+  });
+  EXPECT_EQ(contender.wait_for(std::chrono::milliseconds {100}), std::future_status::timeout);
+  held.unlock();
+  ASSERT_EQ(contender.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_TRUE(contender.get());
 }

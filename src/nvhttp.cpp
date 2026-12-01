@@ -79,6 +79,27 @@ namespace nvhttp {
     void forget_verified_client(std::uint64_t connection_id) noexcept;
   }  // namespace
 
+  bool handler_runs_outside_host_state_lock(const std::string_view path) {
+    // `/sds` handlers only enqueue work and park long-polls. Pairing has its own locks
+    // (pairing sessions, paired-client store) and waits for the Web UI PIN and the client's
+    // next round trip, so holding the host lock there would stall every GameStream request.
+    return path == "/sds"sv || path.starts_with("/sds/"sv) || path == "/pair"sv;
+  }
+
+  /**
+   * @brief Run a GameStream server's handlers one at a time under the shared host-state lock.
+   *
+   * @tparam Server SimpleWeb server type.
+   * @param server Server, before start().
+   */
+  template<class Server>
+  void serialize_gamestream_handlers(Server &server) {
+    server.handler_mutex = http::host_state_mutex();
+    server.handler_runs_concurrently = [](const auto &request) {
+      return handler_runs_outside_host_state_lock(request.path);
+    };
+  }
+
   /**
    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
    */
@@ -110,6 +131,7 @@ namespace nvhttp {
         request->connection_context(std::move(lease));
         return true;
       };
+      serialize_gamestream_handlers(*this);
       on_connection_closed = [](const std::uint64_t connection_id) {
         forget_verified_client(connection_id);
       };
@@ -174,6 +196,7 @@ namespace nvhttp {
         request->connection_context(std::move(lease));
         return true;
       };
+      serialize_gamestream_handlers(*this);
       on_request_header = [](const std::shared_ptr<Request> &request) {
         return http::validate_request_framing(request->raw_header, request->header, HTTP_MAX_REQUEST_SIZE);
       };

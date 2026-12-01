@@ -150,6 +150,18 @@ namespace nvhttp {
   std::optional<std::string> verified_client_cert(const req_https_t &request);
 
   /**
+   * @brief Whether a GameStream request runs without the host-state lock (http::host_state_mutex()).
+   * @details Every other handler on both nvhttp servers runs one at a time, so `/launch`,
+   *          `/resume`, `/cancel` and `/serverinfo` never touch app, session or override state
+   *          concurrently. `/sds/...` only enqueues work; `/pair` uses its own locks and waits on
+   *          the Web UI PIN.
+   *
+   * @param path Request path.
+   * @return `true` for `/sds`, `/sds/...` and `/pair`.
+   */
+  bool handler_runs_outside_host_state_lock(std::string_view path);
+
+  /**
    * @brief Enumerates supported pAIR PHASE options.
    */
   enum class PAIR_PHASE {

@@ -7,6 +7,7 @@
 // standard includes
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string_view>
 
 // lib includes
@@ -104,6 +105,24 @@ namespace http {
     struct state_t;  ///< Shared atomic counter and limit outliving individual connections.
     std::shared_ptr<state_t> state_;  ///< Owned accounting state.
   };
+
+  /**
+   * @brief Process-wide mutex serializing every handler that changes host state.
+   * @details GameStream handlers (`/launch`, `/resume`, `/cancel`, `/serverinfo` ...) on both
+   *          nvhttp servers and the Web UI's state-changing handlers share it, so app launch and
+   *          termination, session overrides and config/credential writes never run in parallel.
+   *          `/sds` handlers never take it: they only enqueue work.
+   *
+   * @return Shared mutex (also installed as the nvhttp servers' handler mutex).
+   */
+  std::shared_ptr<std::mutex> host_state_mutex();
+
+  /**
+   * @brief Lock @ref host_state_mutex for the rest of the caller's scope.
+   *
+   * @return Owning lock.
+   */
+  std::unique_lock<std::mutex> lock_host_state();
 
   extern std::string unique_id;
   extern net::net_e origin_web_ui_allowed;

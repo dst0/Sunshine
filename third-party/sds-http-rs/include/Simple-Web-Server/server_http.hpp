@@ -583,6 +583,12 @@ namespace SimpleWeb {
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;
     std::function<bool(std::shared_ptr<Request>)> on_request_header;
 
+    /// When set, resource handlers run one at a time under this mutex (a handler thread per
+    /// connection otherwise runs them in parallel). Share it to serialize several servers.
+    std::shared_ptr<std::mutex> handler_mutex;
+    /// Requests for which this returns true bypass handler_mutex (handlers that only enqueue work).
+    std::function<bool(const Request &)> handler_runs_concurrently;
+
   protected:
     std::shared_ptr<ScopeRunner> handler_runner;
 
@@ -817,6 +823,10 @@ namespace SimpleWeb {
       }
 
       try {
+        std::unique_lock<std::mutex> serialized;
+        if (self->handler_mutex && !(self->handler_runs_concurrently && self->handler_runs_concurrently(*req))) {
+          serialized = std::unique_lock<std::mutex>(*self->handler_mutex);
+        }
         for (const auto &res_pair : self->resource) {
           auto it_method = res_pair.second.find(req->method);
           if (it_method == res_pair.second.end()) {
