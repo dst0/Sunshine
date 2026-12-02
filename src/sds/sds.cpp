@@ -1236,6 +1236,13 @@ namespace sds {
           return;
         }
         lossless_enabled_atomic.store(true, std::memory_order_release);
+        // This handler runs on the HTTP thread while session refreshes run on the control
+        // worker. If the session ended after the check above, its refresh may have run before
+        // set_active(true) and the attach, so check again: a stale stream never stays attached.
+        if (!deps_.lossless_active(client.cert)) {
+          lossless_stream_->end_stream(client.cert);
+          refresh_lossless_active();
+        }
       }
 
       void poll_tile_refinement(const client_t &client, const request_t &request, reply_fn respond) {

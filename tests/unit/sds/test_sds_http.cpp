@@ -365,6 +365,29 @@ namespace {
   }
 
   /**
+   * @brief Submit one frame until the attached stream starts sending it.
+   *
+   * The 101 can reach the client before the host attaches the stream, and a frame submitted
+   * before that is dropped.
+   *
+   * @param peer Upgraded peer.
+   * @param frame BGRA pixels.
+   * @param w Width.
+   * @param h Height.
+   * @param ts Capture timestamp.
+   * @return Whether frame bytes arrived in time.
+   */
+  bool submit_until_sent(lossless_peer_t &peer, const std::vector<std::uint8_t> &frame, int w, int h, std::uint64_t ts) {
+    return wait_until([&]() {
+      sds::submit_lossless_bgra_frame(frame.data(), w * 4, w, h, ts);
+      return wait_until([&]() {
+        return peer.frame_bytes_waiting();
+      },
+                        100ms);
+    });
+  }
+
+  /**
    * @brief Paired HTTPS server with the sds routes and a plain HTTP server with the guard.
    */
   class SdsHttpTest: public BaseTest {
@@ -415,6 +438,14 @@ namespace {
         return !lossless_sessions.empty();
       };
       deps.lossless_config = [this](std::string_view cert, std::uint8_t &hash_algo, std::string &encoder_pref) {
+        std::function<void()> hook;
+        {
+          std::lock_guard lock {mutex};
+          hook = lossless_config_hook;
+        }
+        if (hook) {
+          hook();
+        }
         std::lock_guard lock {mutex};
         const auto it = lossless_sessions.find(std::string {cert});
         if (it == lossless_sessions.end()) {
@@ -627,6 +658,7 @@ namespace {
     std::mutex mutex;  ///< Protects streaming.
     std::set<std::string> streaming;  ///< Active streams.
     std::map<std::string, lossless_session_cfg_t> lossless_sessions;  ///< Active lossless sessions by cert.
+    std::function<void()> lossless_config_hook;  ///< Runs (on the HTTP thread) when an upgrade reads its lossless configuration.
     std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope;  ///< HTTPS handler scope.
     std::unique_ptr<SimpleWeb::ServerBase<nvhttp::SunshineHTTPS>> https_server;  ///< Paired server.
     std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTP>> http_server;  ///< Plain server.
@@ -1727,8 +1759,23 @@ TEST_F(SdsHttpTest, LosslessCursorPacketsGoOnlyToTheStreamThatNegotiatedThemAndA
   lossless_peer_t b(https_port, client_b);
   ASSERT_FALSE(b.error);
   ASSERT_TRUE(upgrade_lossless(b).starts_with("HTTP/1.1 101 "));
-  ASSERT_TRUE(b.read_sdll_frame(pkt, hdr));  // the re-sent last frame: B is attached
   EXPECT_TRUE(a.wait_closed());
+  // A's last frame is not re-sent to B: B's first frame is a keyframe of a frame captured after it took over.
+  std::this_thread::sleep_for(150ms);
+  EXPECT_FALSE(b.frame_bytes_waiting());
+  const std::vector<std::uint8_t> fb(f.size(), 0x61u);
+  sds::submit_lossless_bgra_frame(fb.data(), w * 4, w, h, 2);
+  ASSERT_TRUE(b.read_sdll_frame(pkt, hdr));
+  EXPECT_EQ(hdr.capture_ts_us, 2u);
+  EXPECT_NE(hdr.flags & sds::lossless::FLAG_KEYFRAME, 0u);
+  {
+    sds::lossless::cpu_decoder_t dec_b(1);
+    sds::lossless::decode_stats_t stats {};
+    ASSERT_TRUE(dec_b.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
+    EXPECT_TRUE(stats.hash_matched);
+    ASSERT_NE(dec_b.current_bgra(), nullptr);
+    EXPECT_EQ(dec_b.current_bgra()[0], 0x61u);
+  }
   EXPECT_FALSE(sds::lossless_client_cursor_requested());
   EXPECT_FALSE(sds::submit_lossless_cursor(shape));
   std::this_thread::sleep_for(100ms);
@@ -1800,4 +1847,41 @@ TEST_F(SdsBoundedBodyHttpTest, LosslessUpgradesKeepTheirConnectionSlotAndFreeItW
   EXPECT_TRUE(wait_usage([](auto usage) {
     return usage.connections == 0 && usage.pre_auth_connections == 0 && usage.requests == 0 && usage.bytes == 0;
   }));
+}
+
+TEST_F(SdsHttpTest, ALosslessSessionThatEndsDuringItsUpgradeLeavesNoStreamAttached) {
+  set_lossless_session(client_a.cert_pem, true);
+  // The session ends after the handler's first check, before the stream is attached; its
+  // refresh (on the control worker) has nothing to detach yet.
+  {
+    std::lock_guard lock {mutex};
+    lossless_config_hook = [this]() {
+      std::lock_guard inner {mutex};
+      lossless_sessions.erase(client_a.cert_pem);
+    };
+  }
+  lossless_peer_t peer(https_port, client_a);
+  ASSERT_FALSE(peer.error);
+  ASSERT_TRUE(upgrade_lossless(peer).starts_with("HTTP/1.1 101 "));
+  EXPECT_TRUE(peer.wait_closed()) << "the handler checks the session again and detaches the stream";
+  EXPECT_TRUE(wait_until([]() {
+    return !sds::lossless_wanted();
+  }));
+  {
+    std::lock_guard lock {mutex};
+    lossless_config_hook = nullptr;
+  }
+
+  // A session that stays active keeps its stream.
+  set_lossless_session(client_a.cert_pem, true);
+  lossless_peer_t kept(https_port, client_a);
+  ASSERT_FALSE(kept.error);
+  ASSERT_TRUE(upgrade_lossless(kept).starts_with("HTTP/1.1 101 "));
+  const std::vector<std::uint8_t> f(64u * 32u * 4u, 0x22u);
+  ASSERT_TRUE(submit_until_sent(kept, f, 64, 32, 1));
+  std::vector<std::uint8_t> pkt;
+  sds::lossless::frame_header_t hdr {};
+  EXPECT_TRUE(kept.read_sdll_frame(pkt, hdr));
+  set_lossless_session(client_a.cert_pem, false);
+  EXPECT_TRUE(kept.wait_closed());
 }
