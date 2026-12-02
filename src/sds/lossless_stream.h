@@ -10,6 +10,7 @@
 #include <sds_http_rs/ffi.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,66 @@
 #include <vector>
 
 namespace sds::lossless {
+
+  /**
+   * @brief Token buckets bounding the `SDCU` cursor packets sent on one upgraded stream.
+   *
+   * A packet must fit both the packet bucket and the byte bucket. Both start full, so a new
+   * stream can send its first shapes at once; after that the rates below apply. Cursor packets
+   * share the stream's bounded send queue with frames, so this also keeps them from crowding
+   * frames out.
+   */
+  class cursor_send_budget_t {
+  public:
+    using clock = std::chrono::steady_clock;  ///< Time source.
+
+    static constexpr double kPacketsPerSecond = 120.0;  ///< Sustained packet rate.
+    static constexpr double kPacketBurst = 8.0;  ///< Packets a full bucket allows at once.
+    static constexpr double kBytesPerSecond = 4.0 * 1024.0 * 1024.0;  ///< Sustained wire bytes per second.
+    static constexpr double kByteBurst = 4.0 * static_cast<double>(CURSOR_HEADER_SIZE + MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4);  ///< Four maximum-size shapes.
+
+    /**
+     * @brief Start with full buckets.
+     *
+     * @param now Current time.
+     */
+    explicit cursor_send_budget_t(clock::time_point now = clock::now());
+
+    /**
+     * @brief Refill both buckets to their burst size.
+     *
+     * @param now Current time.
+     */
+    void reset(clock::time_point now);
+
+    /**
+     * @brief Take one packet of `bytes` wire bytes if both buckets allow it.
+     *
+     * @param bytes Wire size of the packet.
+     * @param now Current time (a time before the last refill adds nothing).
+     * @return `true` when the packet may be sent.
+     */
+    bool try_consume(std::size_t bytes, clock::time_point now);
+
+    /**
+     * @brief Give back a packet that was taken but could not be queued.
+     *
+     * @param bytes Wire size passed to the matching `try_consume`.
+     */
+    void refund(std::size_t bytes);
+
+  private:
+    /**
+     * @brief Add the tokens earned since the last refill, up to the burst sizes.
+     *
+     * @param now Current time.
+     */
+    void refill(clock::time_point now);
+
+    double packets_ = kPacketBurst;  ///< Packet tokens.
+    double bytes_ = kByteBurst;  ///< Byte tokens.
+    clock::time_point last_;  ///< Last refill time.
+  };
 
   class lossless_stream_t {
   public:
@@ -76,20 +137,71 @@ namespace sds::lossless {
       std::uint64_t capture_ts_us
     );
 
+    /**
+     * @brief Apply control bytes as if they came from the attached stream (in-process callers and tests).
+     *
+     * Bytes received from an upgraded socket go through `on_stream_bytes`, which ignores
+     * streams that are not (or no longer) attached.
+     *
+     * @param data Control bytes.
+     * @param len Byte count.
+     */
     void on_client_bytes(const std::uint8_t *data, std::size_t len);
-    void on_raw_stream_closed(SdsHttpRawStream *stream);
+
+    /**
+     * @brief Apply control bytes received on stream `stream_id`, only while that stream is the attached one.
+     *
+     * A replaced or closed stream (possibly another client's) can therefore never acknowledge
+     * frames, request keyframes, change the hash or negotiate the cursor on the attached stream.
+     * Streams are told apart by a never-reused id, not by their native handle, whose address a
+     * later stream may reuse while a replaced stream's callback is still in flight.
+     *
+     * @param stream_id Id of the upgraded stream the bytes arrived on (0 never matches).
+     * @param data Control bytes.
+     * @param len Byte count.
+     */
+    void on_stream_bytes(std::uint64_t stream_id, const std::uint8_t *data, std::size_t len);
+
+    /**
+     * @brief Forget the attached stream if it is stream `stream_id` (its socket closed).
+     *
+     * @param stream_id Id of the stream that closed (0 never matches).
+     */
+    void on_raw_stream_closed(std::uint64_t stream_id);
 
     void end_stream(std::string_view client_cert);
     void shutdown();
 
+    /**
+     * @brief Whether the attached stream asked for client-side cursor rendering.
+     *
+     * @return `true` once the attached stream sent `set_cursor_mode(1)`; reset whenever the
+     *         attached stream changes or closes.
+     */
     [[nodiscard]] bool client_cursor_requested() const {
       return client_cursor_requested_.load(std::memory_order_acquire);
     }
 
+    /**
+     * @brief Counter bumped by every `set_cursor_mode(1)`, so the host re-sends the shape.
+     *
+     * @return Current generation.
+     */
     [[nodiscard]] std::uint64_t cursor_generation() const {
       return cursor_generation_.load(std::memory_order_acquire);
     }
 
+    /**
+     * @brief Queue one `SDCU` packet on the attached stream.
+     *
+     * Sent only when the attached stream negotiated the cursor, the packet is well formed
+     * (dimensions and size bounded by `serialize_cursor_packet`) and the stream's
+     * `cursor_send_budget_t` allows it. A refused packet is simply retried by the caller with
+     * the then-current cursor.
+     *
+     * @param cursor Cursor state.
+     * @return `true` when the packet was queued.
+     */
     bool send_cursor_packet(const cursor_packet_t &cursor);
 
     [[nodiscard]] std::string active_backend_name() const;
@@ -105,7 +217,13 @@ namespace sds::lossless {
       std::shared_ptr<alive_state_t> state;
       std::atomic<SdsHttpRawStream *> raw {nullptr};
       std::atomic_bool closed_before_attach {false};
+      std::uint64_t id = 0;  ///< Never-reused stream id, set before the upgrade and constant after.
+      bool attached = false;  ///< Guarded by `state->mutex`: set once this stream is the attached one.
+      std::vector<std::uint8_t> early_bytes;  ///< Guarded by `state->mutex`: this stream's control bytes received before it was attached.
     };
+
+    /// Control bytes buffered per stream at most (a larger backlog is dropped).
+    static constexpr std::size_t kMaxControlBufferBytes = 4096;
 
     struct raw_stream_handle_t {
       SdsHttpRawStream *raw = nullptr;
@@ -128,6 +246,14 @@ namespace sds::lossless {
 
     void worker_loop();
     void close_raw_stream_locked();
+
+    /**
+     * @brief Parse buffered control messages and apply them (caller holds `stream_mutex_`).
+     *
+     * @param data New bytes.
+     * @param len Byte count.
+     */
+    void consume_control_bytes_locked(const std::uint8_t *data, std::size_t len);
 
     std::shared_ptr<alive_state_t> alive_;
     std::atomic_bool active_ {false};
@@ -180,10 +306,13 @@ namespace sds::lossless {
     // Upgraded raw stream ownership
     mutable std::mutex stream_mutex_;
     std::shared_ptr<raw_stream_handle_t> active_raw_;
+    std::uint64_t active_stream_id_ = 0;  ///< Guarded by `stream_mutex_`: id of `active_raw_`, 0 when none.
+    std::atomic_uint64_t next_stream_id_ {0};  ///< Last stream id handed out.
     std::string active_cert_;
     std::vector<std::uint8_t> ctrl_rx_buf_;
     std::vector<std::uint8_t> packet_buf_;
     std::vector<std::uint8_t> cursor_pkt_buf_;
+    cursor_send_budget_t cursor_budget_;  ///< Guarded by `stream_mutex_`; refilled for each attached stream.
     std::uint64_t frame_id_counter_ = 0;
 
     std::thread worker_;

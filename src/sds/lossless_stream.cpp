@@ -226,6 +226,41 @@ namespace sds::lossless {
   }
 #endif
 
+  cursor_send_budget_t::cursor_send_budget_t(clock::time_point now):
+      last_(now) {}
+
+  void cursor_send_budget_t::reset(clock::time_point now) {
+    packets_ = kPacketBurst;
+    bytes_ = kByteBurst;
+    last_ = now;
+  }
+
+  void cursor_send_budget_t::refill(clock::time_point now) {
+    if (now <= last_) {
+      return;
+    }
+    const double seconds = std::chrono::duration<double>(now - last_).count();
+    packets_ = std::min(kPacketBurst, packets_ + seconds * kPacketsPerSecond);
+    bytes_ = std::min(kByteBurst, bytes_ + seconds * kBytesPerSecond);
+    last_ = now;
+  }
+
+  bool cursor_send_budget_t::try_consume(std::size_t bytes, clock::time_point now) {
+    refill(now);
+    const double cost = static_cast<double>(bytes);
+    if (packets_ < 1.0 || bytes_ < cost) {
+      return false;
+    }
+    packets_ -= 1.0;
+    bytes_ -= cost;
+    return true;
+  }
+
+  void cursor_send_budget_t::refund(std::size_t bytes) {
+    packets_ = std::min(kPacketBurst, packets_ + 1.0);
+    bytes_ = std::min(kByteBurst, bytes_ + static_cast<double>(bytes));
+  }
+
   lossless_stream_t::lossless_stream_t() {
     alive_ = std::make_shared<alive_state_t>();
     alive_->alive = true;
@@ -295,8 +330,12 @@ namespace sds::lossless {
       }
       active_raw_.reset();
     }
+    active_stream_id_ = 0;
     active_cert_.clear();
     ctrl_rx_buf_.clear();
+    // The cursor negotiation belongs to the stream that made it (send_cursor_packet checks it
+    // under the same lock).
+    client_cursor_requested_.store(false, std::memory_order_release);
   }
 
   void lossless_stream_t::cb_client_data(void *user_data, const std::uint8_t *data, std::size_t len) {
@@ -309,9 +348,20 @@ namespace sds::lossless {
       return;
     }
     std::lock_guard lock {ctx->state->mutex};
-    if (ctx->state->alive && ctx->state->owner) {
-      ctx->state->owner->on_client_bytes(data, len);
+    if (!ctx->state->alive || !ctx->state->owner) {
+      return;
     }
+    if (!ctx->attached) {
+      // The upgrade is still being attached (bytes pipelined behind the request arrive right
+      // after the 101). Keep them with this stream and apply them once it is attached.
+      if (ctx->early_bytes.size() + len > kMaxControlBufferBytes) {
+        ctx->early_bytes.clear();
+        return;
+      }
+      ctx->early_bytes.insert(ctx->early_bytes.end(), data, data + len);
+      return;
+    }
+    ctx->state->owner->on_stream_bytes(ctx->id, data, len);
   }
 
   void lossless_stream_t::cb_stream_closed(void *user_data) {
@@ -326,11 +376,8 @@ namespace sds::lossless {
     }
     std::lock_guard lock {ctx->state->mutex};
     ctx->closed_before_attach.store(true, std::memory_order_release);
-    if (ctx->state->alive && ctx->state->owner) {
-      SdsHttpRawStream *raw = ctx->raw.load(std::memory_order_acquire);
-      if (raw) {
-        ctx->state->owner->on_raw_stream_closed(raw);
-      }
+    if (ctx->state->alive && ctx->state->owner && ctx->raw.load(std::memory_order_acquire)) {
+      ctx->state->owner->on_raw_stream_closed(ctx->id);
     }
   }
 
@@ -346,6 +393,7 @@ namespace sds::lossless {
     }
     auto ctx = std::make_shared<callback_ctx_t>();
     ctx->state = alive_;
+    ctx->id = next_stream_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
     auto *heap_sp = new std::shared_ptr<callback_ctx_t>(ctx);
 
     SdsHttpRawStream *raw_stream = do_upgrade(&cb_client_data, &cb_stream_closed, heap_sp);
@@ -369,12 +417,15 @@ namespace sds::lossless {
     auto raw_handle = std::make_shared<raw_stream_handle_t>(raw_stream);
     {
       std::lock_guard lock {stream_mutex_};
+      // Also clears the previous stream's cursor negotiation, under the lock that
+      // send_cursor_packet takes, so the new stream never inherits it.
       close_raw_stream_locked();
       active_raw_ = std::move(raw_handle);
+      active_stream_id_ = ctx->id;
       active_cert_ = std::string {client_cert};
       ctrl_rx_buf_.clear();
+      cursor_budget_.reset(cursor_send_budget_t::clock::now());
     }
-    client_cursor_requested_.store(false, std::memory_order_release);
     force_keyframe_.store(true, std::memory_order_release);
     {
       std::lock_guard lock {slot_mutex_};
@@ -385,6 +436,18 @@ namespace sds::lossless {
       }
     }
     slot_cv_.notify_one();
+
+    // From now on this stream's bytes are applied directly; first apply the ones it sent
+    // before it was attached, after the reset above so they are not lost.
+    {
+      std::lock_guard lock {alive_->mutex};
+      ctx->attached = true;
+      auto early = std::move(ctx->early_bytes);
+      ctx->early_bytes.clear();
+      if (!early.empty() && alive_->alive) {
+        on_stream_bytes(ctx->id, early.data(), early.size());
+      }
+    }
     return true;
   }
 
@@ -462,7 +525,22 @@ namespace sds::lossless {
       return;
     }
     std::lock_guard lock {stream_mutex_};
-    if (ctrl_rx_buf_.size() + len > 4096) {
+    consume_control_bytes_locked(data, len);
+  }
+
+  void lossless_stream_t::on_stream_bytes(std::uint64_t stream_id, const std::uint8_t *data, std::size_t len) {
+    if (stream_id == 0 || !data || len == 0) {
+      return;
+    }
+    std::lock_guard lock {stream_mutex_};
+    if (!active_raw_ || active_stream_id_ != stream_id) {
+      return;  // A replaced or closed stream has no say over the attached one.
+    }
+    consume_control_bytes_locked(data, len);
+  }
+
+  void lossless_stream_t::consume_control_bytes_locked(const std::uint8_t *data, std::size_t len) {
+    if (ctrl_rx_buf_.size() + len > kMaxControlBufferBytes) {
       ctrl_rx_buf_.clear();
       return;
     }
@@ -510,19 +588,20 @@ namespace sds::lossless {
     }
   }
 
-  void lossless_stream_t::on_raw_stream_closed(SdsHttpRawStream *stream) {
+  void lossless_stream_t::on_raw_stream_closed(std::uint64_t stream_id) {
     bool cleared = false;
     {
       std::lock_guard lock {stream_mutex_};
-      if (active_raw_ && active_raw_->raw == stream) {
+      if (active_raw_ && stream_id != 0 && active_stream_id_ == stream_id) {
         active_raw_.reset();
+        active_stream_id_ = 0;
         active_cert_.clear();
         ctrl_rx_buf_.clear();
+        client_cursor_requested_.store(false, std::memory_order_release);
         cleared = true;
       }
     }
     if (cleared) {
-      client_cursor_requested_.store(false, std::memory_order_release);
       {
         std::lock_guard slock {slot_mutex_};
         ack_pacing_enabled_ = false;
@@ -542,7 +621,6 @@ namespace sds::lossless {
       }
     }
     if (cleared) {
-      client_cursor_requested_.store(false, std::memory_order_release);
       {
         std::lock_guard slock {slot_mutex_};
         ack_pacing_enabled_ = false;
@@ -586,7 +664,13 @@ namespace sds::lossless {
         !active_raw_ || !active_raw_->raw || sds_http_raw_stream_is_closed(active_raw_->raw)) {
       return false;
     }
-    if (!serialize_cursor_packet(cursor, cursor_pkt_buf_)) {
+    // Charge the budget before serializing, so a rate-limited caller costs no copy.
+    const std::size_t wire_size = CURSOR_HEADER_SIZE + ((cursor.flags & CURSOR_FLAG_SHAPE) != 0u ? cursor.bgra.size() : 0u);
+    if (!cursor_budget_.try_consume(wire_size, cursor_send_budget_t::clock::now())) {
+      return false;
+    }
+    if (!serialize_cursor_packet(cursor, cursor_pkt_buf_) || cursor_pkt_buf_.size() != wire_size) {
+      cursor_budget_.refund(wire_size);
       return false;
     }
     const std::int32_t rc = sds_http_raw_stream_try_send(
@@ -594,7 +678,11 @@ namespace sds::lossless {
       cursor_pkt_buf_.data(),
       cursor_pkt_buf_.size()
     );
-    return rc > 0;
+    if (rc <= 0) {
+      cursor_budget_.refund(wire_size);
+      return false;
+    }
+    return true;
   }
 
   std::string lossless_stream_t::active_backend_name() const {
