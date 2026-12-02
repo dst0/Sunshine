@@ -54,13 +54,20 @@ const uint TILE_SZ = 32u;
 const uint SLOT_WORDS = 772u; // 3088 / 4
 const int RICE_ESCAPE_Q = 16;
 
-// 12,292 bytes shared memory (< 16 KiB Vulkan baseline guarantee)
+// 15,872 bytes shared memory (<= 16,384 bytes Vulkan 1.0/1.1 baseline guarantee)
 shared uint sh_px[1024];
 shared uint sh_ycocg[1024]; // packed bits: [0..7]=Y, [8..18]=Co+512, [19..29]=Cg+512
 shared uint sh_sym[1024];   // packed bits: [0..8]=sy, [9..19]=sco, [20..30]=scg
+shared uint sh_scratch[896];
+shared uint sh_pal[16];
 shared uint sh_dirty;
 shared uint sh_best_mode;
 shared uint sh_best_size;
+shared uint sh_pal_count;
+shared uint sh_pal_overflow;
+shared uint sh_sy_len;
+shared uint sh_sco_len;
+shared uint sh_scg_len;
 
 int floor_div2_i(int v) {
     return (v >= 0) ? (v >> 1) : -((-v + 1) >> 1);
@@ -105,126 +112,194 @@ int med_predict_i(int a, int b, int c) {
     return a + b - c;
 }
 
-void slot_write_byte(uint slot_base_word, uint byte_off, uint val) {
-    uint wi = slot_base_word + (byte_off >> 2);
-    uint shift = (byte_off & 3u) * 8u;
-    uint old_w = out_slots[wi];
-    out_slots[wi] = (old_w & ~(0xFFu << shift)) | ((val & 0xFFu) << shift);
+uint bswap32(uint v) {
+    return ((v & 0xFFu) << 24) |
+           ((v & 0xFF00u) << 8) |
+           ((v >> 8) & 0xFF00u) |
+           ((v >> 24) & 0xFFu);
 }
 
-uint measure_rice_chan(uint tile_w, uint tile_h, int raw_bits, uint ch) {
-    uint bit_count = 0u;
-    for (uint y = 0u; y < tile_h; ++y) {
-        uint row_off = y * tile_w;
-        bool all_zero = true;
-        for (uint x = 0u; x < tile_w; ++x) {
-            if (get_sym(row_off + x, ch) != 0u) {
-                all_zero = false;
-                break;
-            }
+void pal_try_insert(uint dst_base, inout uint dst_cnt, uint rgb, inout bool ov) {
+    for (uint q = 0u; q < dst_cnt; ++q) {
+        if (sh_scratch[dst_base + q] == rgb) {
+            return;
         }
-        if (all_zero) {
-            bit_count += 1u;
-            continue;
-        }
-        int best_bits = 1 << 28;
-        for (int k = 0; k < 8; ++k) {
-            int bits = 4;
-            for (uint x = 0u; x < tile_w; ++x) {
-                uint q = get_sym(row_off + x, ch) >> k;
-                if (q < uint(RICE_ESCAPE_Q)) {
-                    bits += int(q) + 1 + k;
-                } else {
-                    bits += RICE_ESCAPE_Q + raw_bits;
-                }
-            }
-            if (bits < best_bits) {
-                best_bits = bits;
-            }
-        }
-        bit_count += uint(best_bits);
     }
-    return (bit_count + 7u) >> 3;
+    if (dst_cnt < 16u) {
+        sh_scratch[dst_base + dst_cnt++] = rgb;
+    } else {
+        ov = true;
+    }
 }
 
-uint write_rice_chan(uint slot_base_word, uint out_byte_start, uint tile_w, uint tile_h, int raw_bits, uint ch) {
-    uint pos = out_byte_start;
-    uint cur = 0u;
-    int bits = 0;
+void rice_emit_bits(uint val, uint nbits, inout uint wi, inout uint used, inout uint acc) {
+    uint space = 32u - used;
+    if (nbits < space) {
+        acc |= (val << (space - nbits));
+        used += nbits;
+    } else {
+        uint rem = nbits - space;
+        acc |= (val >> rem);
+        if (acc != 0u) {
+            atomicOr(sh_scratch[wi], bswap32(acc));
+        }
+        wi += 1u;
+        acc = (rem > 0u) ? (val << (32u - rem)) : 0u;
+        used = rem;
+    }
+}
 
-    for (uint y = 0u; y < tile_h; ++y) {
+// Workgroup-parallel Rice measurement (k=0..7 across all 3 channels) and shared-staged bitstream packing.
+void measure_and_pack_rice(uint tile_w, uint tile_h, uint slot_word, uint cand_mode) {
+    uint lid = gl_LocalInvocationID.x;
+
+    // 1) Measure bit costs for all (y, k) pairs across all 3 channels in parallel
+    uint total_pairs = tile_h * 8u;
+    for (uint pair = lid; pair < total_pairs; pair += 64u) {
+        uint y = pair >> 3;
+        uint k = pair & 7u;
         uint row_off = y * tile_w;
-        bool all_zero = true;
+        uint by = 4u;
+        uint bco = 4u;
+        uint bcg = 4u;
+        uint ory = 0u;
+        uint orco = 0u;
+        uint orcg = 0u;
         for (uint x = 0u; x < tile_w; ++x) {
-            if (get_sym(row_off + x, ch) != 0u) {
-                all_zero = false;
-                break;
-            }
-        }
-        if (all_zero) {
-            cur = (cur << 1);
-            if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
-            continue;
-        }
+            uint w = sh_sym[row_off + x];
+            uint sy = w & 0x1FFu;
+            uint sco = (w >> 9) & 0x7FFu;
+            uint scg = (w >> 20) & 0x7FFu;
+            ory |= sy;
+            orco |= sco;
+            orcg |= scg;
 
-        int best_k = 0;
-        int best_bits = 1 << 28;
-        for (int k = 0; k < 8; ++k) {
-            int b = 4;
-            for (uint x = 0u; x < tile_w; ++x) {
-                uint q = get_sym(row_off + x, ch) >> k;
-                if (q < uint(RICE_ESCAPE_Q)) {
-                    b += int(q) + 1 + k;
-                } else {
-                    b += RICE_ESCAPE_Q + raw_bits;
+            uint qy = sy >> k;
+            by += (qy < uint(RICE_ESCAPE_Q)) ? (qy + 1u + k) : (uint(RICE_ESCAPE_Q) + 8u);
+            uint qco = sco >> k;
+            bco += (qco < uint(RICE_ESCAPE_Q)) ? (qco + 1u + k) : (uint(RICE_ESCAPE_Q) + 10u);
+            uint qcg = scg >> k;
+            bcg += (qcg < uint(RICE_ESCAPE_Q)) ? (qcg + 1u + k) : (uint(RICE_ESCAPE_Q) + 10u);
+        }
+        sh_scratch[pair] = (ory == 0u) ? 0x80000001u : by;
+        sh_scratch[256u + pair] = (orco == 0u) ? 0x80000001u : bco;
+        sh_scratch[512u + pair] = (orcg == 0u) ? 0x80000001u : bcg;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 2) Reduce k=0..7 per (channel, row) in parallel
+    uint total_rows = 3u * tile_h;
+    for (uint r = lid; r < total_rows; r += 64u) {
+        uint ch = r / tile_h;
+        uint y = r - ch * tile_h;
+        uint base = ch * 256u + y * 8u;
+        uint first = sh_scratch[base];
+        if ((first & 0x80000000u) != 0u) {
+            sh_scratch[768u + ch * 32u + y] = (8u << 16) | 1u;
+        } else {
+            uint best_b = first;
+            uint best_k = 0u;
+            for (uint k = 1u; k < 8u; ++k) {
+                uint b = sh_scratch[base + k];
+                if (b < best_b) {
+                    best_b = b;
+                    best_k = k;
                 }
             }
-            if (b < best_bits) {
-                best_bits = b;
-                best_k = k;
-            }
+            sh_scratch[768u + ch * 32u + y] = (best_k << 16) | best_b;
         }
+    }
+    memoryBarrierShared();
+    barrier();
 
-        // Write 1 + 3-bit best_k
-        cur = (cur << 1) | 1u;
-        if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
-        for (int bi = 2; bi >= 0; --bi) {
-            cur = (cur << 1) | ((uint(best_k) >> bi) & 1u);
-            if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
+    // 3) Per-channel row bit-offset prefix sum
+    if (lid < 3u) {
+        uint acc = 0u;
+        uint off_base = 768u + lid * 32u;
+        for (uint y = 0u; y < tile_h; ++y) {
+            uint entry = sh_scratch[off_base + y];
+            uint rbits = entry & 0xFFFFu;
+            uint rk = entry & 0xFFFF0000u;
+            sh_scratch[off_base + y] = rk | acc;
+            acc += rbits;
         }
+        uint clen = (acc + 7u) >> 3;
+        if (lid == 0u) {
+            sh_sy_len = clen;
+        } else if (lid == 1u) {
+            sh_sco_len = clen;
+        } else {
+            sh_scg_len = clen;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
 
-        uint rem_mask = (1u << best_k) - 1u;
-        for (uint x = 0u; x < tile_w; ++x) {
-            uint u = get_sym(row_off + x, ch);
-            uint q = u >> best_k;
-            if (q < uint(RICE_ESCAPE_Q)) {
-                for (int zi = 0; zi < int(q); ++zi) {
-                    cur = (cur << 1);
-                    if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
-                }
-                cur = (cur << 1) | 1u;
-                if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
-                for (int bi = best_k - 1; bi >= 0; --bi) {
-                    cur = (cur << 1) | ((u >> bi) & 1u);
-                    if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
-                }
+    // 4) Workgroup-uniform decision to pack Rice into shared memory and flush to out_slots
+    uint cand_sz = 6u + sh_sy_len + sh_sco_len + sh_scg_len;
+    bool take_rice = (cand_sz < sh_best_size);
+    if (take_rice) {
+        uint needed_words = (cand_sz + 3u) >> 2;
+        for (uint w = lid; w < needed_words; w += 64u) {
+            sh_scratch[w] = 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint r = lid; r < total_rows; r += 64u) {
+            uint ch = r / tile_h;
+            uint y = r - ch * tile_h;
+            uint chan_byte_off = (ch == 0u) ? 6u : ((ch == 1u) ? (6u + sh_sy_len) : (6u + sh_sy_len + sh_sco_len));
+            uint raw_bits = (ch == 0u) ? 8u : 10u;
+            uint entry = sh_scratch[768u + ch * 32u + y];
+            uint row_bit_off = entry & 0xFFFFu;
+            uint rk = entry >> 16;
+
+            uint total_bit = chan_byte_off * 8u + row_bit_off;
+            uint wi = total_bit >> 5;
+            uint used = total_bit & 31u;
+            uint acc = 0u;
+
+            if (rk == 8u) {
+                rice_emit_bits(0u, 1u, wi, used, acc);
             } else {
-                for (int zi = 0; zi < RICE_ESCAPE_Q; ++zi) {
-                    cur = (cur << 1);
-                    if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
-                }
-                for (int bi = raw_bits - 1; bi >= 0; --bi) {
-                    cur = (cur << 1) | ((u >> bi) & 1u);
-                    if (++bits == 8) { slot_write_byte(slot_base_word, pos++, cur); cur = 0u; bits = 0; }
+                rice_emit_bits(8u | rk, 4u, wi, used, acc);
+                uint row_off = y * tile_w;
+                uint rem_mask = (1u << rk) - 1u;
+                for (uint x = 0u; x < tile_w; ++x) {
+                    uint u = get_sym(row_off + x, ch);
+                    uint q = u >> rk;
+                    if (q < uint(RICE_ESCAPE_Q)) {
+                        rice_emit_bits((1u << rk) | (u & rem_mask), q + 1u + rk, wi, used, acc);
+                    } else {
+                        rice_emit_bits(u, uint(RICE_ESCAPE_Q) + raw_bits, wi, used, acc);
+                    }
                 }
             }
+            if (used > 0u && acc != 0u) {
+                atomicOr(sh_scratch[wi], bswap32(acc));
+            }
         }
+        memoryBarrierShared();
+        barrier();
+
+        if (lid == 0u) {
+            sh_scratch[0] = (sh_sy_len & 0xFFu) | (sh_sy_len & 0xFF00u) |
+                            ((sh_sco_len & 0xFFu) << 16) | ((sh_sco_len & 0xFF00u) << 16);
+            sh_scratch[1] |= (sh_scg_len & 0xFFu) | (sh_scg_len & 0xFF00u);
+            sh_best_size = cand_sz;
+            sh_best_mode = cand_mode;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint w = lid; w < needed_words; w += 64u) {
+            out_slots[slot_word + 4u + w] = sh_scratch[w];
+        }
+        memoryBarrierShared();
+        barrier();
     }
-    if (bits > 0) {
-        cur <<= (8 - bits);
-        slot_write_byte(slot_base_word, pos++, cur);
-    }
-    return pos - out_byte_start;
 }
 
 void get_copy_rect(uint idx, out uint sx, out uint sy, out uint dx, out uint dy, out uint w, out uint h) {
@@ -238,6 +313,7 @@ void run_copy_rects() {
     uint y = gl_WorkGroupID.x;
     if (y >= pc.height) return;
     uint lid = gl_LocalInvocationID.x;
+    uint row_out = y * pc.width;
     for (uint x = lid; x < pc.width; x += 64u) {
         uint sx = x;
         uint sy = y;
@@ -249,16 +325,38 @@ void run_copy_rects() {
                 sy = rsy + (y - rdy);
             }
         }
-        pred_bgra[y * pc.width + x] = prev_bgra[sy * pc.width + sx] | 0xFF000000u;
+        pred_bgra[row_out + x] = prev_bgra[sy * pc.width + sx] | 0xFF000000u;
     }
 }
 
 void run_crc32c_rows() {
     uint lid = gl_LocalInvocationID.x;
-    sh_ycocg[lid] = crc_table[lid];
-    sh_ycocg[lid + 64u] = crc_table[lid + 64u];
-    sh_ycocg[lid + 128u] = crc_table[lid + 128u];
-    sh_ycocg[lid + 192u] = crc_table[lid + 192u];
+    // Build slicing-by-6 CRC32C tables in sh_ycocg (t0..t3) and sh_sym (t4..t5)
+    for (uint i = lid; i < 256u; i += 64u) {
+        sh_ycocg[i] = crc_table[i];
+    }
+    memoryBarrierShared();
+    barrier();
+    for (uint s = 1u; s < 4u; ++s) {
+        uint src_off = (s - 1u) * 256u;
+        uint dst_off = s * 256u;
+        for (uint i = lid; i < 256u; i += 64u) {
+            uint prev = sh_ycocg[src_off + i];
+            sh_ycocg[dst_off + i] = (prev >> 8) ^ sh_ycocg[prev & 0xFFu];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    for (uint i = lid; i < 256u; i += 64u) {
+        uint prev = sh_ycocg[768u + i];
+        sh_sym[i] = (prev >> 8) ^ sh_ycocg[prev & 0xFFu];
+    }
+    memoryBarrierShared();
+    barrier();
+    for (uint i = lid; i < 256u; i += 64u) {
+        uint prev = sh_sym[i];
+        sh_sym[256u + i] = (prev >> 8) ^ sh_ycocg[prev & 0xFFu];
+    }
     memoryBarrierShared();
     barrier();
 
@@ -270,27 +368,40 @@ void run_crc32c_rows() {
     uint crc = 0xFFFFFFFFu;
     uint lx = lid & 15u;
     uint ly = lid >> 4;
+    uint row_swiz = (lid >> 1) & 15u;
+    uint row_base = lid * 16u;
 
     for (uint x0 = seg_x; x0 < seg_end; x0 += 16u) {
         for (uint r = ly; r < 64u; r += 4u) {
             uint gx = x0 + lx;
             uint gy = y_base + r;
-            sh_px[r * 16u + lx] = (gx < seg_end && gy < pc.height) ? curr_bgra[gy * pc.width + gx] : 0u;
+            uint swiz = lx ^ ((r >> 1) & 15u);
+            sh_px[r * 16u + swiz] = (gx < seg_end && gy < pc.height) ? curr_bgra[gy * pc.width + gx] : 0u;
         }
         memoryBarrierShared();
         barrier();
 
         if (row_valid) {
             uint n = min(16u, seg_end - x0);
-            uint row_off = lid * 16u;
-            for (uint k = 0u; k < n; ++k) {
-                uint px = sh_px[row_off + k];
-                uint b = px & 0xFFu;
-                uint g = (px >> 8) & 0xFFu;
-                uint r = (px >> 16) & 0xFFu;
-                crc = (crc >> 8) ^ sh_ycocg[(crc ^ r) & 0xFFu];
-                crc = (crc >> 8) ^ sh_ycocg[(crc ^ g) & 0xFFu];
-                crc = (crc >> 8) ^ sh_ycocg[(crc ^ b) & 0xFFu];
+            uint k = 0u;
+            for (; k + 1u < n; k += 2u) {
+                uint px0 = sh_px[row_base + (k ^ row_swiz)];
+                uint px1 = sh_px[row_base + ((k + 1u) ^ row_swiz)];
+                uint x0b = (crc ^ (px0 >> 16)) & 0xFFu;
+                uint x1b = ((crc >> 8) ^ (px0 >> 8)) & 0xFFu;
+                uint x2b = ((crc >> 16) ^ px0) & 0xFFu;
+                uint x3b = ((crc >> 24) ^ (px1 >> 16)) & 0xFFu;
+                uint x4b = (px1 >> 8) & 0xFFu;
+                uint x5b = px1 & 0xFFu;
+                crc = sh_sym[256u + x0b] ^ sh_sym[x1b] ^ sh_ycocg[768u + x2b] ^
+                      sh_ycocg[512u + x3b] ^ sh_ycocg[256u + x4b] ^ sh_ycocg[x5b];
+            }
+            if (k < n) {
+                uint px = sh_px[row_base + (k ^ row_swiz)];
+                uint x0b = (crc ^ (px >> 16)) & 0xFFu;
+                uint x1b = ((crc >> 8) ^ (px >> 8)) & 0xFFu;
+                uint x2b = ((crc >> 16) ^ px) & 0xFFu;
+                crc = (crc >> 24) ^ sh_ycocg[512u + x0b] ^ sh_ycocg[256u + x1b] ^ sh_ycocg[x2b];
             }
         }
         memoryBarrierShared();
@@ -319,10 +430,13 @@ void run_encode_tiles() {
 
     if (lid == 0u) {
         sh_dirty = 0u;
+        sh_pal_overflow = 0u;
+        sh_pal_count = 0u;
     }
     memoryBarrierShared();
     barrier();
 
+    bool local_dirty = false;
     for (uint i = lid; i < pixels; i += 64u) {
         uint x = i % tile_w;
         uint y = i / tile_w;
@@ -338,12 +452,15 @@ void run_encode_tiles() {
                               ? prev_bgra[(tile_y + y) * pc.width + (tile_x + x)]
                               : pred_bgra[(tile_y + y) * pc.width + (tile_x + x)]) & 0x00FFFFFFu;
             if (p_raw != c_raw) {
-                atomicOr(sh_dirty, 1u);
+                local_dirty = true;
             }
         }
         int cy, cco, ccg;
         rgb8_to_ycocgr_i(r, g, b, cy, cco, ccg);
         sh_ycocg[i] = pack_ycocg(cy, cco, ccg);
+    }
+    if (local_dirty) {
+        atomicOr(sh_dirty, 1u);
     }
     memoryBarrierShared();
     barrier();
@@ -379,84 +496,96 @@ void run_encode_tiles() {
 
         sh_sym[i] = (sy & 0x1FFu) | ((sco & 0x7FFu) << 9) | ((scg & 0x7FFu) << 20);
     }
+
+    // Parallel palette detection across all 64 threads (up to 16 unique colors)
+    uint lpal[16];
+    uint lcnt = 0u;
+    for (uint i = lid; i < pixels; i += 64u) {
+        uint rgb = sh_px[i];
+        bool seen = false;
+        for (uint p = 0u; p < lcnt; ++p) {
+            if (lpal[p] == rgb) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            lpal[lcnt++] = rgb;
+        }
+    }
+    if (lid < 32u) {
+        uint base = lid * 16u;
+        for (uint p = 0u; p < lcnt; ++p) {
+            sh_scratch[base + p] = lpal[p];
+        }
+        sh_scratch[512u + lid] = lcnt;
+    }
     memoryBarrierShared();
     barrier();
 
-    if (lid == 0u) {
-        uint raw_size = pixels * 3u;
-        uint best_mode = 5u;
-        uint best_size = raw_size;
+    if (lid >= 32u) {
+        uint partner = lid - 32u;
+        uint dst_base = partner * 16u;
+        uint dst_cnt = sh_scratch[512u + partner];
+        bool ov = false;
+        for (uint p = 0u; p < lcnt && !ov; ++p) {
+            pal_try_insert(dst_base, dst_cnt, lpal[p], ov);
+        }
+        sh_scratch[512u + partner] = dst_cnt;
+        if (ov) {
+            atomicOr(sh_pal_overflow, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
 
-        uint palette[16];
-        uint pal_count = 0u;
-        bool pal_overflow = false;
-        for (uint i = 0u; i < pixels; ++i) {
-            uint rgb = sh_px[i];
-            int found = -1;
-            for (uint p = 0u; p < pal_count; ++p) {
-                if (palette[p] == rgb) { found = int(p); break; }
+    for (uint s = 16u; s >= 1u; s >>= 1u) {
+        if (sh_pal_overflow == 0u && lid < s) {
+            uint dst_base = lid * 16u;
+            uint src_base = (lid + s) * 16u;
+            uint dst_cnt = sh_scratch[512u + lid];
+            uint src_cnt = sh_scratch[512u + lid + s];
+            bool ov = false;
+            for (uint p = 0u; p < src_cnt && !ov; ++p) {
+                pal_try_insert(dst_base, dst_cnt, sh_scratch[src_base + p], ov);
             }
-            if (found < 0) {
-                if (pal_count < 16u) palette[pal_count++] = rgb;
-                else { pal_overflow = true; break; }
+            sh_scratch[512u + lid] = dst_cnt;
+            if (ov) {
+                atomicOr(sh_pal_overflow, 1u);
             }
         }
+        memoryBarrierShared();
+        barrier();
+    }
 
-        if (!pal_overflow && pal_count == 1u) {
-            out_slots[slot_word] = 1u | (1u << 8) | (3u << 16);
-            slot_write_byte(slot_word, 16u, palette[0] & 0xFFu);
-            slot_write_byte(slot_word, 17u, (palette[0] >> 8) & 0xFFu);
-            slot_write_byte(slot_word, 18u, (palette[0] >> 16) & 0xFFu);
-            sh_best_mode = 1u;
-            sh_best_size = 3u;
-        } else {
-            uint med_sz = 6u + measure_rice_chan(tile_w, tile_h, 8, 0u)
-                             + measure_rice_chan(tile_w, tile_h, 10, 1u)
-                             + measure_rice_chan(tile_w, tile_h, 10, 2u);
-            if (!pal_overflow && pal_count >= 2u) {
-                int bpp = (pal_count <= 2u) ? 1 : (pal_count <= 4u ? 2 : 4);
-                uint pal_sz = 1u + pal_count * 3u + ((pixels * uint(bpp) + 7u) >> 3);
-                if (pal_sz < best_size) { best_size = pal_sz; best_mode = 2u; }
+    if (lid == 0u) {
+        if (sh_pal_overflow == 0u) {
+            uint cnt = sh_scratch[512u];
+            sh_pal_count = cnt;
+            for (uint p = 0u; p < cnt; ++p) {
+                sh_pal[p] = sh_scratch[p];
             }
-            if (med_sz < best_size) { best_size = med_sz; best_mode = 3u; }
-
+            if (cnt == 1u) {
+                out_slots[slot_word] = 1u | (1u << 8) | (3u << 16);
+                out_slots[slot_word + 4u] = sh_pal[0] & 0x00FFFFFFu;
+                sh_best_mode = 1u;
+                sh_best_size = 3u;
+            }
+        }
+        if (sh_pal_overflow != 0u || sh_pal_count != 1u) {
+            uint raw_size = pixels * 3u;
+            uint best_mode = 5u;
+            uint best_size = raw_size;
+            if (sh_pal_overflow == 0u && sh_pal_count >= 2u) {
+                uint bpp = (sh_pal_count <= 2u) ? 1u : ((sh_pal_count <= 4u) ? 2u : 4u);
+                uint pal_sz = 1u + sh_pal_count * 3u + ((pixels * bpp + 7u) >> 3);
+                if (pal_sz < best_size) {
+                    best_size = pal_sz;
+                    best_mode = 2u;
+                }
+            }
             sh_best_mode = best_mode;
             sh_best_size = best_size;
-
-            if (best_mode == 2u) {
-                int bpp = (pal_count <= 2u) ? 1 : (pal_count <= 4u ? 2 : 4);
-                uint pos = 16u;
-                slot_write_byte(slot_word, pos++, pal_count);
-                for (uint p = 0u; p < pal_count; ++p) {
-                    slot_write_byte(slot_word, pos++, palette[p] & 0xFFu);
-                    slot_write_byte(slot_word, pos++, (palette[p] >> 8) & 0xFFu);
-                    slot_write_byte(slot_word, pos++, (palette[p] >> 16) & 0xFFu);
-                }
-                uint cur = 0u;
-                int bits = 0;
-                for (uint i = 0u; i < pixels; ++i) {
-                    uint rgb = sh_px[i];
-                    uint idx = 0u;
-                    for (uint p = 0u; p < pal_count; ++p) { if (palette[p] == rgb) { idx = p; break; } }
-                    for (int bi = bpp - 1; bi >= 0; --bi) {
-                        cur = (cur << 1) | ((idx >> bi) & 1u);
-                        if (++bits == 8) { slot_write_byte(slot_word, pos++, cur); cur = 0u; bits = 0; }
-                    }
-                }
-                if (bits > 0) {
-                    cur <<= (8 - bits);
-                    slot_write_byte(slot_word, pos++, cur);
-                }
-                sh_best_size = pos - 16u;
-            } else if (best_mode == 3u) {
-                uint sy_len = write_rice_chan(slot_word, 22u, tile_w, tile_h, 8, 0u);
-                uint sco_len = write_rice_chan(slot_word, 22u + sy_len, tile_w, tile_h, 10, 1u);
-                uint scg_len = write_rice_chan(slot_word, 22u + sy_len + sco_len, tile_w, tile_h, 10, 2u);
-                slot_write_byte(slot_word, 16u, sy_len & 0xFFu); slot_write_byte(slot_word, 17u, sy_len >> 8);
-                slot_write_byte(slot_word, 18u, sco_len & 0xFFu); slot_write_byte(slot_word, 19u, sco_len >> 8);
-                slot_write_byte(slot_word, 20u, scg_len & 0xFFu); slot_write_byte(slot_word, 21u, scg_len >> 8);
-                sh_best_size = 6u + sy_len + sco_len + scg_len;
-            }
         }
     }
     memoryBarrierShared();
@@ -464,6 +593,10 @@ void run_encode_tiles() {
 
     if (sh_best_mode == 1u) return;
 
+    // Parallel MED Rice cost measurement & bitstream packing (if MED beats best_size)
+    measure_and_pack_rice(tile_w, tile_h, slot_word, 3u);
+
+    // Parallel Temporal residuals + Rice (inter frames only)
     if (pc.is_keyframe == 0u) {
         for (uint i = lid; i < pixels; i += 64u) {
             uint x = i % tile_w;
@@ -486,36 +619,77 @@ void run_encode_tiles() {
         memoryBarrierShared();
         barrier();
 
-        if (lid == 0u) {
-            uint temp_sz = 6u + measure_rice_chan(tile_w, tile_h, 8, 0u)
-                              + measure_rice_chan(tile_w, tile_h, 10, 1u)
-                              + measure_rice_chan(tile_w, tile_h, 10, 2u);
-            if (temp_sz < sh_best_size) {
-                uint sy_len = write_rice_chan(slot_word, 22u, tile_w, tile_h, 8, 0u);
-                uint sco_len = write_rice_chan(slot_word, 22u + sy_len, tile_w, tile_h, 10, 1u);
-                uint scg_len = write_rice_chan(slot_word, 22u + sy_len + sco_len, tile_w, tile_h, 10, 2u);
-                slot_write_byte(slot_word, 16u, sy_len & 0xFFu); slot_write_byte(slot_word, 17u, sy_len >> 8);
-                slot_write_byte(slot_word, 18u, sco_len & 0xFFu); slot_write_byte(slot_word, 19u, sco_len >> 8);
-                slot_write_byte(slot_word, 20u, scg_len & 0xFFu); slot_write_byte(slot_word, 21u, scg_len >> 8);
-                sh_best_size = 6u + sy_len + sco_len + scg_len;
-                sh_best_mode = 4u;
+        measure_and_pack_rice(tile_w, tile_h, slot_word, 4u);
+    }
+
+    // Parallel 32-bit word packing for winning Palette or RAW_RGB24 mode
+    if (sh_best_mode == 2u) {
+        uint pal_cnt = sh_pal_count;
+        uint bpp = (pal_cnt <= 2u) ? 1u : ((pal_cnt <= 4u) ? 2u : 4u);
+        uint ppb = 8u / bpp;
+        uint hdr_bytes = 1u + pal_cnt * 3u;
+        uint pal_sz = sh_best_size;
+        uint num_words = (pal_sz + 3u) >> 2;
+        for (uint w = lid; w < num_words; w += 64u) {
+            uint word_val = 0u;
+            uint b_base = w * 4u;
+            for (uint lane = 0u; lane < 4u; ++lane) {
+                uint b = b_base + lane;
+                if (b >= pal_sz) {
+                    break;
+                }
+                uint byte_val = 0u;
+                if (b == 0u) {
+                    byte_val = pal_cnt;
+                } else if (b < hdr_bytes) {
+                    uint off = b - 1u;
+                    uint p = off / 3u;
+                    uint c = off - p * 3u;
+                    byte_val = (sh_pal[p] >> (c * 8u)) & 0xFFu;
+                } else {
+                    uint ib = b - hdr_bytes;
+                    uint p_start = ib * ppb;
+                    for (uint j = 0u; j < ppb && (p_start + j) < pixels; ++j) {
+                        uint rgb = sh_px[p_start + j];
+                        uint idx = 0u;
+                        for (uint p = 0u; p < pal_cnt; ++p) {
+                            if (sh_pal[p] == rgb) {
+                                idx = p;
+                                break;
+                            }
+                        }
+                        byte_val |= idx << ((ppb - 1u - j) * bpp);
+                    }
+                }
+                word_val |= (byte_val << (lane * 8u));
             }
+            out_slots[slot_word + 4u + w] = word_val;
         }
-        memoryBarrierShared();
-        barrier();
+    } else if (sh_best_mode == 5u) {
+        uint raw_size = pixels * 3u;
+        uint num_words = (raw_size + 3u) >> 2;
+        for (uint w = lid; w < num_words; w += 64u) {
+            uint word_val = 0u;
+            uint b_base = w * 4u;
+            uint px_idx = b_base / 3u;
+            uint comp = b_base - px_idx * 3u;
+            for (uint lane = 0u; lane < 4u; ++lane) {
+                if (b_base + lane >= raw_size) {
+                    break;
+                }
+                uint byte_val = (sh_px[px_idx] >> (comp * 8u)) & 0xFFu;
+                word_val |= (byte_val << (lane * 8u));
+                comp += 1u;
+                if (comp == 3u) {
+                    comp = 0u;
+                    px_idx += 1u;
+                }
+            }
+            out_slots[slot_word + 4u + w] = word_val;
+        }
     }
 
     if (lid == 0u) {
-        if (sh_best_mode == 5u) {
-            uint pos = 16u;
-            for (uint i = 0u; i < pixels; ++i) {
-                uint rgb = sh_px[i];
-                slot_write_byte(slot_word, pos++, rgb & 0xFFu);
-                slot_write_byte(slot_word, pos++, (rgb >> 8) & 0xFFu);
-                slot_write_byte(slot_word, pos++, (rgb >> 16) & 0xFFu);
-            }
-            sh_best_size = pixels * 3u;
-        }
         out_slots[slot_word] = 1u | (sh_best_mode << 8) | ((sh_best_size & 0xFFFFu) << 16);
     }
 }

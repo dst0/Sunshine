@@ -14,6 +14,10 @@
     #include <arm_acle.h>
     #define SDS_HAVE_ARM_CRC32 1
   #endif
+  #if defined(__GNUC__) || defined(__clang__)
+    #include <arm_neon.h>
+    #define SDS_HAVE_NEON 1
+  #endif
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
   #if defined(_MSC_VER)
     #include <intrin.h>
@@ -22,6 +26,10 @@
     #include <cpuid.h>
     #include <nmmintrin.h>
     #define SDS_HAVE_X86_CRC32 1
+    #if defined(__x86_64__) || defined(_M_X64)
+      #include <immintrin.h>
+      #define SDS_HAVE_X86_AVX2 1
+    #endif
   #endif
 #endif
 
@@ -352,14 +360,319 @@ namespace sds::lossless {
       return state;
     }
 
+#ifdef SDS_HAVE_NEON
+    template <int N>
+    inline uint32x4_t rotr32_neon(uint32x4_t x) {
+      return vsriq_n_u32(vshlq_n_u32(x, 32 - N), x, N);
+    }
+
+    template <>
+    inline uint32x4_t rotr32_neon<16>(uint32x4_t x) {
+      return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
+    }
+
+    inline void g_neon(
+      uint32x4_t s[16],
+      std::size_t a,
+      std::size_t b,
+      std::size_t c,
+      std::size_t d,
+      uint32x4_t mx,
+      uint32x4_t my
+    ) {
+      s[a] = vaddq_u32(vaddq_u32(s[a], s[b]), mx);
+      s[d] = rotr32_neon<16>(veorq_u32(s[d], s[a]));
+      s[c] = vaddq_u32(s[c], s[d]);
+      s[b] = rotr32_neon<12>(veorq_u32(s[b], s[c]));
+      s[a] = vaddq_u32(vaddq_u32(s[a], s[b]), my);
+      s[d] = rotr32_neon<8>(veorq_u32(s[d], s[a]));
+      s[c] = vaddq_u32(s[c], s[d]);
+      s[b] = rotr32_neon<7>(veorq_u32(s[b], s[c]));
+    }
+
+    /**
+     * @brief Compress 4 contiguous 1024-byte BLAKE3 chunks in parallel across 4 NEON lanes.
+     */
+    void blake3_compress_4x_neon(
+      const std::uint8_t *input,
+      std::uint64_t counter_base,
+      std::array<std::array<std::uint32_t, 8>, 4> &out_cvs
+    ) {
+      uint32x4_t cv[8];
+      for (std::size_t i = 0; i < 8; ++i) {
+        cv[i] = vdupq_n_u32(BLAKE3_IV[i]);
+      }
+
+      const std::uint32_t clo[4] {
+        static_cast<std::uint32_t>(counter_base + 0),
+        static_cast<std::uint32_t>(counter_base + 1),
+        static_cast<std::uint32_t>(counter_base + 2),
+        static_cast<std::uint32_t>(counter_base + 3),
+      };
+      const std::uint32_t chi[4] {
+        static_cast<std::uint32_t>((counter_base + 0) >> 32),
+        static_cast<std::uint32_t>((counter_base + 1) >> 32),
+        static_cast<std::uint32_t>((counter_base + 2) >> 32),
+        static_cast<std::uint32_t>((counter_base + 3) >> 32),
+      };
+      const uint32x4_t s12_init = vld1q_u32(clo);
+      const uint32x4_t s13_init = vld1q_u32(chi);
+      const uint32x4_t s14_init = vdupq_n_u32(static_cast<std::uint32_t>(BLAKE3_BLOCK_LEN));
+      const uint32x4_t iv0 = vdupq_n_u32(BLAKE3_IV[0]);
+      const uint32x4_t iv1 = vdupq_n_u32(BLAKE3_IV[1]);
+      const uint32x4_t iv2 = vdupq_n_u32(BLAKE3_IV[2]);
+      const uint32x4_t iv3 = vdupq_n_u32(BLAKE3_IV[3]);
+
+      for (std::size_t blk = 0; blk < 16; ++blk) {
+        uint32x4_t m[16];
+        const std::size_t blk_off = blk * BLAKE3_BLOCK_LEN;
+        const std::uint8_t *b0 = input + 0 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b1 = input + 1 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b2 = input + 2 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b3 = input + 3 * BLAKE3_CHUNK_LEN + blk_off;
+        for (std::size_t w = 0; w < 16; w += 4) {
+          const uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(b0 + w * 4));
+          const uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(b1 + w * 4));
+          const uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(b2 + w * 4));
+          const uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(b3 + w * 4));
+          const uint32x4_t t0 = vtrn1q_u32(r0, r1);
+          const uint32x4_t t1 = vtrn2q_u32(r0, r1);
+          const uint32x4_t t2 = vtrn1q_u32(r2, r3);
+          const uint32x4_t t3 = vtrn2q_u32(r2, r3);
+          m[w + 0] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+          m[w + 1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+          m[w + 2] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+          m[w + 3] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        }
+
+        const std::uint32_t flags = (blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u);
+        uint32x4_t s[16] {
+          cv[0], cv[1], cv[2], cv[3],
+          cv[4], cv[5], cv[6], cv[7],
+          iv0, iv1, iv2, iv3,
+          s12_init, s13_init, s14_init, vdupq_n_u32(flags),
+        };
+
+        for (int r = 0; r < 7; ++r) {
+          g_neon(s, 0, 4, 8, 12, m[0], m[1]);
+          g_neon(s, 1, 5, 9, 13, m[2], m[3]);
+          g_neon(s, 2, 6, 10, 14, m[4], m[5]);
+          g_neon(s, 3, 7, 11, 15, m[6], m[7]);
+          g_neon(s, 0, 5, 10, 15, m[8], m[9]);
+          g_neon(s, 1, 6, 11, 12, m[10], m[11]);
+          g_neon(s, 2, 7, 8, 13, m[12], m[13]);
+          g_neon(s, 3, 4, 9, 14, m[14], m[15]);
+          if (r < 6) {
+            uint32x4_t perm[16];
+            for (std::size_t i = 0; i < 16; ++i) {
+              perm[i] = m[MSG_PERMUTATION[i]];
+            }
+            for (std::size_t i = 0; i < 16; ++i) {
+              m[i] = perm[i];
+            }
+          }
+        }
+
+        for (std::size_t i = 0; i < 8; ++i) {
+          cv[i] = veorq_u32(s[i], s[i + 8]);
+        }
+      }
+
+      alignas(16) std::uint32_t tmp[8][4];
+      for (std::size_t i = 0; i < 8; ++i) {
+        vst1q_u32(tmp[i], cv[i]);
+      }
+      for (std::size_t k = 0; k < 4; ++k) {
+        for (std::size_t i = 0; i < 8; ++i) {
+          out_cvs[k][i] = tmp[i][k];
+        }
+      }
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("xsave"), noinline))
+    std::uint64_t read_xcr0_xsave() {
+      return static_cast<std::uint64_t>(_xgetbv(0));
+    }
+
+    bool cpu_has_avx2() {
+      static const bool supported = []() {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) {
+          return false;
+        }
+        if ((read_xcr0_xsave() & 0x6u) != 0x6u) {
+          return false;
+        }
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        return (ebx & (1u << 5)) != 0;
+      }();
+      return supported;
+    }
+
+    template <int N>
+    __attribute__((target("avx2")))
+    inline __m256i rotr32_avx2(__m256i x) {
+      return _mm256_or_si256(_mm256_srli_epi32(x, N), _mm256_slli_epi32(x, 32 - N));
+    }
+
+    __attribute__((target("avx2")))
+    inline void g_avx2(
+      __m256i s[16],
+      std::size_t a,
+      std::size_t b,
+      std::size_t c,
+      std::size_t d,
+      __m256i mx,
+      __m256i my,
+      __m256i shuf16,
+      __m256i shuf8
+    ) {
+      s[a] = _mm256_add_epi32(_mm256_add_epi32(s[a], s[b]), mx);
+      s[d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[d], s[a]), shuf16);
+      s[c] = _mm256_add_epi32(s[c], s[d]);
+      s[b] = rotr32_avx2<12>(_mm256_xor_si256(s[b], s[c]));
+      s[a] = _mm256_add_epi32(_mm256_add_epi32(s[a], s[b]), my);
+      s[d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[d], s[a]), shuf8);
+      s[c] = _mm256_add_epi32(s[c], s[d]);
+      s[b] = rotr32_avx2<7>(_mm256_xor_si256(s[b], s[c]));
+    }
+
+    __attribute__((target("avx2")))
+    inline __m256i load_pair_avx2(const std::uint8_t *lo_p, const std::uint8_t *hi_p) {
+      const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(lo_p));
+      const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(hi_p));
+      return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+    }
+
+    /**
+     * @brief Compress 8 contiguous 1024-byte BLAKE3 chunks in parallel across 8 AVX2 lanes.
+     */
+    __attribute__((target("avx2")))
+    void blake3_compress_8x_avx2(
+      const std::uint8_t *input,
+      std::uint64_t counter_base,
+      std::array<std::array<std::uint32_t, 8>, 8> &out_cvs
+    ) {
+      __m256i cv[8];
+      for (std::size_t i = 0; i < 8; ++i) {
+        cv[i] = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[i]));
+      }
+
+      alignas(32) std::uint32_t clo[8];
+      alignas(32) std::uint32_t chi[8];
+      for (std::size_t k = 0; k < 8; ++k) {
+        const std::uint64_t c = counter_base + k;
+        clo[k] = static_cast<std::uint32_t>(c);
+        chi[k] = static_cast<std::uint32_t>(c >> 32);
+      }
+      const __m256i s12_init = _mm256_load_si256(reinterpret_cast<const __m256i *>(clo));
+      const __m256i s13_init = _mm256_load_si256(reinterpret_cast<const __m256i *>(chi));
+      const __m256i s14_init = _mm256_set1_epi32(static_cast<int>(BLAKE3_BLOCK_LEN));
+      const __m256i iv0 = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[0]));
+      const __m256i iv1 = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[1]));
+      const __m256i iv2 = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[2]));
+      const __m256i iv3 = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[3]));
+      const __m256i shuf16 = _mm256_set_epi8(
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2
+      );
+      const __m256i shuf8 = _mm256_set_epi8(
+        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
+        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1
+      );
+
+      for (std::size_t blk = 0; blk < 16; ++blk) {
+        __m256i m[16];
+        const std::size_t blk_off = blk * BLAKE3_BLOCK_LEN;
+        const std::uint8_t *b0 = input + 0 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b1 = input + 1 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b2 = input + 2 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b3 = input + 3 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b4 = input + 4 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b5 = input + 5 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b6 = input + 6 * BLAKE3_CHUNK_LEN + blk_off;
+        const std::uint8_t *b7 = input + 7 * BLAKE3_CHUNK_LEN + blk_off;
+
+        for (std::size_t w = 0; w < 16; w += 4) {
+          const std::size_t off = w * 4;
+          const __m256i r0 = load_pair_avx2(b0 + off, b4 + off);
+          const __m256i r1 = load_pair_avx2(b1 + off, b5 + off);
+          const __m256i r2 = load_pair_avx2(b2 + off, b6 + off);
+          const __m256i r3 = load_pair_avx2(b3 + off, b7 + off);
+          const __m256i t0 = _mm256_unpacklo_epi32(r0, r1);
+          const __m256i t1 = _mm256_unpackhi_epi32(r0, r1);
+          const __m256i t2 = _mm256_unpacklo_epi32(r2, r3);
+          const __m256i t3 = _mm256_unpackhi_epi32(r2, r3);
+          m[w + 0] = _mm256_unpacklo_epi64(t0, t2);
+          m[w + 1] = _mm256_unpackhi_epi64(t0, t2);
+          m[w + 2] = _mm256_unpacklo_epi64(t1, t3);
+          m[w + 3] = _mm256_unpackhi_epi64(t1, t3);
+        }
+
+        const std::uint32_t flags = (blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u);
+        __m256i s[16] {
+          cv[0], cv[1], cv[2], cv[3],
+          cv[4], cv[5], cv[6], cv[7],
+          iv0, iv1, iv2, iv3,
+          s12_init, s13_init, s14_init, _mm256_set1_epi32(static_cast<int>(flags)),
+        };
+
+        for (int r = 0; r < 7; ++r) {
+          g_avx2(s, 0, 4, 8, 12, m[0], m[1], shuf16, shuf8);
+          g_avx2(s, 1, 5, 9, 13, m[2], m[3], shuf16, shuf8);
+          g_avx2(s, 2, 6, 10, 14, m[4], m[5], shuf16, shuf8);
+          g_avx2(s, 3, 7, 11, 15, m[6], m[7], shuf16, shuf8);
+          g_avx2(s, 0, 5, 10, 15, m[8], m[9], shuf16, shuf8);
+          g_avx2(s, 1, 6, 11, 12, m[10], m[11], shuf16, shuf8);
+          g_avx2(s, 2, 7, 8, 13, m[12], m[13], shuf16, shuf8);
+          g_avx2(s, 3, 4, 9, 14, m[14], m[15], shuf16, shuf8);
+          if (r < 6) {
+            __m256i perm[16];
+            for (std::size_t i = 0; i < 16; ++i) {
+              perm[i] = m[MSG_PERMUTATION[i]];
+            }
+            for (std::size_t i = 0; i < 16; ++i) {
+              m[i] = perm[i];
+            }
+          }
+        }
+
+        for (std::size_t i = 0; i < 8; ++i) {
+          cv[i] = _mm256_xor_si256(s[i], s[i + 8]);
+        }
+      }
+
+      alignas(32) std::uint32_t tmp[8][8];
+      for (std::size_t i = 0; i < 8; ++i) {
+        _mm256_store_si256(reinterpret_cast<__m256i *>(tmp[i]), cv[i]);
+      }
+      for (std::size_t k = 0; k < 8; ++k) {
+        for (std::size_t i = 0; i < 8; ++i) {
+          out_cvs[k][i] = tmp[i][k];
+        }
+      }
+    }
+#endif
+
     struct blake3_output_t {
       std::array<std::uint32_t, 8> input_cv {};
       std::array<std::uint8_t, BLAKE3_BLOCK_LEN> block {};
       std::uint8_t block_len = 0;
       std::uint64_t counter = 0;
       std::uint32_t flags = 0;
+      bool has_precomputed_cv = false;
 
       std::array<std::uint32_t, 8> chaining_value() const {
+        if (has_precomputed_cv) {
+          return input_cv;
+        }
         const auto out = blake3_compress(input_cv, block.data(), block_len, counter, flags);
         std::array<std::uint32_t, 8> cv {};
         std::copy_n(out.begin(), 8, cv.begin());
@@ -382,6 +695,7 @@ namespace sds::lossless {
       std::array<std::uint8_t, BLAKE3_BLOCK_LEN> block {};
       std::uint8_t block_len = 0;
       std::uint8_t blocks_compressed = 0;
+      bool has_precomputed_cv = false;
 
       void reset(std::uint64_t counter) {
         cv = BLAKE3_IV;
@@ -389,6 +703,16 @@ namespace sds::lossless {
         block.fill(0);
         block_len = 0;
         blocks_compressed = 0;
+        has_precomputed_cv = false;
+      }
+
+      void set_completed(std::uint64_t counter, const std::array<std::uint32_t, 8> &completed_cv) {
+        cv = completed_cv;
+        chunk_counter = counter;
+        block.fill(0);
+        block_len = BLAKE3_BLOCK_LEN;
+        blocks_compressed = 15;
+        has_precomputed_cv = true;
       }
 
       std::size_t len() const {
@@ -424,6 +748,7 @@ namespace sds::lossless {
         out.block_len = block_len;
         out.counter = chunk_counter;
         out.flags = start_flag() | CHUNK_END;
+        out.has_precomputed_cv = has_precomputed_cv;
         return out;
       }
     };
@@ -447,6 +772,9 @@ namespace sds::lossless {
     class blake3_hasher_t {
     public:
       void update(const std::uint8_t *input, std::size_t input_len) {
+#ifdef SDS_HAVE_X86_AVX2
+        const bool use_avx2 = cpu_has_avx2();
+#endif
         while (input_len > 0) {
           if (chunk_state_.len() == BLAKE3_CHUNK_LEN) {
             const auto chunk_cv = chunk_state_.output().chaining_value();
@@ -454,6 +782,29 @@ namespace sds::lossless {
             add_chunk_cv(chunk_cv, total_chunks);
             chunk_state_.reset(total_chunks);
           }
+
+#ifdef SDS_HAVE_NEON
+          if (chunk_state_.len() == 0 && input_len >= 4u * BLAKE3_CHUNK_LEN) {
+            std::array<std::array<std::uint32_t, 8>, 4> cvs {};
+            const std::uint64_t base_counter = chunk_state_.chunk_counter;
+            blake3_compress_4x_neon(input, base_counter, cvs);
+            commit_simd_batch(cvs, base_counter, input_len > 4u * BLAKE3_CHUNK_LEN);
+            input += 4u * BLAKE3_CHUNK_LEN;
+            input_len -= 4u * BLAKE3_CHUNK_LEN;
+            continue;
+          }
+#elif defined(SDS_HAVE_X86_AVX2)
+          if (use_avx2 && chunk_state_.len() == 0 && input_len >= 8u * BLAKE3_CHUNK_LEN) {
+            std::array<std::array<std::uint32_t, 8>, 8> cvs {};
+            const std::uint64_t base_counter = chunk_state_.chunk_counter;
+            blake3_compress_8x_avx2(input, base_counter, cvs);
+            commit_simd_batch(cvs, base_counter, input_len > 8u * BLAKE3_CHUNK_LEN);
+            input += 8u * BLAKE3_CHUNK_LEN;
+            input_len -= 8u * BLAKE3_CHUNK_LEN;
+            continue;
+          }
+#endif
+
           const std::size_t want = BLAKE3_CHUNK_LEN - chunk_state_.len();
           const std::size_t take = std::min(want, input_len);
           chunk_state_.update(input, take);
@@ -473,6 +824,25 @@ namespace sds::lossless {
       }
 
     private:
+      template <std::size_t N>
+      void commit_simd_batch(
+        const std::array<std::array<std::uint32_t, 8>, N> &cvs,
+        std::uint64_t base_counter,
+        bool more_bytes_follow
+      ) {
+        if (more_bytes_follow) {
+          for (std::size_t k = 0; k < N; ++k) {
+            add_chunk_cv(cvs[k], base_counter + k + 1);
+          }
+          chunk_state_.reset(base_counter + N);
+        } else {
+          for (std::size_t k = 0; k + 1 < N; ++k) {
+            add_chunk_cv(cvs[k], base_counter + k + 1);
+          }
+          chunk_state_.set_completed(base_counter + N - 1, cvs[N - 1]);
+        }
+      }
+
       void add_chunk_cv(std::array<std::uint32_t, 8> new_cv, std::uint64_t total_chunks) {
         while ((total_chunks & 1u) == 0) {
           --cv_stack_len_;
