@@ -2689,7 +2689,12 @@ TEST_F(ConfigHttpTest, EveryResponseCarriesTheContentSecurityPolicy) {
   for (int i = 0; i < 5; ++i) {
     client->request("GET", "/auth-test", "", wrong);
   }
-  const auto locked = client->request("GET", "/auth-test", "", auth);
+  // The session verified above stays valid during a lockout; a header not verified before (the
+  // same password, another spelling of the username) is refused.
+  SimpleWeb::CaseInsensitiveMultimap unverified;
+  unverified.emplace("Authorization", create_auth_header("TESTUSER", "testpass"));
+  EXPECT_EQ(client->request("GET", "/auth-test", "", auth)->status_code, "200 OK");
+  const auto locked = client->request("GET", "/auth-test", "", unverified);
   ASSERT_EQ(locked->status_code, "429 Too Many Requests");
   const auto locked_csp = locked->header.find("Content-Security-Policy");
   ASSERT_NE(locked_csp, locked->header.end());
@@ -2855,6 +2860,9 @@ TEST_F(ConfigHttpTest, SilentSocketsFromOnePeerDoNotLockOutTheWebUi) {
       silent.push_back(std::move(socket));
     }
   }
+  // The admin is a loopback client too: let every silent socket's accept callback run first, so
+  // the newest socket of the shared loopback source is the admin's.
+  std::this_thread::sleep_for(std::chrono::milliseconds {500});
 
   // The admin gets in at once instead of waiting for the silent sockets to time out.
   SimpleWeb::CaseInsensitiveMultimap auth_headers;

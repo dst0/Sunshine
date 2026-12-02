@@ -861,6 +861,9 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
   // An unpaired LAN peer opens more silent sockets than the whole 64-connection budget.
   silent_peers_t attacker;
   attacker.open("127.0.0.2", https_port, 80);
+  // Loopback is one source (like the paired clients here): let every accept callback run, so
+  // the newest sockets of that source are the clients' own.
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 72; }));
 
   // Paired clients still connect and complete requests.
   auto a = client(&client_a);
@@ -924,7 +927,7 @@ TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {
   for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
     peers.open(source, https_port, 10);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections > 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 32; }));
   EXPECT_LE(transport->usage().pre_auth_connections, 8u);
   auto a = client(&client_a);
   EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);
