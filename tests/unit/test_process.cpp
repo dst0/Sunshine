@@ -206,6 +206,18 @@ TEST(ProcessTest, HungPrepAndUndoCommandsAreTerminatedSoTheLaunchLockIsReleased)
 }
 #endif
 
+#ifdef _WIN32
+TEST(ProcessTest, PrepCommandJobsDoNotAllowBreakaway) {
+  boost::process::v1::group group;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info {};
+  ASSERT_TRUE(QueryInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr));
+  EXPECT_NE(info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0u) << "Boost enables breakaway on new jobs";
+  proc::contain_command_tree(group, "prep-command");
+  ASSERT_TRUE(QueryInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr));
+  EXPECT_EQ(info.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK), 0u) << "no descendant may leave a prep command's job";
+}
+#endif
+
 #ifndef _WIN32
 namespace {
   /**

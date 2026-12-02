@@ -117,6 +117,22 @@ namespace proc {
    */
   bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, std::chrono::milliseconds timeout, std::error_code &ec, boost::process::v1::group *group = nullptr);
 
+  /**
+   * @brief Keep a prep or undo command's whole process tree inside its group (call before launching into it).
+   * @details On POSIX the group is the command's own process group (`setpgid` at launch) and
+   *          nothing needs to change. On Windows it is a job object, on which Boost enables
+   *          `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; that would let a descendant started with
+   *          `CREATE_BREAKAWAY_FROM_JOB` leave the job and survive a timeout, so it is cleared.
+   *          Limitation: such a descendant now fails to start (`ERROR_ACCESS_DENIED`); helpers
+   *          that must break away belong in the app's `detached` commands. A failure to change
+   *          the limits is logged as a warning, and a command that exits non-zero is logged with
+   *          this hint.
+   *
+   * @param group Freshly constructed group, not used for a launch yet.
+   * @param command Command line used for logging.
+   */
+  void contain_command_tree(boost::process::v1::group &group, const std::string &command);
+
   class proc_t {
   public:
     KITTY_DEFAULT_CONSTR_MOVE_THROW(proc_t)

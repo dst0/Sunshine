@@ -254,29 +254,23 @@ namespace proc {
     }
 
     /**
-     * @brief Create the process group (job object on Windows) a prep or undo command runs in.
-     * @details Boost enables `JOB_OBJECT_LIMIT_BREAKAWAY_OK` on new job objects, which would let
-     *          a descendant started with `CREATE_BREAKAWAY_FROM_JOB` leave the job and survive a
-     *          timeout; it is cleared so the whole tree stays inside.
+     * @brief Log a failed prep or undo command, with the job-object hint on Windows.
      *
-     * @param group Freshly constructed group, not used for a launch yet.
+     * @param command Command line.
+     * @param exit_code Exit code.
+     * @param undo Whether it was an undo command (logged as a warning).
      */
-    void contain_command_tree(boost::process::v1::group &group) {
+    void log_command_failure(const std::string &command, const int exit_code, const bool undo) {
 #ifdef _WIN32
-      JOBOBJECT_EXTENDED_LIMIT_INFORMATION info {};
-      if (!QueryInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr)) {
-        BOOST_LOG(warning) << "Couldn't query the prep command job object: "sv << std::error_code(static_cast<int>(GetLastError()), std::system_category()).message();
-        return;
-      }
-      info.BasicLimitInformation.LimitFlags &= ~static_cast<DWORD>(JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
-      if (!SetInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info))) {
-        BOOST_LOG(warning) << "Couldn't keep prep command descendants in their job object: "sv << std::error_code(static_cast<int>(GetLastError()), std::system_category()).message();
-      }
+      constexpr auto hint = "; if it starts helpers with CREATE_BREAKAWAY_FROM_JOB, those fail with ERROR_ACCESS_DENIED inside the command's job object (move them to detached commands)"sv;
 #else
-      // setpgid() at launch puts the command in its own process group; descendants stay in it
-      // unless they start a new session.
-      (void) group;
+      constexpr auto hint = ""sv;
 #endif
+      if (undo) {
+        BOOST_LOG(warning) << '[' << command << "] exited with code ["sv << exit_code << ']' << hint;
+      } else {
+        BOOST_LOG(error) << '[' << command << "] exited with code ["sv << exit_code << ']' << hint;
+      }
     }
 
     /**
@@ -306,6 +300,29 @@ namespace proc {
 #endif
     }
   }  // namespace
+
+  // Limitation (Windows): with breakaway disabled, a descendant that asks for
+  // CREATE_BREAKAWAY_FROM_JOB fails to start with ERROR_ACCESS_DENIED; see process.h.
+  void contain_command_tree(boost::process::v1::group &group, const std::string &command) {
+#ifdef _WIN32
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info {};
+    if (!QueryInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr)) {
+      BOOST_LOG(warning) << '[' << command << "] job object limits could not be read, its helpers may outlive a timeout: "sv << std::error_code(static_cast<int>(GetLastError()), std::system_category()).message();
+      return;
+    }
+    info.BasicLimitInformation.LimitFlags &= ~static_cast<DWORD>(JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
+    if (!SetInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+      BOOST_LOG(warning) << '[' << command << "] job object breakaway could not be disabled, its helpers may outlive a timeout: "sv << std::error_code(static_cast<int>(GetLastError()), std::system_category()).message();
+      return;
+    }
+    BOOST_LOG(debug) << '[' << command << "] runs in a job object without breakaway; helpers it starts with CREATE_BREAKAWAY_FROM_JOB fail with ERROR_ACCESS_DENIED (use detached commands for those)"sv;
+#else
+    // setpgid() at launch puts the command in its own process group; descendants stay in it
+    // unless they start a new session.
+    (void) group;
+    (void) command;
+#endif
+  }
 
   bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, const std::chrono::milliseconds timeout, std::error_code &ec, boost::process::v1::group *group) {
     // Prep and undo commands run while /launch or /cancel hold the host-state lock, which also
@@ -377,7 +394,7 @@ namespace proc {
     }
     auto ret = child.exit_code();
     if (ret != 0) {
-      BOOST_LOG(error) << '[' << command << "] exited with code ["sv << ret << ']';
+      log_command_failure(command, ret, false);
       return false;
     }
     return true;
@@ -494,7 +511,7 @@ namespace proc {
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
       // Its own process group (a job object on Windows) lets a timeout kill the whole tree.
       boost::process::v1::group group;
-      contain_command_tree(group);
+      contain_command_tree(group, command);
       auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, &group);
 
       if (!wait_for_prep_command(child, command, ec, _app.cmd.empty(), _command_timeout, &group)) {
@@ -595,7 +612,7 @@ namespace proc {
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
       boost::process::v1::group group;
-      contain_command_tree(group);
+      contain_command_tree(group, command);
       auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, &group);
 
       if (ec) {
@@ -611,7 +628,7 @@ namespace proc {
       auto ret = child.exit_code();
 
       if (ret != 0) {
-        BOOST_LOG(warning) << "Return code ["sv << ret << ']';
+        log_command_failure(command, ret, true);
       }
     }
 
