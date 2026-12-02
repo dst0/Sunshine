@@ -93,15 +93,29 @@ namespace proc {
   inline constexpr std::chrono::seconds PREP_COMMAND_TIMEOUT {60};
 
   /**
-   * @brief Wait for a prep or undo command, terminating it after a timeout.
+   * @brief Longest wait for a command to exit after it was killed for running too long.
+   * @details A command that still has not exited (for example stuck in the kernel) is abandoned,
+   *          so the host-state lock is released in bounded time.
+   */
+  inline constexpr std::chrono::seconds COMMAND_KILL_WAIT {5};
+
+  /**
+   * @brief Wait for a prep or undo command, terminating its process tree after a timeout.
+   * @details The command is polled without being reaped (`waitid(WNOWAIT)` on POSIX), so the
+   *          pid and process group it is killed by cannot have been reused. On timeout the
+   *          whole group (`killpg`, or the job object on Windows) is killed, falling back to the
+   *          command itself, and the wait after the kill is bounded by `COMMAND_KILL_WAIT`. The
+   *          group is detached afterwards: background helpers of a command that finished by
+   *          itself keep running, and a reaped group is never killed later.
    *
    * @param child Running command.
    * @param command Command line used for logging.
    * @param timeout Longest wait.
    * @param ec Wait error, or `timed_out` when the command was terminated.
+   * @param group Process group (job object on Windows) the command was started in, or `nullptr`.
    * @return `true` when the command exited by itself and its exit code can be read.
    */
-  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, std::chrono::milliseconds timeout, std::error_code &ec);
+  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, std::chrono::milliseconds timeout, std::error_code &ec, boost::process::v1::group *group = nullptr);
 
   class proc_t {
   public:

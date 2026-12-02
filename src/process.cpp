@@ -7,6 +7,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <csignal>
 #include <filesystem>
 #include <future>
@@ -40,12 +41,15 @@
 
 #ifdef _WIN32
   #include <boost/winapi/process.hpp>
+  #include <windows.h>
 
   // from_utf8() string conversion function
   #include "platform/windows/utf_utils.h"
 
   // _SH constants for _wfsopen()
   #include <share.h>
+#else
+  #include <sys/wait.h>
 #endif
 
 namespace proc {
@@ -182,29 +186,140 @@ namespace proc {
 #endif
   }
 
-  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, const std::chrono::milliseconds timeout, std::error_code &ec) {
+  namespace {
+    /**
+     * @brief Result of checking whether a command has exited.
+     */
+    enum class command_state_e {
+      exited,  ///< The command exited; it is not reaped yet.
+      running,  ///< The command is still running.
+      failed  ///< The command cannot be waited on.
+    };
+
+    /**
+     * @brief Check whether a command has exited without reaping it.
+     * @details While the exited child is not reaped, its pid and its process-group id stay
+     *          reserved, so a later kill cannot reach an unrelated process that reused them.
+     *
+     * @param child Command.
+     * @param ec Error when the command cannot be waited on.
+     * @return Command state.
+     */
+    command_state_e poll_command(boost::process::v1::child &child, std::error_code &ec) {
+#ifdef _WIN32
+      switch (WaitForSingleObject(child.native_handle(), 0)) {
+        case WAIT_OBJECT_0:
+          return command_state_e::exited;
+        case WAIT_TIMEOUT:
+          return command_state_e::running;
+        default:
+          ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+          return command_state_e::failed;
+      }
+#else
+      while (true) {
+        siginfo_t info {};
+        if (::waitid(P_PID, static_cast<id_t>(child.id()), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+          return info.si_pid == 0 ? command_state_e::running : command_state_e::exited;
+        }
+        if (errno != EINTR) {
+          ec = std::error_code(errno, std::system_category());
+          return command_state_e::failed;
+        }
+      }
+#endif
+    }
+
+    /**
+     * @brief Wait without reaping until a command exits or a deadline passes.
+     *
+     * @param child Command.
+     * @param deadline Latest time to return.
+     * @param ec Error when the command cannot be waited on.
+     * @return Command state at return.
+     */
+    command_state_e wait_for_command_until(boost::process::v1::child &child, const std::chrono::steady_clock::time_point deadline, std::error_code &ec) {
+      std::chrono::milliseconds delay {1};
+      while (true) {
+        if (const auto state = poll_command(child, ec); state != command_state_e::running) {
+          return state;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return command_state_e::running;
+        }
+        std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(delay, deadline - now));
+        delay = std::min(delay * 2, std::chrono::milliseconds {50});
+      }
+    }
+
+    /**
+     * @brief Kill a timed-out command, its whole process tree when it has a group.
+     *
+     * @param child Command, not reaped yet.
+     * @param group Process group or job holding the command and its descendants, if any.
+     * @param command Command line used for logging.
+     */
+    void kill_command_tree(boost::process::v1::child &child, boost::process::v1::group *group, const std::string &command) {
+      if (group && group->valid()) {
+        std::error_code kill_ec;
+        group->terminate(kill_ec);
+        if (!kill_ec) {
+          return;
+        }
+        BOOST_LOG(error) << "Couldn't terminate the process tree of ["sv << command << "]: "sv << kill_ec.message();
+      }
+#ifdef _WIN32
+      if (!TerminateProcess(child.native_handle(), 1)) {
+        BOOST_LOG(error) << "Couldn't terminate ["sv << command << "]: "sv << std::error_code(static_cast<int>(GetLastError()), std::system_category()).message();
+      }
+#else
+      if (::kill(child.id(), SIGKILL) != 0) {
+        BOOST_LOG(error) << "Couldn't terminate ["sv << command << "]: "sv << std::error_code(errno, std::system_category()).message();
+      }
+#endif
+    }
+  }  // namespace
+
+  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, const std::chrono::milliseconds timeout, std::error_code &ec, boost::process::v1::group *group) {
     // Prep and undo commands run while /launch or /cancel hold the host-state lock, which also
     // serializes the other nvhttp server and Web UI writers: a hung command must not keep it.
-    // The child is only waited on by one thread; on timeout it is killed by pid, which ends
-    // that wait.
-    std::error_code wait_ec;
-    auto waiter = std::async(std::launch::async, [&child, &wait_ec]() {
-      child.wait(wait_ec);
+    // The command is polled without being reaped, so its pid and process group stay reserved
+    // until the kill below has been sent; after the kill the wait is bounded as well.
+    const auto release_group = util::fail_guard([group]() {
+      // A command that finished may leave background helpers running; once it is reaped its
+      // process-group id can be reused, so the group must never be killed later.
+      if (group) {
+        group->detach();
+      }
     });
-    if (waiter.wait_for(timeout) == std::future_status::timeout) {
-      BOOST_LOG(error) << '[' << command << "] did not finish within "sv << std::chrono::duration_cast<std::chrono::seconds>(timeout).count() << "s; terminating it"sv;
-#ifdef _WIN32
-      boost::winapi::TerminateProcess(child.native_handle(), 1);
-#else
-      ::kill(child.id(), SIGKILL);
-#endif
-      waiter.wait();
-      ec = std::make_error_code(std::errc::timed_out);
-      return false;
+
+    std::error_code wait_ec;
+    switch (wait_for_command_until(child, std::chrono::steady_clock::now() + timeout, wait_ec)) {
+      case command_state_e::exited:
+        child.wait(wait_ec);
+        ec = wait_ec;
+        return !ec;
+      case command_state_e::failed:
+        // Not our child (or already reaped elsewhere): nothing may be killed by its pid.
+        child.detach();
+        ec = wait_ec;
+        return false;
+      case command_state_e::running:
+        break;
     }
-    waiter.get();
-    ec = wait_ec;
-    return !ec;
+
+    BOOST_LOG(error) << '[' << command << "] did not finish within "sv << std::chrono::duration_cast<std::chrono::seconds>(timeout).count() << "s; terminating its process tree"sv;
+    kill_command_tree(child, group, command);
+    std::error_code reap_ec;
+    if (wait_for_command_until(child, std::chrono::steady_clock::now() + COMMAND_KILL_WAIT, reap_ec) == command_state_e::exited) {
+      child.wait(reap_ec);
+    } else {
+      BOOST_LOG(error) << '[' << command << "] did not exit after being terminated; abandoning it"sv;
+      child.detach();
+    }
+    ec = std::make_error_code(std::errc::timed_out);
+    return false;
   }
 
   /**
@@ -215,9 +330,10 @@ namespace proc {
    * @param ec Launch error, updated by the wait or cleared when permission denial is allowed.
    * @param allow_permission_denied Whether a permission-denied launch may be skipped for Desktop access before login.
    * @param timeout Longest wait before the command is terminated and the launch fails.
+   * @param group Process group or job holding the command's process tree, killed on timeout.
    * @return True if the command succeeded or its permission-denied launch was allowed.
    */
-  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied, const std::chrono::milliseconds timeout) {
+  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied, const std::chrono::milliseconds timeout, boost::process::v1::group *group) {
     if (ec) {
       BOOST_LOG(error) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
       // User impersonation can fail before anyone signs in after a reboot. Allow Desktop access
@@ -229,7 +345,7 @@ namespace proc {
       return false;
     }
 
-    if (!wait_for_command_exit(child, command, timeout, ec)) {
+    if (!wait_for_command_exit(child, command, timeout, ec, group)) {
       BOOST_LOG(error) << '[' << command << "] wait failed with error code ["sv << ec << ']';
       return false;
     }
@@ -350,9 +466,11 @@ namespace proc {
                                               find_working_directory(command, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      // Its own process group (a job object on Windows) lets a timeout kill the whole tree.
+      boost::process::v1::group group;
+      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, &group);
 
-      if (!wait_for_prep_command(child, command, ec, _app.cmd.empty(), _command_timeout)) {
+      if (!wait_for_prep_command(child, command, ec, _app.cmd.empty(), _command_timeout, &group)) {
         return -1;
       }
     }
@@ -449,14 +567,16 @@ namespace proc {
                                               find_working_directory(command, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      boost::process::v1::group group;
+      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, &group);
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();
+        group.detach();
         continue;
       }
 
-      if (!wait_for_command_exit(child, command, _command_timeout, ec)) {
+      if (!wait_for_command_exit(child, command, _command_timeout, ec, &group)) {
         BOOST_LOG(warning) << '[' << command << "] wait failed with error code ["sv << ec << ']';
         continue;
       }
