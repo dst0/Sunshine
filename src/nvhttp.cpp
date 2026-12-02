@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -856,14 +857,15 @@ namespace nvhttp {
 
   namespace {
     /**
-     * @brief Source a pairing session is charged to, grouped like connection admission (on-link
-     *        IPv6 peers by address and scope, off-link ones by /64, loopback as one source).
+     * @brief Source and group a pairing session is charged to, grouped like connection admission
+     *        (on-link IPv6 peers by address and scope inside a capped group, off-link ones by
+     *        /64, loopback as one source).
      *
      * @param sess Pairing session.
-     * @return Source key.
+     * @return Source and group.
      */
-    std::string pairing_source(const pair_session_t &sess) {
-      return http::connection_source_key(sess.async_insert_pin.address, true, sess.async_insert_pin.local_address);
+    http::connection_source_t pairing_source(const pair_session_t &sess) {
+      return http::connection_source(sess.async_insert_pin.address, true, sess.async_insert_pin.local_address);
     }
 
     /**
@@ -893,22 +895,28 @@ namespace nvhttp {
     }
 
     /**
-     * @brief Replace the oldest session among those of the given sources (mutex held), preferring sessions that still wait for a PIN.
+     * @brief Replace one session among those `in_scope` accepts (mutex held): sessions still
+     *        waiting for a PIN first, then the heaviest source (address), then the oldest.
      *
-     * @param in_scope Which sources may lose a session.
+     * @param in_scope Which sessions may be replaced.
      * @return `true` when a session was removed.
      */
-    bool replace_oldest_pair_session_unlocked(const std::function<bool(const std::string &)> &in_scope) {
+    bool replace_pair_session_in_unlocked(const std::function<bool(const http::connection_source_t &)> &in_scope) {
+      std::map<std::string, std::size_t> per_source;
+      for (const auto &[id, sess] : map_id_sess) {
+        ++per_source[pairing_source(sess).key];
+      }
       auto victim = map_id_sess.end();
+      std::tuple<bool, std::size_t, std::chrono::steady_clock::time_point> victim_rank {};
       for (auto it = map_id_sess.begin(); it != map_id_sess.end(); ++it) {
-        if (!in_scope(pairing_source(it->second))) {
+        const auto source = pairing_source(it->second);
+        if (!in_scope(source)) {
           continue;
         }
-        const auto rank = [](const pair_session_t &sess) {
-          return std::pair {sess.last_phase != PAIR_PHASE::NONE, sess.async_insert_pin.expires_at};
-        };
-        if (victim == map_id_sess.end() || rank(it->second) < rank(victim->second)) {
+        const std::tuple<bool, std::size_t, std::chrono::steady_clock::time_point> rank {it->second.last_phase != PAIR_PHASE::NONE, ~per_source[source.key], it->second.async_insert_pin.expires_at};
+        if (victim == map_id_sess.end() || rank < victim_rank) {
           victim = it;
+          victim_rank = rank;
         }
       }
       if (victim == map_id_sess.end()) {
@@ -916,6 +924,61 @@ namespace nvhttp {
       }
       replace_pair_session_unlocked(victim);
       return true;
+    }
+
+    /**
+     * @brief Count the pending sessions per source key or per group (mutex held).
+     *
+     * @param by_group Count groups instead of sources.
+     * @return Counts.
+     */
+    std::map<std::string, std::size_t> count_pair_sessions_unlocked(const bool by_group) {
+      std::map<std::string, std::size_t> counts;
+      for (const auto &[id, sess] : map_id_sess) {
+        const auto source = pairing_source(sess);
+        ++counts[by_group ? source.group : source.key];
+      }
+      return counts;
+    }
+
+    /**
+     * @brief Make room in a full store for a session of `group` by the dynamic fair share (mutex held).
+     * @details Same rule as connection admission: fair share = max(1, store size / active
+     *          groups). A group at or above it replaces its own session; otherwise the group with
+     *          the most sessions above it (ties: the oldest session), else the heaviest group.
+     *
+     * @param group Newcomer's group.
+     * @return `true` when a session was removed.
+     */
+    bool make_pair_session_room_unlocked(const std::string &group) {
+      const auto groups = count_pair_sessions_unlocked(true);
+      const std::size_t active = groups.size() + (groups.contains(group) ? 0 : 1);
+      const std::size_t fair = std::max<std::size_t>(1, MAX_PENDING_PAIRING_SESSIONS / active);
+      std::string chosen = group;
+      if (const auto own = groups.find(group); own == groups.end() || own->second < fair) {
+        std::map<std::string, std::chrono::steady_clock::time_point> oldest;
+        for (const auto &[id, sess] : map_id_sess) {
+          auto [it, inserted] = oldest.try_emplace(pairing_source(sess).group, sess.async_insert_pin.expires_at);
+          if (!inserted) {
+            it->second = std::min(it->second, sess.async_insert_pin.expires_at);
+          }
+        }
+        chosen.clear();
+        bool above = false;
+        for (const auto &[candidate, count] : groups) {
+          const bool candidate_above = count > fair;
+          if (above && !candidate_above) {
+            continue;
+          }
+          if (chosen.empty() || (candidate_above && !above) || count > groups.at(chosen) || (count == groups.at(chosen) && oldest.at(candidate) < oldest.at(chosen))) {
+            chosen = candidate;
+            above = candidate_above;
+          }
+        }
+      }
+      return replace_pair_session_in_unlocked([&chosen](const http::connection_source_t &source) {
+        return source.group == chosen;
+      });
     }
   }  // namespace
 
@@ -934,31 +997,23 @@ namespace nvhttp {
       }
       replace_pair_session_unlocked(existing);
     }
-    // One source holds at most MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE sessions, and a full store
-    // makes room by replacing the oldest session of the source holding the most.
+    // One source holds at most MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE sessions; an on-link IPv6
+    // group (addresses are free there) at most half the store; and a full store makes room by
+    // the dynamic fair share, so a host with many addresses cannot push out others' sessions.
     const auto source = pairing_source(sess);
-    std::map<std::string, std::size_t> per_source;
-    for (const auto &[id, existing_sess] : map_id_sess) {
-      ++per_source[pairing_source(existing_sess)];
-    }
-    while (per_source[source] >= MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE && replace_oldest_pair_session_unlocked([&source](const std::string &candidate) {
-             return candidate == source;
+    while (count_pair_sessions_unlocked(false)[source.key] >= MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE && replace_pair_session_in_unlocked([&source](const http::connection_source_t &candidate) {
+             return candidate.key == source.key;
            })) {
-      --per_source[source];
+    }
+    if (source.shared_prefix) {
+      while (count_pair_sessions_unlocked(true)[source.group] >= MAX_PENDING_PAIRING_SESSIONS / 2 && replace_pair_session_in_unlocked([&source](const http::connection_source_t &candidate) {
+               return candidate.group == source.group;
+             })) {
+      }
     }
     while (map_id_sess.size() >= MAX_PENDING_PAIRING_SESSIONS) {
-      std::size_t heaviest = 0;
-      for (const auto &[key, count] : per_source) {
-        heaviest = std::max(heaviest, count);
-      }
-      if (!replace_oldest_pair_session_unlocked([&per_source, heaviest](const std::string &candidate) {
-            return per_source[candidate] == heaviest;
-          })) {
+      if (!make_pair_session_room_unlocked(source.group)) {
         return pair_session_insert_e::FULL;
-      }
-      per_source.clear();
-      for (const auto &[id, existing_sess] : map_id_sess) {
-        ++per_source[pairing_source(existing_sess)];
       }
     }
 

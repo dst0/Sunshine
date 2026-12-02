@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <charconv>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <tuple>
 #include <utility>
@@ -268,18 +269,22 @@ namespace http {
     return std::unique_lock<std::mutex> {*host_state_mutex()};
   }
 
-  std::string connection_source_key(const std::string_view remote_address, const bool loopback_is_one_source, const std::string_view local_address) {
+  connection_source_t connection_source(const std::string_view remote_address, const bool loopback_is_one_source, const std::string_view local_address) {
+    const auto single = [](std::string key) {
+      connection_source_t source {.key = key, .group = key};
+      return source;
+    };
     boost::system::error_code ec;
     const auto parsed = boost::asio::ip::make_address(std::string {remote_address}, ec);
     if (ec) {
-      return std::string {remote_address};
+      return single(std::string {remote_address});
     }
     const auto address = net::normalize_address(parsed);
     if (loopback_is_one_source && address.is_loopback()) {
-      return "loopback";
+      return single("loopback");
     }
     if (!address.is_v6()) {
-      return address.to_string();
+      return single(address.to_string());
     }
     const auto v6 = address.to_v6();
     const auto prefix64 = [](const boost::asio::ip::address_v6 &value) {
@@ -287,19 +292,24 @@ namespace http {
       std::fill(bytes.begin() + 8, bytes.end(), 0);
       return boost::asio::ip::address_v6 {bytes};
     };
-    // On-link peers keep their own address: hosts on the server's LAN share its /64, and every
-    // link-local peer shares fe80::/64.
-    bool on_link = v6.is_link_local();
-    if (!on_link && !local_address.empty()) {
+    if (v6.is_link_local()) {
+      // Every link-local peer of one interface shares fe80::/64: one group per scope, one source
+      // per address and scope (the same address on two interfaces is two hosts).
+      return {.key = v6.to_string(), .group = std::format("fe80::/64%{}", v6.scope_id()), .shared_prefix = true};
+    }
+    if (!local_address.empty()) {
       boost::system::error_code local_ec;
       const auto local = net::normalize_address(boost::asio::ip::make_address(std::string {local_address}, local_ec));
-      on_link = !local_ec && local.is_v6() && prefix64(local.to_v6()) == prefix64(v6);
+      if (!local_ec && local.is_v6() && prefix64(local.to_v6()) == prefix64(v6)) {
+        // Hosts on the server's own /64 keep their own address inside one capped group.
+        return {.key = v6.to_string(), .group = prefix64(v6).to_string() + "/64 on-link", .shared_prefix = true};
+      }
     }
-    if (on_link) {
-      // Address and scope: the same link-local address on two interfaces is two hosts.
-      return v6.to_string();
-    }
-    return prefix64(v6).to_string() + "/64";
+    return single(prefix64(v6).to_string() + "/64");
+  }
+
+  std::string connection_source_key(const std::string_view remote_address, const bool loopback_is_one_source, const std::string_view local_address) {
+    return connection_source(remote_address, loopback_is_one_source, local_address).key;
   }
 
   /**
@@ -313,6 +323,7 @@ namespace http {
     std::uint64_t next_order = 0;  ///< Admission order counter.
     std::vector<connection_slot_t *> pending;  ///< Slots holding a pre-auth slot (unordered).
     std::map<std::string, std::size_t, std::less<>> sources;  ///< Pre-auth slots per source (erased at zero).
+    std::map<std::string, std::size_t, std::less<>> groups;  ///< Pre-auth slots per source group (erased at zero).
 
     /**
      * @brief Drop a slot from the pre-auth pool while the mutex is held.
@@ -324,33 +335,34 @@ namespace http {
       if (const auto it = sources.find(slot->source_); it != sources.end() && --it->second == 0) {
         sources.erase(it);
       }
+      if (const auto it = groups.find(slot->group_); it != groups.end() && --it->second == 0) {
+        groups.erase(it);
+      }
     }
 
     /**
-     * @brief Evict one pre-auth slot (mutex held): among the sources `in_scope` accepts, the
-     *        heaviest source's oldest idle socket, else its oldest busy one.
-     * @details A busy socket (request in flight or parked response) is protected while its
-     *          source holds no more than its share, unless `spare_protected` is false.
+     * @brief Evict one pre-auth slot among those `in_scope` accepts (mutex held).
+     * @details Unprotected sockets go first; then the heaviest group, then the heaviest source
+     *          (address) inside it, then the oldest. A protected socket (a handler running or a
+     *          pairing response parked for the PIN) is only taken when `allow_protected` is set.
      *
-     * @param in_scope Which sources may lose a socket.
-     * @param spare_protected Skip protected sockets.
+     * @param in_scope Which slots may be evicted.
+     * @param allow_protected Whether protected slots may be evicted.
      * @param closes Receives the victim's close callback, run after unlocking.
      * @return `true` when a socket was evicted.
      */
-    bool evict_locked(const std::function<bool(const std::string &)> &in_scope, const bool spare_protected, std::vector<std::function<void()>> &closes) {
+    bool evict_locked(const std::function<bool(const connection_slot_t &)> &in_scope, const bool allow_protected, std::vector<std::function<void()>> &closes) {
       connection_slot_t *victim = nullptr;
-      std::tuple<std::size_t, bool, std::uint64_t> victim_rank {};
+      std::tuple<bool, std::size_t, std::size_t, std::uint64_t> victim_rank {};
       for (auto *slot : pending) {
-        if (!in_scope(slot->source_)) {
+        if (!in_scope(*slot)) {
           continue;
         }
-        const bool busy = slot->busy_ && slot->busy_();
-        const auto load = sources.at(slot->source_);
-        if (spare_protected && busy && load <= limits.pre_auth_per_source) {
+        const bool is_protected = slot->busy_ && slot->busy_();
+        if (is_protected && !allow_protected) {
           continue;
         }
-        // Heaviest source first, then idle before busy, then oldest.
-        const std::tuple<std::size_t, bool, std::uint64_t> rank {~load, busy, slot->order_};
+        const std::tuple<bool, std::size_t, std::size_t, std::uint64_t> rank {is_protected, ~groups.at(slot->group_), ~sources.at(slot->source_), slot->order_};
         if (!victim || rank < victim_rank) {
           victim = slot;
           victim_rank = rank;
@@ -366,6 +378,72 @@ namespace http {
         closes.push_back(victim->close_);
       }
       return true;
+    }
+
+    /**
+     * @brief Make room in a full pool for a newcomer from `group` (mutex held).
+     * @details The fair share is max(1, pool size / active groups), the newcomer's group
+     *          included. A newcomer whose group already holds at least the fair share displaces
+     *          a socket of its own group. Otherwise the group holding the most sockets above the
+     *          fair share loses one (ties: the group with the oldest socket), protected sockets
+     *          last; with no group above the fair share, the heaviest group's oldest unprotected
+     *          socket goes (nothing when it has none). A group at or below the fair share never
+     *          loses a socket while another is above it, and never a protected one.
+     *
+     * @param group Newcomer's group.
+     * @param closes Receives the victim's close callback, run after unlocking.
+     * @return `true` when a socket was evicted.
+     */
+    bool make_room_locked(const std::string &group, std::vector<std::function<void()>> &closes) {
+      const std::size_t active = groups.size() + (groups.contains(group) ? 0 : 1);
+      const std::size_t fair = std::max<std::size_t>(1, limits.pre_auth / active);
+      const auto own = groups.find(group);
+      if (own != groups.end() && own->second >= fair) {
+        return evict_locked(
+          [&group](const connection_slot_t &slot) {
+            return slot.group_ == group;
+          },
+          true,
+          closes
+        );
+      }
+      std::map<std::string, std::uint64_t, std::less<>> oldest;
+      for (const auto *slot : pending) {
+        auto [it, inserted] = oldest.try_emplace(slot->group_, slot->order_);
+        if (!inserted) {
+          it->second = std::min(it->second, slot->order_);
+        }
+      }
+      const std::string *chosen = nullptr;
+      for (const auto &[candidate, load] : groups) {
+        if (load <= fair) {
+          continue;
+        }
+        if (!chosen || load > groups.at(*chosen) || (load == groups.at(*chosen) && oldest.at(candidate) < oldest.at(*chosen))) {
+          chosen = &candidate;
+        }
+      }
+      if (chosen) {
+        return evict_locked(
+          [chosen](const connection_slot_t &slot) {
+            return slot.group_ == *chosen;
+          },
+          true,
+          closes
+        );
+      }
+      // No group above the fair share: only the heaviest group(s) may lose an unprotected socket.
+      std::size_t heaviest = 0;
+      for (const auto &[candidate, load] : groups) {
+        heaviest = std::max(heaviest, load);
+      }
+      return evict_locked(
+        [this, heaviest](const connection_slot_t &slot) {
+          return groups.at(slot.group_) == heaviest;
+        },
+        false,
+        closes
+      );
     }
   };
 
@@ -430,7 +508,7 @@ namespace http {
   }
 
   std::shared_ptr<connection_slot_t> connection_admission_t::try_admit(const std::string_view remote_address, std::function<void()> close, std::function<void()> on_authenticated, std::function<bool()> busy, const std::string_view local_address) {
-    auto source = connection_source_key(remote_address, state_->limits.loopback_is_one_source, local_address);
+    auto source = connection_source(remote_address, state_->limits.loopback_is_one_source, local_address);
     std::vector<std::function<void()>> closes;
     std::shared_ptr<connection_slot_t> slot;
     {
@@ -439,59 +517,58 @@ namespace http {
       if (limits.pre_auth == 0 || limits.pre_auth_per_source == 0) {
         return nullptr;
       }
-      // A newcomer is never refused. A source at its share displaces its own oldest idle socket,
-      // else its oldest busy one: the newcomer would take it over its share, where nothing is
-      // protected.
-      while (true) {
-        const auto it = state_->sources.find(source);
-        if (it == state_->sources.end() || it->second < limits.pre_auth_per_source) {
-          break;
-        }
-        if (!state_->evict_locked(
-              [&source](const std::string &candidate) {
-                return candidate == source;
-              },
-              false,
-              closes
-            )) {
-          break;
+      const auto load = [](const auto &counts, const std::string &key) -> std::size_t {
+        const auto it = counts.find(key);
+        return it == counts.end() ? 0 : it->second;
+      };
+      // A newcomer is never refused. A source (address) at its static share displaces its own
+      // oldest unprotected socket, else its oldest protected one.
+      while (load(state_->sources, source.key) >= limits.pre_auth_per_source &&
+             state_->evict_locked(
+               [&source](const connection_slot_t &slot) {
+                 return slot.source_ == source.key;
+               },
+               true,
+               closes
+             )) {
+      }
+      // The server's own on-link /64 and each fe80::/64 (per scope) are one group capped at half
+      // the pool: addresses are free there, so one LAN host cannot take more than half.
+      if (source.shared_prefix) {
+        const std::size_t cap = std::max<std::size_t>(1, limits.pre_auth / 2);
+        while (load(state_->groups, source.group) >= cap &&
+               state_->evict_locked(
+                 [&source](const connection_slot_t &slot) {
+                   return slot.group_ == source.group;
+                 },
+                 true,
+                 closes
+               )) {
         }
       }
-      // A full pool displaces the heaviest source's oldest idle socket, else its oldest busy one
-      // beyond its share, never a source lighter than the newcomer's, so a light newcomer (a
-      // paired client, a pairing request, the admin) always gets in. Busy sockets within their
-      // source's share are protected while the pool is below twice its size; at that bound the
-      // heaviest source loses its oldest socket regardless.
-      if (state_->pending.size() >= limits.pre_auth) {
-        const auto own = state_->sources.find(source);
-        const std::size_t own_load = own == state_->sources.end() ? 0 : own->second;
-        const auto &loads = state_->sources;
-        if (!state_->evict_locked(
-              [&loads, own_load](const std::string &candidate) {
-                return loads.at(candidate) >= own_load;
-              },
-              true,
-              closes
-            ) &&
-            state_->pending.size() >= 2 * limits.pre_auth) {
-          state_->evict_locked(
-            [](const std::string &) {
-              return true;
-            },
-            false,
-            closes
-          );
-        }
+      // A full pool makes room by the dynamic fair share. If nothing may be displaced (every
+      // socket is protected and no group is above the fair share), the pool grows, up to twice
+      // its size, where the heaviest group loses its oldest socket regardless.
+      if (state_->pending.size() >= limits.pre_auth && !state_->make_room_locked(source.group, closes) && state_->pending.size() >= 2 * limits.pre_auth) {
+        state_->evict_locked(
+          [](const connection_slot_t &) {
+            return true;
+          },
+          true,
+          closes
+        );
       }
       slot = std::make_shared<connection_slot_t>();
       slot->state_ = state_;
-      slot->source_ = source;
+      slot->source_ = source.key;
+      slot->group_ = source.group;
       slot->order_ = ++state_->next_order;
       slot->close_ = std::move(close);
       slot->on_authenticated_ = std::move(on_authenticated);
       slot->busy_ = std::move(busy);
       state_->pending.push_back(slot.get());
-      ++state_->sources[std::move(source)];
+      ++state_->sources[source.key];
+      ++state_->groups[source.group];
     }
     for (const auto &evict : closes) {
       evict();

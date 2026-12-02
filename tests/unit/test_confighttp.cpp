@@ -127,9 +127,9 @@ protected:
   std::filesystem::path web_dir_test_file;
 
   /**
-   * @brief Adjust connection admission after the production Web UI limits are installed.
+   * @brief Adjust the server (admission, extra routes) after the production Web UI limits are installed, before it starts.
    */
-  virtual void configure_admission() {}
+  virtual void customize_server() {}
 
   void SetUp() override {
     BaseTest::SetUp();
@@ -209,7 +209,7 @@ protected:
     server->config.timeout_request = 5;
     server->config.timeout_content = 300;
     confighttp::configure_server_limits(*server);
-    configure_admission();
+    customize_server();
 
     // Add a route to test authentication directly
     server->resource["^/auth-test$"]["GET"] = [](
@@ -2771,8 +2771,17 @@ namespace {
    */
   class ConfigHttpMultiHostTest: public ConfigHttpTest {
   protected:
-    void configure_admission() override {
+    void customize_server() override {
       http::connection_admission_t::install(*server, http::admission_limits_t {.pre_auth = 16, .pre_auth_per_source = 4, .loopback_is_one_source = false}, false);
+      // A handler that keeps running (protected while it runs) and a large response that a
+      // peer can leave unread (its write is never protected).
+      server->resource["^/slow-handler-test$"]["GET"] = [](const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> &response, const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> &) {
+        std::this_thread::sleep_for(std::chrono::seconds {5});
+        response->write("slow");
+      };
+      server->resource["^/large-test$"]["GET"] = [](const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> &response, const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> &) {
+        response->write(std::string(8 * 1024 * 1024, 'x'));
+      };
     }
   };
 }  // namespace
@@ -2799,16 +2808,15 @@ TEST_F(ConfigHttpTest, StalledHandshakesFromLoopbackAliasesDoNotLockOutTheWebUi)
 // Test: a continuous stalled-handshake flood from eight addresses (more than twice the pool)
 // never refuses the admin's connections.
 TEST_F(ConfigHttpMultiHostTest, StalledHandshakeFloodFromManyAliasesNeverRefusesTheAdmin) {
-  std::atomic_bool stop {false};
   std::atomic_size_t opened {0};
-  std::jthread flood {[this, &stop, &opened]() {
+  std::jthread flood {[this, &opened](const std::stop_token &token) {
     boost::asio::io_context io;
     std::vector<std::string> aliases;
     for (int i = 2; i < 10; ++i) {
       aliases.push_back(std::format("127.0.0.{}", i));
     }
     std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
-    while (!stop) {
+    while (!token.stop_requested()) {
       auto batch = stall_handshakes(io, port, aliases, 8, std::chrono::milliseconds {2});
       opened += batch.size();
       for (auto &socket : batch) {
@@ -2835,9 +2843,89 @@ TEST_F(ConfigHttpMultiHostTest, StalledHandshakeFloodFromManyAliasesNeverRefuses
     EXPECT_EQ(status, "200 OK") << "round " << round;
     std::this_thread::sleep_for(std::chrono::milliseconds {200});
   }
-  stop = true;
+  flood.request_stop();
   flood.join();
   EXPECT_GT(opened.load(), 200u);
+}
+
+namespace {
+  /**
+   * @brief A TLS client from a given source address that sends one request and never reads the response.
+   */
+  class unread_request_t {
+  public:
+    /**
+     * @brief Connect from `source`, finish the handshake and send `target`.
+     *
+     * @param port Server port.
+     * @param source Source address.
+     * @param target Request target.
+     */
+    unread_request_t(const unsigned short port, const std::string &source, const std::string &target):
+        context_ {boost::asio::ssl::context::tls_client},
+        stream_ {io_, context_} {
+      context_.set_verify_mode(boost::asio::ssl::verify_none);
+      auto &socket = stream_.lowest_layer();
+      boost::system::error_code ec;
+      socket.open(boost::asio::ip::tcp::v4(), ec);
+      socket.bind({boost::asio::ip::make_address(source), 0}, ec);
+      socket.set_option(boost::asio::socket_base::receive_buffer_size(4096), ec);
+      socket.connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+      if (!ec) {
+        stream_.handshake(boost::asio::ssl::stream_base::client, ec);
+      }
+      if (!ec) {
+        boost::asio::write(stream_, boost::asio::buffer(std::format("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", target)), ec);
+      }
+      ok = !ec;
+    }
+
+    bool ok = false;  ///< Connected, handshaken and sent.
+
+  private:
+    boost::asio::io_context io_;  ///< I/O context.
+    boost::asio::ssl::context context_;  ///< TLS context.
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream_;  ///< TLS stream (never read).
+  };
+}  // namespace
+
+// Test: four addresses fill the pool with running handlers and unread large responses while a
+// fifth connects and closes in a loop; the admin still gets through every time.
+TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin) {
+  std::vector<std::unique_ptr<unread_request_t>> held;
+  for (int host = 0; host < 4; ++host) {
+    const auto source = std::format("127.0.0.{}", host + 2);
+    for (const auto *target : {"/slow-handler-test", "/slow-handler-test", "/large-test", "/large-test"}) {
+      held.push_back(std::make_unique<unread_request_t>(port, source, target));
+      ASSERT_TRUE(held.back()->ok) << source << target;
+    }
+  }
+  std::jthread loop {[this](const std::stop_token &token) {
+    boost::asio::io_context io;
+    while (!token.stop_requested()) {
+      boost::asio::ip::tcp::socket socket {io};
+      boost::system::error_code ec;
+      socket.open(boost::asio::ip::tcp::v4(), ec);
+      socket.bind({boost::asio::ip::make_address("127.0.0.6"), 0}, ec);
+      socket.connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+      socket.close(ec);
+    }
+  }};
+  std::this_thread::sleep_for(std::chrono::milliseconds {200});
+
+  SimpleWeb::CaseInsensitiveMultimap auth_headers;
+  auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  for (int round = 0; round < 3; ++round) {
+    SimpleWeb::Client<SimpleWeb::HTTPS> admin {std::format("127.0.0.1:{}", port), false};
+    admin.config.timeout = 5;
+    std::string status;
+    try {
+      status = admin.request("GET", "/auth-test", "", auth_headers)->status_code;
+    } catch (const std::exception &e) {
+      status = e.what();
+    }
+    EXPECT_EQ(status, "200 OK") << "round " << round;
+  }
 }
 
 // Test: Web UI bind address is strictly loopback in pc mode and uses configured bind in lan/wan mode

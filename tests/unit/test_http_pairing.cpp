@@ -834,6 +834,27 @@ TEST_F(PairingSessionRegistryTest, OnLinkIpv6HostsEachGetTheirOwnShare) {
   EXPECT_EQ(count("ll"), 6);
 }
 
+TEST_F(PairingSessionRegistryTest, ManyOnLinkAddressesCannotPushOutAWaitingPairing) {
+  std::string pairing_id;
+  // A user waits for the PIN (the oldest session) while one LAN host sends getservercert from
+  // ever new addresses on the server's own /64, and another floods from link-local addresses.
+  ASSERT_EQ(insert_pair_session(pending_session("waiting-user", "user", "192.0.2.7"), pairing_id), pair_session_insert_e::ADDED);
+  for (int index = 0; index < 64; ++index) {
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("lan-{}", index), "lan", std::format("2001:db8:1:2::{:x}", index + 1), "2001:db8:1:2::ff"), pairing_id), pair_session_insert_e::ADDED);
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("ll-{}", index), "ll", std::format("fe80::{:x}%2", index + 1), "fe80::ff%2"), pairing_id), pair_session_insert_e::ADDED);
+  }
+  const auto pending = get_pending_pairings();
+  const auto count = [&pending](const std::string_view name) {
+    return std::ranges::count_if(pending, [name](const auto &entry) {
+      return entry.name == name;
+    });
+  };
+  EXPECT_EQ(count("user"), 1) << "the waiting user's session must survive";
+  EXPECT_LE(count("lan"), static_cast<std::ptrdiff_t>(MAX_PENDING_PAIRING_SESSIONS / 2)) << "an on-link prefix holds at most half the store";
+  EXPECT_LE(count("ll"), static_cast<std::ptrdiff_t>(MAX_PENDING_PAIRING_SESSIONS / 2));
+  EXPECT_LE(pending.size(), MAX_PENDING_PAIRING_SESSIONS);
+}
+
 TEST_F(PairingSessionRegistryTest, AFullStoreReplacesTheOldestSessionOfTheHeaviestSource) {
   constexpr std::size_t light_hosts = 2;
   constexpr std::size_t light_sessions = 2;
@@ -1290,12 +1311,11 @@ TEST_F(PairingShortContentTimeoutTest, AParkedPairingRequestOutlivesTheContentTi
 TEST_F(PairingMultiAddressAttackTest, StalledRequestFloodFromManyAliasesNeverRefusesPairing) {
   // Plain HTTP has no handshake; eight addresses (more than twice the pool) keep opening sockets
   // that stall in the middle of a request head. Such a socket is not busy, so it is displaced.
-  std::atomic_bool stop {false};
   std::atomic_size_t opened {0};
-  std::jthread flood {[this, &stop, &opened]() {
+  std::jthread flood {[this, &opened](const std::stop_token &token) {
     boost::asio::io_context io;
     std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
-    for (std::size_t i = 0; !stop; ++i) {
+    for (std::size_t i = 0; !token.stop_requested(); ++i) {
       auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
       boost::system::error_code ec;
       socket->open(boost::asio::ip::tcp::v4(), ec);
@@ -1326,7 +1346,97 @@ TEST_F(PairingMultiAddressAttackTest, StalledRequestFloodFromManyAliasesNeverRef
   ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
   EXPECT_EQ(ids.size(), 1u);
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
-  stop = true;
+  flood.request_stop();
   flood.join();
   EXPECT_GT(opened.load(), 200u);
+}
+
+namespace {
+  /**
+   * @brief Plain HTTP server with a `/slow` handler that keeps running (protected) until released.
+   */
+  class PairingProtectedFloodTest: public PairingMultiAddressAttackTest {
+  protected:
+    void configure_server() override {
+      PairingMultiAddressAttackTest::configure_server();
+      server_->resource["^/slow$"]["GET"] = [this](const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> &response, const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> &) {
+        ++entered;
+        released.wait_for(std::chrono::seconds {10});
+        response->write("slow");
+      };
+      auto serialized = server_->handler_runs_concurrently;
+      server_->handler_runs_concurrently = [serialized](const auto &request) {
+        return request.path == "/slow" || (serialized && serialized(request));
+      };
+    }
+
+    void TearDown() override {
+      release_all();
+      PairingMultiAddressAttackTest::TearDown();
+    }
+
+    /** @brief Let every `/slow` handler finish. */
+    void release_all() {
+      std::call_once(release_once, [this]() {
+        release.set_value();
+      });
+    }
+
+    std::promise<void> release;  ///< Releases the `/slow` handlers.
+    std::shared_future<void> released = release.get_future().share();  ///< Waited on by `/slow`.
+    std::once_flag release_once;  ///< Releases exactly once.
+    std::atomic_int entered {0};  ///< `/slow` handlers started.
+  };
+}  // namespace
+
+TEST_F(PairingProtectedFloodTest, ProtectedFloodAndAConnectLoopNeverLockOutAPairingUser) {
+  // Four addresses fill the pool with running handlers (protected); a fifth connects and closes
+  // in a loop.
+  boost::asio::io_context io;
+  std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+  for (int host = 0; host < 4; ++host) {
+    for (int i = 0; i < 4; ++i) {
+      auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+      boost::system::error_code ec;
+      socket->open(boost::asio::ip::tcp::v4(), ec);
+      socket->bind({boost::asio::ip::make_address(std::format("127.0.0.{}", host + 2)), 0}, ec);
+      socket->connect({boost::asio::ip::make_address("127.0.0.1"), port_.load()}, ec);
+      ASSERT_FALSE(ec) << ec.message();
+      boost::asio::write(*socket, boost::asio::buffer(std::string_view {"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n"}), ec);
+      ASSERT_FALSE(ec) << ec.message();
+      held.push_back(std::move(socket));
+    }
+  }
+  for (int attempt = 0; attempt < 300 && entered.load() < 16; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  ASSERT_EQ(entered.load(), 16);
+  std::jthread loop {[this](const std::stop_token &token) {
+    boost::asio::io_context loop_io;
+    while (!token.stop_requested()) {
+      boost::asio::ip::tcp::socket socket {loop_io};
+      boost::system::error_code ec;
+      socket.open(boost::asio::ip::tcp::v4(), ec);
+      socket.bind({boost::asio::ip::make_address("127.0.0.6"), 0}, ec);
+      socket.connect({boost::asio::ip::make_address("127.0.0.1"), port_.load()}, ec);
+      socket.close(ec);
+    }
+  }};
+  std::this_thread::sleep_for(std::chrono::milliseconds {200});
+
+  // The pairing user still gets in, and its parked request survives until the operator acts.
+  EXPECT_NE(request("/pair?uniqueid=challenge&phrase=pairchallenge").find("status_code=\"200\""), std::string::npos);
+  auto response = std::async(std::launch::async, [this]() {
+    return request(server_certificate_target("pairing-user"));
+  });
+  const auto ids = wait_for_test_client_pairings();
+  ASSERT_EQ(ids.size(), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds {1000});
+  EXPECT_EQ(response.wait_for(std::chrono::milliseconds {0}), std::future_status::timeout) << "the waiting pairing request must not be evicted";
+  loop.request_stop();
+  loop.join();
+  cancel_all_pairings();
+  ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+  release_all();
 }

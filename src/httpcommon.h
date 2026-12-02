@@ -130,13 +130,33 @@ namespace http {
   std::unique_lock<std::mutex> lock_host_state();
 
   /**
-   * @brief Key used to group a peer's unauthenticated connections.
+   * @brief Who an unauthenticated connection (or pairing request) is charged to: a source inside a group.
+   */
+  struct connection_source_t {
+    std::string key;  ///< Source: IPv4 address, off-link IPv6 /64, on-link IPv6 address with scope, or "loopback".
+    std::string group;  ///< Group: the source itself, or for on-link IPv6 the server's own /64 or fe80::/64 of one scope.
+    bool shared_prefix = false;  ///< On-link IPv6 group whose addresses are free to a LAN host (capped at half the pool or store).
+  };
+
+  /**
+   * @brief Source and group used to share unauthenticated connections and pairing sessions fairly.
    * @details IPv4-mapped IPv6 is folded to IPv4. An off-link IPv6 peer is grouped by its /64
-   *          prefix (one remote host can use any address in it); an on-link one (link-local, or
+   *          prefix (one remote host can use any address in it). An on-link peer (link-local, or
    *          in the /64 of the server's own address for the connection) keeps its own address and
-   *          scope (`fe80::1%2`), so hosts sharing the LAN prefix stay apart. With `loopback_is_one_source` all of
-   *          127.0.0.0/8 and `::1` count as one source (any local user can bind every loopback
-   *          address).
+   *          scope (`fe80::1%2`) as its source, inside one group per prefix (per scope for
+   *          link-local) that is capped at half the pool: a LAN host gets addresses there for
+   *          free. With `loopback_is_one_source` all of 127.0.0.0/8 and `::1` count as one source
+   *          (any local user can bind every loopback address).
+   *
+   * @param remote_address Peer address as reported by the server.
+   * @param loopback_is_one_source Group every loopback address together.
+   * @param local_address Server address the connection arrived on (empty when unknown).
+   * @return Source and group; the input itself when it is not an address.
+   */
+  connection_source_t connection_source(std::string_view remote_address, bool loopback_is_one_source = true, std::string_view local_address = {});
+
+  /**
+   * @brief Source key of connection_source().
    *
    * @param remote_address Peer address as reported by the server.
    * @param loopback_is_one_source Group every loopback address together.
@@ -204,10 +224,11 @@ namespace http {
     struct state_t;  ///< Counters shared with the owning admission.
     std::shared_ptr<state_t> state_;  ///< Accounting owner.
     std::string source_;  ///< Source key charged while unauthenticated.
+    std::string group_;  ///< Source group charged while unauthenticated.
     std::uint64_t order_ = 0;  ///< Admission order (lower is older).
     std::function<void()> close_;  ///< Closes the connection when it is evicted.
     std::function<void()> on_authenticated_;  ///< Tells the transport the connection authenticated.
-    std::function<bool()> busy_;  ///< Whether a request is in flight or its response parked (protected within the source's share).
+    std::function<bool()> busy_;  ///< Whether the connection is protected: a handler running or a response parked (e.g. a pairing request waiting for the PIN).
     std::size_t requests_ = 0;  ///< Requests seen while unauthenticated.
     bool authenticated_ = false;  ///< Holds an authenticated slot instead of a pre-auth one.
     bool evicted_ = false;  ///< Lost its pre-auth slot to a newer connection.
@@ -215,18 +236,21 @@ namespace http {
 
   /**
    * @brief Two-stage connection admission: a pool for unauthenticated sockets and a separate authenticated budget.
-   * @details A newcomer is never refused. When its source already holds
-   *          `pre_auth_per_source` slots, that source's oldest idle unauthenticated socket is
-   *          closed, else its oldest busy one. When the pool is full, the heaviest source (never
-   *          one lighter than the newcomer's) loses its oldest idle socket, else its oldest busy
-   *          one beyond its share. A busy socket (a request received in full and not answered
-   *          yet: a pairing request waiting for the PIN, a password check) is protected within
-   *          its source's share while the pool is below twice its size; at that bound the
-   *          heaviest source loses its oldest socket regardless. A TLS handshake or a client
-   *          still sending its request is never busy, since a peer can stall either cheaply.
-   *          Together with the lifetime cap this keeps a peer with several addresses from
-   *          locking paired clients and pairing out, and authenticated connections never
-   *          compete with unauthenticated ones.
+   * @details A newcomer is never refused:
+   *          1. When its source (address) already holds `pre_auth_per_source` slots, that
+   *             source's oldest unprotected socket is closed, else its oldest protected one.
+   *          2. An on-link IPv6 group (the server's own /64, or fe80::/64 per scope) holds at most
+   *             half the pool; at that cap the group's heaviest address loses its oldest socket.
+   *          3. When the pool is full, the fair share is max(1, pool / active groups). A newcomer
+   *             whose group holds at least the fair share displaces a socket of its own group.
+   *             Otherwise the group holding the most sockets above the fair share loses one
+   *             (unprotected first, oldest first); with no group above it, the heaviest group's
+   *             oldest unprotected socket goes. A group at or below the fair share never loses a
+   *             socket while another is above it, and never a protected one.
+   *          4. If nothing may be displaced, the pool grows, up to twice its size, where the
+   *             heaviest group loses its oldest socket regardless.
+   *          Protected means a handler running or a response parked (a pairing request waiting
+   *          for the PIN). TLS handshakes, request reads and response writes are never protected.
    */
   class connection_admission_t {
   public:
@@ -243,7 +267,7 @@ namespace http {
      * @param remote_address Peer address.
      * @param close Closes this connection if it is evicted later (may be empty).
      * @param on_authenticated Called when promote() succeeds (may be empty).
-     * @param busy Reports a request in flight or a parked response (may be empty: never busy).
+     * @param busy Reports whether the connection is protected: a handler running or a parked response (may be empty: never).
      * @param local_address Server address the connection arrived on (empty when unknown).
      * @return Slot (keep it in the connection context), or null only when the limits allow no unauthenticated connection at all.
      */
