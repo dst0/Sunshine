@@ -1156,3 +1156,50 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
   set_lossless_session(client_a.cert_pem, false);
   EXPECT_TRUE(peer2.wait_closed());
 }
+
+TEST_F(SdsHttpTest, MetricsEndpointRequiresMtlsAndActiveStreamAndNeverExposesPlainHttp) {
+  // Plain HTTP must never expose /sds/v1/metrics.
+  http_client_t plain(std::format("127.0.0.1:{}", http_port));
+  const auto plain_reply = send(plain, "GET", "/sds/v1/metrics");
+  EXPECT_EQ(plain_reply.status, 404);
+
+  // No client cert or unpaired client cert -> rejected / 401.
+  auto unauth_client = client(nullptr);
+  EXPECT_NE(send(*unauth_client, "GET", "/sds/v1/metrics").status, 200);
+  auto stranger_client = client(&stranger);
+  EXPECT_NE(send(*stranger_client, "GET", "/sds/v1/metrics").status, 200);
+
+  // Paired client without an active stream -> 409 no_active_stream.
+  set_streaming(client_a.cert_pem, false);
+  auto c_a = client(&client_a);
+  const auto inactive_reply = send(*c_a, "GET", "/sds/v1/metrics");
+  EXPECT_EQ(inactive_reply.status, 409);
+
+  // Active stream -> 200 with Cache-Control: no-store, X-Content-Type-Options: nosniff, and valid JSON schema.
+  set_streaming(client_a.cert_pem, true);
+  std::this_thread::sleep_for(60ms);
+  const auto ok_reply = send(*c_a, "GET", "/sds/v1/metrics");
+  ASSERT_EQ(ok_reply.status, 200);
+  EXPECT_EQ(ok_reply.header.find("Cache-Control")->second, "no-store");
+  EXPECT_EQ(ok_reply.header.find("X-Content-Type-Options")->second, "nosniff");
+
+  const auto json = nlohmann::json::parse(ok_reply.body);
+  EXPECT_TRUE(json.contains("cpu_percent"));
+  EXPECT_TRUE(json.contains("gpu_percent"));
+  EXPECT_TRUE(json.contains("ram_bytes"));
+  EXPECT_TRUE(json.contains("vram_bytes"));
+  ASSERT_TRUE(json["ram_bytes"].is_number_unsigned());
+  EXPECT_GT(json["ram_bytes"].get<std::uint64_t>(), 0ULL);
+
+  // Bursting beyond metrics_rate (2/s) hits 429 with Retry-After.
+  int saw_429 = 0;
+  for (int i = 0; i < 6; ++i) {
+    const auto burst = send(*c_a, "GET", "/sds/v1/metrics");
+    if (burst.status == 429) {
+      ++saw_429;
+      EXPECT_NE(burst.header.find("Retry-After"), burst.header.end());
+      break;
+    }
+  }
+  EXPECT_GT(saw_429, 0);
+}

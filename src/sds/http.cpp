@@ -138,6 +138,7 @@ namespace sds::http {
         const std::string token = "([0-9A-Za-z_-]{1,64})";
         std::vector<route_t> list;
         list.push_back({"GET", std::regex {"^/sds/v1/capabilities$"}, op_e::capabilities});
+        list.push_back({"GET", std::regex {"^/sds/v1/metrics$"}, op_e::metrics});
         list.push_back({"GET", std::regex {"^/sds/v1/events$"}, op_e::events});
         list.push_back({"GET", std::regex {"^/sds/v1/tile-refinement$"}, op_e::tile_refinement});
         list.push_back({"GET", std::regex {"^/sds/v1/lossless-stream$"}, op_e::lossless_stream});

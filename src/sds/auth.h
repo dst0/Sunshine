@@ -36,6 +36,7 @@ namespace sds {
    */
   enum class op_e {
     capabilities,  ///< `GET /sds/v1/capabilities`.
+    metrics,  ///< `GET /sds/v1/metrics`.
     events,  ///< `GET /sds/v1/events`.
     tile_refinement,  ///< `GET /sds/v1/tile-refinement`.
     lossless_stream,  ///< `GET /sds/v1/lossless-stream` (HTTP 101 binary upgrade).
@@ -167,6 +168,7 @@ namespace sds {
     std::function<bool(feature_e)> feature_available;  ///< Step 3: global switch and backend availability.
     std::function<bool(std::string_view cert)> stream_active;  ///< Step 4: running stream of this certificate.
     rate_limiter_t *clipboard_rate = nullptr;  ///< Step 6: clipboard requests (both directions).
+    rate_limiter_t *metrics_rate = nullptr;  ///< Step 6: self-process metrics polling per active client.
     std::function<std::size_t(std::string_view cert)> open_uploads;  ///< Step 6: upload sessions of the client.
     std::size_t uploads_max = 2;  ///< Step 6: concurrent upload sessions per client.
     std::size_t clipboard_text_max = 1024 * 1024;  ///< Step 7: text body limit.

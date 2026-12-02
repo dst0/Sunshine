@@ -48,6 +48,7 @@ namespace sds {
     std::size_t clipboard_text_max = 1024 * 1024;  ///< `clipboard_text_max`.
     std::size_t clipboard_image_max = 16 * 1024 * 1024;  ///< `clipboard_image_max`.
     double clipboard_rate = 10;  ///< `clipboard_rate` per second.
+    double metrics_rate = 2.0;  ///< `metrics_rate` per second per paired active client.
     files::options_t files;  ///< File limits and folders.
     std::chrono::milliseconds poll_default = std::chrono::seconds {25};  ///< Long-poll timeout without `timeout` (DESIGN 4.5).
     std::chrono::milliseconds poll_max = std::chrono::seconds {30};  ///< Upper clamp of `timeout`; `timeout=0` never parks.
