@@ -2910,16 +2910,18 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
       socket.bind({boost::asio::ip::make_address("127.0.0.6"), 0}, ec);
       socket.connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
       connects += !ec;
-      // Reset instead of a normal close, so the loop never runs out of ports in TIME_WAIT.
+      // Reset instead of a normal close, so the loop never runs out of ports in TIME_WAIT, and
+      // let the server drop the socket before the next one: the loop's own source stays empty.
       socket.set_option(boost::asio::socket_base::linger(true, 0), ec);
       socket.close(ec);
+      std::this_thread::sleep_for(std::chrono::milliseconds {1});
     }
   }};
   std::this_thread::sleep_for(std::chrono::milliseconds {200});
 
   SimpleWeb::CaseInsensitiveMultimap auth_headers;
   auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
-  for (int round = 0; round < 3; ++round) {
+  for (int round = 0; round < 8; ++round) {
     SimpleWeb::Client<SimpleWeb::HTTPS> admin {std::format("127.0.0.1:{}", port), false};
     admin.config.timeout = 5;
     std::string status;
