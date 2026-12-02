@@ -12,6 +12,7 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -127,6 +128,7 @@ namespace nvhttp {
       serialize_gamestream_handlers(*this);
       on_connection_closed = [](const std::uint64_t connection_id) {
         forget_verified_client(connection_id);
+        forget_pairing_connection(connection_id);
       };
       on_request_header = [](const std::shared_ptr<Request> &request) {
         return http::validate_request_framing(request->raw_header, request->header, HTTPS_MAX_REQUEST_SIZE);
@@ -184,6 +186,9 @@ namespace nvhttp {
       // lifetime and its number of requests are capped (pairing needs one request per connection).
       http::connection_admission_t::install(*this, http::admission_limits_t {.pre_auth_requests = HTTP_MAX_REQUESTS_PER_CONNECTION}, false);
       serialize_gamestream_handlers(*this);
+      on_connection_closed = [](const std::uint64_t connection_id) {
+        forget_pairing_connection(connection_id);
+      };
       on_request_header = [](const std::shared_ptr<Request> &request) {
         if (const auto slot = std::static_pointer_cast<http::connection_slot_t>(request->connection_context()); slot && !slot->admit_request()) {
           return false;
@@ -849,17 +854,111 @@ namespace nvhttp {
     }
   }
 
+  namespace {
+    /**
+     * @brief Source a pairing session is charged to (grouped like connection admission).
+     *
+     * @param sess Pairing session.
+     * @return Source key.
+     */
+    std::string pairing_source(const pair_session_t &sess) {
+      return http::connection_source_key(sess.async_insert_pin.address);
+    }
+
+    /**
+     * @brief Whether a session still holds a parked response it could deliver.
+     *
+     * @param sess Pairing session.
+     * @return `true` while the parked HTTP or HTTPS response is set.
+     */
+    bool has_parked_response(const pair_session_t &sess) {
+      const auto &response = sess.async_insert_pin.response;
+      return (response.has_left() && response.left()) || (response.has_right() && response.right());
+    }
+
+    /**
+     * @brief Remove a session while the session mutex is held, answering its parked request.
+     *
+     * @param it Session to remove.
+     */
+    void replace_pair_session_unlocked(decltype(map_id_sess)::iterator it) {
+      pt::ptree tree;
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Pairing request replaced by a newer one");
+      write_pairing_response(it->second, tree);
+      complete_pairing(it->second, false);
+      map_id_sess.erase(it);
+    }
+
+    /**
+     * @brief Replace the oldest session among those of the given sources (mutex held), preferring sessions that still wait for a PIN.
+     *
+     * @param in_scope Which sources may lose a session.
+     * @return `true` when a session was removed.
+     */
+    bool replace_oldest_pair_session_unlocked(const std::function<bool(const std::string &)> &in_scope) {
+      auto victim = map_id_sess.end();
+      for (auto it = map_id_sess.begin(); it != map_id_sess.end(); ++it) {
+        if (!in_scope(pairing_source(it->second))) {
+          continue;
+        }
+        const auto rank = [](const pair_session_t &sess) {
+          return std::pair {sess.last_phase != PAIR_PHASE::NONE, sess.async_insert_pin.expires_at};
+        };
+        if (victim == map_id_sess.end() || rank(it->second) < rank(victim->second)) {
+          victim = it;
+        }
+      }
+      if (victim == map_id_sess.end()) {
+        return false;
+      }
+      replace_pair_session_unlocked(victim);
+      return true;
+    }
+  }  // namespace
+
   pair_session_insert_e insert_pair_session(pair_session_t sess, std::string &pairing_id) {
     std::scoped_lock lock {map_id_sess_mutex()};
     const auto now = std::chrono::steady_clock::now();
     expire_pair_sessions_unlocked(now);
     pairing_id.clear();
 
-    if (map_id_sess.contains(sess.client.uniqueID)) {
-      return pair_session_insert_e::ALREADY_EXISTS;
+    if (const auto existing = map_id_sess.find(sess.client.uniqueID); existing != map_id_sess.end()) {
+      // A session waiting for a PIN whose parked request can no longer be answered cannot be
+      // completed: the client's retry replaces it (sessions entered on stdin park nothing).
+      const auto &waiting = existing->second.async_insert_pin;
+      if (existing->second.last_phase != PAIR_PHASE::NONE || waiting.connection_id == 0 || has_parked_response(existing->second)) {
+        return pair_session_insert_e::ALREADY_EXISTS;
+      }
+      replace_pair_session_unlocked(existing);
     }
-    if (map_id_sess.size() >= MAX_PENDING_PAIRING_SESSIONS) {
-      return pair_session_insert_e::FULL;
+    // One source holds at most MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE sessions, and a full store
+    // makes room by replacing the oldest session of the source holding the most.
+    const auto source = pairing_source(sess);
+    std::map<std::string, std::size_t> per_source;
+    for (const auto &[id, existing_sess] : map_id_sess) {
+      ++per_source[pairing_source(existing_sess)];
+    }
+    while (per_source[source] >= MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE && replace_oldest_pair_session_unlocked([&source](const std::string &candidate) {
+             return candidate == source;
+           })) {
+      --per_source[source];
+    }
+    while (map_id_sess.size() >= MAX_PENDING_PAIRING_SESSIONS) {
+      std::size_t heaviest = 0;
+      for (const auto &[key, count] : per_source) {
+        heaviest = std::max(heaviest, count);
+      }
+      if (!replace_oldest_pair_session_unlocked([&per_source, heaviest](const std::string &candidate) {
+            return per_source[candidate] == heaviest;
+          })) {
+        return pair_session_insert_e::FULL;
+      }
+      per_source.clear();
+      for (const auto &[id, existing_sess] : map_id_sess) {
+        ++per_source[pairing_source(existing_sess)];
+      }
     }
 
     do {
@@ -872,6 +971,22 @@ namespace nvhttp {
     sess.async_insert_pin.expires_at = now + PAIRING_SESSION_TIMEOUT;
     map_id_sess.try_emplace(sess.client.uniqueID, std::move(sess));
     return pair_session_insert_e::ADDED;
+  }
+
+  void forget_pairing_connection(const std::uint64_t connection_id) {
+    if (connection_id == 0) {
+      return;
+    }
+    std::scoped_lock lock {map_id_sess_mutex()};
+    for (auto it = map_id_sess.begin(); it != map_id_sess.end();) {
+      auto &sess = it->second;
+      if (sess.last_phase == PAIR_PHASE::NONE && sess.async_insert_pin.connection_id == connection_id && has_parked_response(sess)) {
+        complete_pairing(sess, false);
+        it = map_id_sess.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   bool evict_abandoned_pair_session(const std::string &unique_id) {
@@ -1241,6 +1356,7 @@ namespace nvhttp {
       fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
       if (!pin_stdin) {
         fresh_sess.async_insert_pin.response = response;
+        fresh_sess.async_insert_pin.connection_id = request->connection_id();
       }
 
       BOOST_LOG(debug) << fresh_sess.client.cert;
@@ -1275,6 +1391,9 @@ namespace nvhttp {
     }
 
     if (!pin_stdin) {
+      // The response waits for the operator's PIN, possibly for longer than the transport's
+      // content timeout; it lives as long as the session (its connection closing drops it).
+      response->set_wait_limit(PAIRING_SESSION_TIMEOUT);
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
       system_tray::update_tray_require_pin();
 #endif

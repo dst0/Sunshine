@@ -58,6 +58,14 @@ namespace nvhttp {
   constexpr std::size_t MAX_PENDING_PAIRING_SESSIONS = 32;
 
   /**
+   * @brief Maximum number of pairing sessions one source (as grouped by http::connection_source_key()) may hold.
+   * @details A newer request from the same source replaces that source's oldest session, and a
+   *          full store replaces the oldest session of the source holding the most, so one host
+   *          cannot fill the operator's list or deny pairing to others.
+   */
+  constexpr std::size_t MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE = 4;
+
+  /**
    * @brief Number of hexadecimal characters in an operator approval identifier.
    */
   constexpr std::size_t PAIRING_ID_SIZE = 32;
@@ -214,6 +222,7 @@ namespace nvhttp {
       std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
       std::string address = {};  ///< Network address from which the pairing request originated.
+      std::uint64_t connection_id = 0;  ///< Connection carrying the parked response (0 when none).
       std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();  ///< Deadline for completing this pairing session.
     } async_insert_pin;  ///< Async insert pin.
 
@@ -239,7 +248,7 @@ namespace nvhttp {
   enum class pair_session_insert_e {
     ADDED,  ///< The session was inserted successfully.
     ALREADY_EXISTS,  ///< A session with the same client unique ID is already active.
-    FULL  ///< The bounded session store has reached its limit.
+    FULL  ///< The bounded session store has reached its limit (no longer returned: older sessions are replaced).
   };
 
   /**
@@ -291,6 +300,15 @@ namespace nvhttp {
    * @return `true` when an in-progress session was evicted.
    */
   bool evict_abandoned_pair_session(const std::string &unique_id);
+
+  /**
+   * @brief Drop pairing sessions still waiting for a PIN whose parked request was carried by a connection that closed.
+   * @details Their response can never be delivered, so they would only block a retry (409) and
+   *          clutter the operator's list until they expire.
+   *
+   * @param connection_id Closed connection.
+   */
+  void forget_pairing_connection(std::uint64_t connection_id);
 
   /**
    * @brief Remove pairing sessions whose completion deadline has passed.

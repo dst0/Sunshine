@@ -595,19 +595,39 @@ TEST_F(PairingHttpHandlerTest, PinReturnsFalseWhenClientDoesNotCompleteHandshake
   EXPECT_TRUE(get_pending_pairings().empty());
 }
 
-TEST_F(PairingHttpHandlerTest, DuplicateAndCapacityErrorsReturnImmediately) {
+TEST_F(PairingHttpHandlerTest, DuplicatesReturnImmediatelyAndAFullStoreMakesRoom) {
   std::string pairing_id;
   ASSERT_EQ(insert_pair_session(pending_session("duplicate", "Original", "192.0.2.10"), pairing_id), pair_session_insert_e::ADDED);
   EXPECT_NE(request(server_certificate_target("duplicate")).find("status_code=\"409\""), std::string::npos);
 
   expire_pair_sessions(std::chrono::steady_clock::time_point::max());
+  // Eight other hosts fill the store with their full shares.
   for (std::size_t index = 0; index < MAX_PENDING_PAIRING_SESSIONS; ++index) {
     ASSERT_EQ(
-      insert_pair_session(pending_session(std::format("full-{}", index), "Client", "192.0.2.10"), pairing_id),
+      insert_pair_session(pending_session(std::format("full-{}", index), "Client", std::format("192.0.2.{}", 10 + index / MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE)), pairing_id),
       pair_session_insert_e::ADDED
     );
   }
-  EXPECT_NE(request(server_certificate_target("overflow")).find("status_code=\"503\""), std::string::npos);
+  // A request from yet another host is still admitted: the oldest session makes room.
+  std::packaged_task<std::string()> request_task {[this]() {
+    return request(server_certificate_target("overflow"));
+  }};
+  auto response = request_task.get_future();
+  std::jthread request_thread {std::move(request_task)};
+  std::string overflow_id;
+  for (int attempt = 0; attempt < 300 && overflow_id.empty(); ++attempt) {
+    for (const auto &pending : get_pending_pairings()) {
+      if (pending.name == "TestClient") {
+        overflow_id = pending.id;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  ASSERT_FALSE(overflow_id.empty()) << "a full store must not refuse a new host";
+  const auto pending = get_pending_pairings();
+  EXPECT_EQ(pending.size(), MAX_PENDING_PAIRING_SESSIONS);
+  EXPECT_TRUE(cancel_pairing(overflow_id));
+  EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
 }
 
 TEST_F(PairingHttpHandlerTest, RetriedGetservercertReplacesAbandonedHandshake) {
@@ -756,22 +776,75 @@ TEST_F(PairingSessionRegistryTest, DuplicateUniqueIdIsRejectedWithoutReplacingOr
   EXPECT_EQ(pending.front().name, "Original");
 }
 
-TEST_F(PairingSessionRegistryTest, PendingSessionStorageIsBounded) {
+TEST_F(PairingSessionRegistryTest, PendingSessionStorageIsBoundedPerSource) {
+  // One host never holds more than its share: its newer requests replace its oldest ones.
+  std::vector<std::string> names;
   for (std::size_t index = 0; index < MAX_PENDING_PAIRING_SESSIONS; ++index) {
     std::string pairing_id;
-    ASSERT_EQ(
-      insert_pair_session(pending_session(std::format("client-{}", index), "Client", "192.0.2.10"), pairing_id),
-      pair_session_insert_e::ADDED
-    );
+    names.push_back(std::format("client-{}", index));
+    ASSERT_EQ(insert_pair_session(pending_session(names.back(), names.back(), "192.0.2.10"), pairing_id), pair_session_insert_e::ADDED);
     EXPECT_FALSE(pairing_id.empty());
   }
+  auto pending = get_pending_pairings();
+  ASSERT_EQ(pending.size(), MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE);
+  for (const auto &entry : pending) {
+    EXPECT_NE(std::find(names.end() - MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE, names.end(), entry.name), names.end()) << entry.name << " is not among the newest";
+  }
 
-  std::string overflow_pairing_id;
-  EXPECT_EQ(
-    insert_pair_session(pending_session("overflow", "Overflow", "192.0.2.20"), overflow_pairing_id),
-    pair_session_insert_e::FULL
-  );
-  EXPECT_EQ(get_pending_pairings().size(), MAX_PENDING_PAIRING_SESSIONS);
+  // Addresses in one IPv6 /64 are one host, like for connections.
+  for (int index = 0; index < 8; ++index) {
+    std::string pairing_id;
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("v6-{}", index), "v6", std::format("2001:db8:1:2::{}", index + 1)), pairing_id), pair_session_insert_e::ADDED);
+  }
+  pending = get_pending_pairings();
+  EXPECT_EQ(std::ranges::count_if(pending, [](const auto &entry) {
+              return entry.name == "v6";
+            }),
+            static_cast<std::ptrdiff_t>(MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE));
+
+  std::string other_id;
+  EXPECT_EQ(insert_pair_session(pending_session("other", "Other", "192.0.2.20"), other_id), pair_session_insert_e::ADDED);
+  EXPECT_EQ(get_pending_pairings().size(), 2 * MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE + 1);
+}
+
+TEST_F(PairingSessionRegistryTest, AFullStoreReplacesTheOldestSessionOfTheHeaviestSource) {
+  constexpr std::size_t light_hosts = 2;
+  constexpr std::size_t light_sessions = 2;
+  const std::size_t heavy_hosts = (MAX_PENDING_PAIRING_SESSIONS - light_hosts * light_sessions) / MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE;
+  ASSERT_EQ(light_hosts * light_sessions + heavy_hosts * MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE, MAX_PENDING_PAIRING_SESSIONS);
+  std::string pairing_id;
+  // The light hosts' sessions are the oldest.
+  for (std::size_t host = 0; host < light_hosts; ++host) {
+    for (std::size_t index = 0; index < light_sessions; ++index) {
+      const auto name = std::format("light-{}-{}", host, index);
+      ASSERT_EQ(insert_pair_session(pending_session(name, name, std::format("192.0.2.{}", 100 + host)), pairing_id), pair_session_insert_e::ADDED);
+      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+  }
+  for (std::size_t host = 0; host < heavy_hosts; ++host) {
+    for (std::size_t index = 0; index < MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE; ++index) {
+      const auto name = std::format("heavy-{}-{}", host, index);
+      ASSERT_EQ(insert_pair_session(pending_session(name, name, std::format("192.0.2.{}", 1 + host)), pairing_id), pair_session_insert_e::ADDED);
+      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+  }
+  ASSERT_EQ(get_pending_pairings().size(), MAX_PENDING_PAIRING_SESSIONS);
+
+  ASSERT_EQ(insert_pair_session(pending_session("newcomer", "newcomer", "198.51.100.1"), pairing_id), pair_session_insert_e::ADDED) << "a full store makes room instead of refusing";
+  const auto pending = get_pending_pairings();
+  EXPECT_EQ(pending.size(), MAX_PENDING_PAIRING_SESSIONS);
+  const auto has = [&pending](const std::string_view name) {
+    return std::ranges::any_of(pending, [name](const auto &entry) {
+      return entry.name == name;
+    });
+  };
+  EXPECT_TRUE(has("newcomer"));
+  EXPECT_FALSE(has("heavy-0-0")) << "the oldest session of a heaviest source makes room";
+  for (std::size_t host = 0; host < light_hosts; ++host) {
+    for (std::size_t index = 0; index < light_sessions; ++index) {
+      EXPECT_TRUE(has(std::format("light-{}-{}", host, index))) << "lighter hosts keep their (older) sessions";
+    }
+  }
 }
 
 TEST_F(PairingSessionRegistryTest, ExpiredApprovalCannotConsumeLaterSession) {
@@ -1063,4 +1136,126 @@ TEST_F(PairingMultiAddressAttackTest, PendingPairingSurvivesAMultiAddressKeepAli
   EXPECT_GT(holders.connections.load(), 40u) << "holders were displaced and reconnected";
   EXPECT_LE(holders.most_responses.load(), nvhttp::HTTP_MAX_REQUESTS_PER_CONNECTION);
   EXPECT_LT(holders.longest_ms.load(), 2500) << "no unauthenticated connection outlives the lifetime cap by much";
+}
+
+namespace {
+  /**
+   * @brief Production plain HTTP server whose content timeout is far shorter than PIN entry.
+   */
+  class PairingShortContentTimeoutTest: public PairingConnectionAttackTest {
+  protected:
+    void configure_server() override {
+      server_->config.timeout_content = 1;
+    }
+  };
+
+  /**
+   * @brief Wait until a pending pairing with the given device name shows up.
+   *
+   * @param count Number of such pairings to wait for.
+   * @return Their operator-facing ids (fewer on timeout).
+   */
+  std::vector<std::string> wait_for_test_client_pairings(const std::size_t count = 1) {
+    std::vector<std::string> ids;
+    for (int attempt = 0; attempt < 300; ++attempt) {
+      ids.clear();
+      for (const auto &pending : get_pending_pairings()) {
+        if (pending.name == "TestClient") {
+          ids.push_back(pending.id);
+        }
+      }
+      if (ids.size() >= count) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    }
+    return ids;
+  }
+
+  /**
+   * @brief Answer every pending pairing so no client thread is left waiting.
+   */
+  void cancel_all_pairings() {
+    for (const auto &pending : get_pending_pairings()) {
+      cancel_pairing(pending.id);
+    }
+  }
+}  // namespace
+
+TEST_F(PairingConnectionAttackTest, ADeadPairingRequestIsDroppedAndItsRetryAdmitted) {
+  {
+    // The client asks for the certificate and goes away before the PIN is entered.
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::socket socket {io};
+    socket.connect({boost::asio::ip::make_address("127.0.0.1"), port_.load()});
+    boost::asio::write(socket, boost::asio::buffer(std::format("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", server_certificate_target("gone"))));
+    ASSERT_EQ(wait_for_test_client_pairings().size(), 1u);
+  }
+  // Its parked response can never be delivered: it leaves the operator's list at once...
+  for (int attempt = 0; attempt < 200 && !get_pending_pairings().empty(); ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  EXPECT_TRUE(get_pending_pairings().empty()) << "a pairing request whose connection closed must be dropped";
+
+  // ...and the client's retry is admitted instead of being refused with 409 for minutes.
+  auto retry = std::async(std::launch::async, [this]() {
+    return request(server_certificate_target("gone"));
+  });
+  const auto ids = wait_for_test_client_pairings();
+  cancel_all_pairings();
+  ASSERT_EQ(retry.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  const auto body = retry.get();
+  EXPECT_EQ(ids.size(), 1u) << body;
+  EXPECT_NE(body.find("cancelled by operator"), std::string::npos) << body;
+}
+
+TEST_F(PairingConnectionAttackTest, ANewerRequestFromTheSameHostReplacesItsOldestAndAnswersIt) {
+  std::vector<std::future<std::string>> responses;
+  for (std::size_t index = 0; index <= MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE; ++index) {
+    responses.push_back(std::async(std::launch::async, [this, index]() {
+      return request(server_certificate_target(std::format("same-host-{}", index)));
+    }));
+    ASSERT_EQ(wait_for_test_client_pairings(std::min(index + 1, MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE)).size(), std::min(index + 1, MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE));
+    std::this_thread::sleep_for(std::chrono::milliseconds {20});
+  }
+  ASSERT_EQ(responses.front().wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  const auto replaced = responses.front().get();
+  EXPECT_NE(replaced.find("status_code=\"503\""), std::string::npos) << replaced;
+  EXPECT_NE(replaced.find("replaced by a newer one"), std::string::npos) << replaced;
+  EXPECT_EQ(get_pending_pairings().size(), MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE);
+  cancel_all_pairings();
+  for (auto it = responses.begin() + 1; it != responses.end(); ++it) {
+    EXPECT_NE(it->get().find("cancelled by operator"), std::string::npos);
+  }
+}
+
+TEST_F(PairingConnectionAttackTest, AParkedPairingRequestSurvivesAFloodFromItsOwnSource) {
+  // The pairing request waits for the PIN; every loopback alias counts as the same source.
+  auto response = std::async(std::launch::async, [this]() {
+    return request(server_certificate_target("flooded"));
+  });
+  ASSERT_EQ(wait_for_test_client_pairings().size(), 1u);
+  {
+    keep_alive_holders_t holders {port_, alias_holders(4), std::chrono::milliseconds {20}};
+    std::this_thread::sleep_for(std::chrono::milliseconds {1500});
+    EXPECT_GT(holders.connections.load(), 16u) << "the flood displaced its own idle sockets";
+  }
+  EXPECT_EQ(response.wait_for(std::chrono::milliseconds {0}), std::future_status::timeout) << "the parked request must not be evicted";
+  cancel_all_pairings();
+  ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+}
+
+TEST_F(PairingShortContentTimeoutTest, AParkedPairingRequestOutlivesTheContentTimeout) {
+  auto response = std::async(std::launch::async, [this]() {
+    return request(server_certificate_target("slow-pin"));
+  });
+  ASSERT_EQ(wait_for_test_client_pairings().size(), 1u);
+  // Entering the PIN takes longer than the 1 s content timeout.
+  std::this_thread::sleep_for(std::chrono::milliseconds {2500});
+  EXPECT_EQ(response.wait_for(std::chrono::milliseconds {0}), std::future_status::timeout) << "the parked response must outlive the content timeout";
+  EXPECT_EQ(wait_for_test_client_pairings().size(), 1u);
+  cancel_all_pairings();
+  ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
 }
