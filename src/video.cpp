@@ -3376,6 +3376,8 @@ namespace video {
     }
   }
 
+  static_assert(platf::cursor_shape_t::max_dim == sds::lossless::MAX_CURSOR_DIM, "cursor sources must never report a sprite the SDCU packet rejects");
+
   /**
    * @brief Dedicated CPU-accessible BGRA capture loop for SDLL v1 lossless video mode.
    */
