@@ -895,11 +895,14 @@ TEST(LosslessCodec, FrameAnalysisMustMatchTheFrameBeforeItDrivesAnEncode) {
   EXPECT_FALSE(sds::lossless::validate_frame_analysis(a, 0, h));
   EXPECT_FALSE(sds::lossless::validate_frame_analysis(a, sds::lossless::MAX_FRAME_DIM + 1, h));
 
-  // A tampered analysis must not move the reference either: the real delta still decodes.
+  // A tampered analysis must not move the reference either: the commit is refused and the
+  // real delta still decodes.
   {
     auto bad = a;
     bad.dirty_tiles = {99u};
-    enc.commit_analyzed(f1.data(), stride, bad, sds::lossless::hash_algo_e::crc32c);
+    EXPECT_FALSE(enc.commit_analyzed(f1.data(), stride, bad, sds::lossless::hash_algo_e::crc32c));
+    EXPECT_FALSE(enc.commit_analyzed(nullptr, stride, a, sds::lossless::hash_algo_e::crc32c));
+    EXPECT_FALSE(enc.commit_analyzed(f1.data(), stride - 1, a, sds::lossless::hash_algo_e::crc32c));
   }
   ASSERT_TRUE(enc.analyze_frame(f2.data(), stride, w, h, false, a));
   ASSERT_TRUE(enc.encode_analyzed(f2.data(), stride, a, 2, 0, sds::lossless::hash_algo_e::crc32c, pkt));
@@ -909,6 +912,101 @@ TEST(LosslessCodec, FrameAnalysisMustMatchTheFrameBeforeItDrivesAnEncode) {
   ASSERT_TRUE(key_enc.encode_frame(f1.data(), stride, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key_pkt));
   sds::lossless::decode_stats_t stats {};
   ASSERT_TRUE(dec.decode_frame(key_pkt.data(), key_pkt.size(), true, nullptr, &stats));
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
+  EXPECT_TRUE(stats.hash_matched);
+}
+
+namespace {
+  /**
+   * @brief Stand-in for the GPU backend of the hybrid encoder: a CPU encoder that can be told to fail.
+   */
+  class failing_large_backend_t final: public sds::lossless::encoder_backend_t {
+  public:
+    std::string name() const override {
+      return "fake-large";
+    }
+
+    bool is_gpu() const override {
+      return true;
+    }
+
+    void reset() override {
+      ++resets;
+      inner_.reset();
+    }
+
+    bool load_reference(const std::uint8_t *bgra, int stride, int width, int height) override {
+      ++loads;
+      return inner_.load_reference(bgra, stride, width, height);
+    }
+
+    bool encode_frame(
+      const std::uint8_t *bgra,
+      int stride,
+      int width,
+      int height,
+      std::uint64_t frame_id,
+      std::uint64_t capture_ts_us,
+      sds::lossless::hash_algo_e hash_algo,
+      bool force_keyframe,
+      std::vector<std::uint8_t> &out_packet,
+      sds::lossless::encode_stats_t *out_stats
+    ) override {
+      ++encodes;
+      if (fail_next) {
+        fail_next = false;
+        out_packet.assign(16, 0xEEu);  // a failing backend may leave garbage behind
+        return false;
+      }
+      return inner_.encode_frame(bgra, stride, width, height, frame_id, capture_ts_us, hash_algo, force_keyframe, out_packet, out_stats);
+    }
+
+    int encodes = 0;  ///< encode_frame calls.
+    int resets = 0;  ///< reset calls.
+    int loads = 0;  ///< load_reference calls.
+    bool fail_next = false;  ///< Fail the next encode.
+
+  private:
+    sds::lossless::cpu_encoder_t inner_ {1};  ///< Real encoder producing valid packets.
+  };
+}  // namespace
+
+TEST(LosslessGpuEncoder, AFailedLargeFrameDropsBothReferencesAndRestartsWithAKeyframe) {
+  const int w = 96;
+  const int h = 64;
+  const int stride = w * 4;
+  const auto f1 = make_pattern_bgra(w, h, 11);
+  const auto f2 = make_pattern_bgra(w, h, 12);
+  const auto f3 = make_pattern_bgra(w, h, 13);
+
+  auto owned = std::make_unique<failing_large_backend_t>();
+  auto *large = owned.get();
+  // Threshold 0: every damaged frame goes to the large backend.
+  auto hybrid = sds::lossless::make_hybrid_encoder_backend(std::move(owned), 0);
+  sds::lossless::cpu_decoder_t dec(1);
+  std::vector<std::uint8_t> pkt;
+  sds::lossless::frame_header_t hdr {};
+  sds::lossless::decode_stats_t stats {};
+
+  ASSERT_TRUE(hybrid->encode_frame(f1.data(), stride, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, pkt, nullptr));
+  EXPECT_EQ(large->encodes, 1);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
+
+  large->fail_next = true;
+  const int resets_before = large->resets;
+  EXPECT_FALSE(hybrid->encode_frame(f2.data(), stride, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, false, pkt, nullptr));
+  EXPECT_TRUE(pkt.empty()) << "a failed frame leaves no packet behind";
+  EXPECT_GT(large->resets, resets_before) << "the large backend's reference is dropped too";
+
+  // Not forced, yet a keyframe: neither backend has a reference any more.
+  ASSERT_TRUE(hybrid->encode_frame(f3.data(), stride, w, h, 3, 0, sds::lossless::hash_algo_e::crc32c, false, pkt, nullptr));
+  ASSERT_TRUE(sds::lossless::parse_frame_header(pkt.data(), pkt.size(), hdr));
+  EXPECT_NE(hdr.flags & sds::lossless::FLAG_KEYFRAME, 0u);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
+  EXPECT_TRUE(stats.hash_matched);
+
+  // And the pair stays in step afterwards.
+  ASSERT_TRUE(hybrid->encode_frame(f1.data(), stride, w, h, 4, 0, sds::lossless::hash_algo_e::crc32c, false, pkt, nullptr));
   ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
   EXPECT_TRUE(stats.hash_matched);
 }

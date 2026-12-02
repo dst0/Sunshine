@@ -159,13 +159,28 @@ namespace sds::lossless {
             }
           }
           if (can_run_large) {
+            // The CPU reference must follow every frame the large backend encodes; if either
+            // step fails, both references are dropped and the frame fails (the stream then
+            // forces a keyframe), so the backends never encode against different references.
             if (!large_->encode_frame(
-                  bgra, stride, width, height, frame_id, capture_ts_us, hash_algo, analysis_.is_keyframe, out_packet, out_stats)) {
+                  bgra,
+                  stride,
+                  width,
+                  height,
+                  frame_id,
+                  capture_ts_us,
+                  hash_algo,
+                  analysis_.is_keyframe,
+                  out_packet,
+                  out_stats
+                ) ||
+                !cpu_.commit_analyzed(bgra, stride, analysis_, hash_algo)) {
               large_ref_valid_ = false;
               cpu_.reset();
+              large_->reset();
+              out_packet.clear();
               return false;
             }
-            cpu_.commit_analyzed(bgra, stride, analysis_, hash_algo);
             large_ref_valid_ = true;
             return true;
           }
@@ -281,8 +296,10 @@ namespace sds::lossless {
   ) {
     session_epoch_.fetch_add(1, std::memory_order_acq_rel);
     const std::string normalized_pref = encoder_pref.empty() ? std::string {"auto"} : std::move(encoder_pref);
+    bool cert_changed = false;
     {
       std::lock_guard lock {config_mutex_};
+      cert_changed = session_cert_ != client_cert;
       session_cert_ = std::move(client_cert);
       if (encoder_ && encoder_pref_ == normalized_pref) {
         encoder_->reset();
@@ -290,6 +307,28 @@ namespace sds::lossless {
         encoder_pref_ = normalized_pref;
         encoder_.reset();
       }
+    }
+    if (cert_changed) {
+      // Another client takes the session over. The previous client's stream and frames go now:
+      // the new client never receives the previous client's last frame, and the previous
+      // stream can no longer change this session's settings (the epoch bump above also keeps
+      // a frame being encoded for it from becoming the last frame).
+      {
+        std::lock_guard lock {stream_mutex_};
+        close_raw_stream_locked();
+      }
+      frame_ref_t old_pending;
+      frame_ref_t old_last;
+      {
+        std::lock_guard lock {slot_mutex_};
+        has_pending_ = false;
+        resend_last_ = false;
+        ack_pacing_enabled_ = false;
+        unacked_frame_ids_.clear();
+        std::swap(old_pending, pending_frame_);
+        std::swap(old_last, last_frame_);
+      }
+      slot_cv_.notify_all();
     }
     hash_algo_.store(static_cast<std::uint8_t>(hash_algo), std::memory_order_release);
     force_keyframe_.store(true, std::memory_order_release);

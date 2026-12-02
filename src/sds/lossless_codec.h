@@ -320,7 +320,16 @@ namespace sds::lossless {
       encode_stats_t *out_stats = nullptr
     );
 
-    void commit_analyzed(
+    /**
+     * @brief Make an analyzed frame the reference without encoding it (another backend encoded it).
+     *
+     * @param bgra Frame pixels.
+     * @param stride Row stride in bytes.
+     * @param a Analysis of this frame from `analyze_frame`.
+     * @param hash_algo Frame hash algorithm (keeps the incremental CRC state current).
+     * @return `false` when the analysis does not fit the frame; the reference is then unchanged.
+     */
+    bool commit_analyzed(
       const std::uint8_t *bgra,
       int stride,
       const frame_analysis_t &a,

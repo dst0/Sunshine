@@ -1760,18 +1760,19 @@ namespace sds::lossless {
     return true;
   }
 
-  void cpu_encoder_t::commit_analyzed(
+  bool cpu_encoder_t::commit_analyzed(
     const std::uint8_t *bgra,
     int stride,
     const frame_analysis_t &a,
     hash_algo_e hash_algo
   ) {
     if (!bgra || stride < width_ * 4 || !validate_frame_analysis(a, width_, height_) || (!a.is_keyframe && !has_prev_)) {
-      return;
+      return false;
     }
     std::array<std::uint8_t, 32> dummy_hash {};
     update_row_crcs_and_hash(bgra, stride, a, hash_algo, dummy_hash);
     commit_reference(bgra, stride, a);
+    return true;
   }
 
   bool cpu_encoder_t::encode_frame(
