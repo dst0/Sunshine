@@ -234,6 +234,21 @@ namespace sds::lossless {
 
   bool validate_copy_rect(const copy_rect_t &r, int width, int height);
 
+  /**
+   * @brief Check that a frame analysis can safely drive an encode or reference commit.
+   *
+   * The encoder indexes its tile slots and reference rows with the analysis contents, so the
+   * analysis must match the frame size: tile indices strictly ascending and inside the tile
+   * grid, at most `MAX_COPY_RECTS` copy rects each inside the frame, and a keyframe with every
+   * tile dirty and no copy rect.
+   *
+   * @param a Analysis to check.
+   * @param width Frame width in pixels.
+   * @param height Frame height in pixels.
+   * @return `true` when the analysis is valid for a `width` x `height` frame.
+   */
+  bool validate_frame_analysis(const frame_analysis_t &a, int width, int height);
+
   void apply_copy_rects_bgra(
     const std::uint8_t *prev_bgra,
     int prev_stride,
