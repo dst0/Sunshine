@@ -308,6 +308,24 @@ TEST_F(LoginLimiterTest, AttemptsAreReservedOneAtATimePerSourceAndCountAsFailure
   EXPECT_EQ(global.try_begin("198.51.100.4", t0, remaining, generation), started);
 }
 
+TEST_F(LoginLimiterTest, AttemptsDuringALockoutAreCountedAndRenewIt) {
+  fail("192.0.2.1", 5, t0);
+  ASSERT_EQ(limiter.locked_for("192.0.2.1", t0), 15min);
+  // Credentials presented while locked out are counted: five of them renew the lockout.
+  for (int i = 0; i < 4; ++i) {
+    limiter.record_locked_attempt("192.0.2.1", t0 + 10min);
+  }
+  EXPECT_EQ(limiter.locked_for("192.0.2.1", t0 + 10min), 5min);
+  limiter.record_locked_attempt("192.0.2.1", t0 + 10min);
+  EXPECT_EQ(limiter.locked_for("192.0.2.1", t0 + 10min), 15min);
+  EXPECT_FALSE(limiter.locked_for("192.0.2.2", t0 + 10min));
+  // They do not count against the global ceiling (no password is evaluated).
+  for (int i = 0; i < 100; ++i) {
+    limiter.record_locked_attempt("192.0.2.1", t0 + 11min);
+  }
+  EXPECT_FALSE(limiter.locked_for("203.0.113.1", t0 + 11min));
+}
+
 TEST_F(LoginLimiterTest, SuccessCanKeepASharedSourcesFailureHistory) {
   fail("127.0.0.1", 4, t0);
   limiter.record_success("127.0.0.1", false);
@@ -359,6 +377,10 @@ protected:
 
   static webui_auth::result_t attempt(const std::string &header, const std::string_view address = "192.0.2.10") {
     return webui_auth::authenticate(header, boost::asio::ip::make_address(address));
+  }
+
+  static webui_auth::result_t attempt_with_session(const std::string &header, const std::string_view token, const std::string_view address = "192.0.2.10") {
+    return webui_auth::authenticate(header, boost::asio::ip::make_address(address), token);
   }
 
   std::filesystem::path file;  ///< Temporary credentials file.
@@ -494,23 +516,87 @@ TEST_F(WebUiAuthenticateTest, LoopbackLoginsKeepTheSharedFailureHistory) {
   EXPECT_EQ(attempt(basic("admin:let me in"), "192.0.2.20").outcome, webui_auth::outcome_e::authenticated);
 }
 
-TEST_F(WebUiAuthenticateTest, VerifiedSessionsSurviveALockoutThatStillStopsGuesses) {
+TEST_F(WebUiAuthenticateTest, ALockoutIgnoresTheVerificationCache) {
   for (const auto *source : {"127.0.0.1", "192.0.2.10"}) {
     webui_auth::reset_limiter_for_testing();
     webui_auth::clear_verification_cache();
-    // The admin is logged in (verified header cached) when someone on the same source guesses.
+    // The admin's header is cached when someone on the same source locks it out.
     ASSERT_EQ(attempt(basic("admin:let me in"), source).outcome, webui_auth::outcome_e::authenticated);
     for (int i = 0; i < 5; ++i) {
-      EXPECT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::rejected);
+      ASSERT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::rejected);
     }
     const auto evaluations = webui_auth::password_evaluations_for_testing();
-    EXPECT_EQ(attempt(basic("admin:let me in"), source).outcome, webui_auth::outcome_e::authenticated) << source << ": the admin's verified session keeps working";
-    // Anything not verified before is still a guess and waits out the lockout unevaluated, even
-    // the right password under another spelling of the username.
-    EXPECT_EQ(attempt(basic("ADMIN:let me in"), source).outcome, webui_auth::outcome_e::locked_out) << source;
-    EXPECT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::locked_out) << source;
+    // Testing candidate passwords against the cached header would bypass PBKDF2 and the
+    // ceilings: during the lockout no header passes on its own, cached or not.
+    for (const auto *candidate : {"admin:let me in", "ADMIN:let me in", "admin:guess"}) {
+      EXPECT_EQ(attempt(basic(candidate), source).outcome, webui_auth::outcome_e::locked_out) << source << ' ' << candidate;
+    }
     EXPECT_EQ(webui_auth::password_evaluations_for_testing(), evaluations) << source;
   }
+}
+
+TEST_F(WebUiAuthenticateTest, OnlyTheAdminsSessionTokenPassesALockout) {
+  for (const auto *source : {"127.0.0.1", "192.0.2.10"}) {
+    webui_auth::reset_limiter_for_testing();
+    webui_auth::clear_verification_cache();
+    const auto login = attempt(basic("admin:let me in"), source);
+    ASSERT_EQ(login.outcome, webui_auth::outcome_e::authenticated);
+    ASSERT_EQ(login.session_token.size(), 64u) << "a successful login issues a session token";
+    const auto &token = login.session_token;
+    EXPECT_TRUE(attempt_with_session(basic("admin:let me in"), token, source).session_token.empty()) << "a valid token is not reissued";
+
+    for (int i = 0; i < 5; ++i) {
+      ASSERT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::rejected);
+    }
+    const auto evaluations = webui_auth::password_evaluations_for_testing();
+    // The logged-in admin keeps working with its token...
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_EQ(attempt_with_session(basic("admin:let me in"), token, source).outcome, webui_auth::outcome_e::authenticated) << source;
+    }
+    // ...which is bound to the header it was issued for, and cannot be guessed.
+    EXPECT_EQ(attempt_with_session(basic("ADMIN:let me in"), token, source).outcome, webui_auth::outcome_e::locked_out) << source;
+    EXPECT_EQ(attempt_with_session(basic("admin:guess"), token, source).outcome, webui_auth::outcome_e::locked_out) << source;
+    EXPECT_EQ(attempt_with_session(basic("admin:let me in"), std::string(64, 'a'), source).outcome, webui_auth::outcome_e::locked_out) << source;
+    EXPECT_EQ(webui_auth::password_evaluations_for_testing(), evaluations) << source;
+  }
+}
+
+TEST_F(WebUiAuthenticateTest, SessionTokensEndWithLogoutAndCredentialChanges) {
+  const auto login = attempt(basic("admin:let me in"));
+  ASSERT_FALSE(login.session_token.empty());
+  ASSERT_EQ(attempt_with_session(basic("admin:let me in"), login.session_token).outcome, webui_auth::outcome_e::authenticated);
+  ASSERT_EQ(attempt(basic("admin:guess"), "192.0.2.10").outcome, webui_auth::outcome_e::rejected);
+
+  // Logout revokes the token.
+  EXPECT_EQ(attempt_with_session(basic("sunshine-logout:x"), login.session_token).outcome, webui_auth::outcome_e::rejected);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(attempt(basic("admin:guess")).outcome, webui_auth::outcome_e::rejected);
+  }
+  EXPECT_EQ(attempt_with_session(basic("admin:let me in"), login.session_token).outcome, webui_auth::outcome_e::locked_out);
+
+  // A password change invalidates tokens issued for the old credentials.
+  webui_auth::reset_limiter_for_testing();
+  const auto second = attempt(basic("admin:let me in"));
+  ASSERT_FALSE(second.session_token.empty());
+  config::sunshine.password = webui_auth::hash_password("new password");
+  EXPECT_EQ(attempt_with_session(basic("admin:let me in"), second.session_token).outcome, webui_auth::outcome_e::rejected);
+}
+
+TEST(WebUiSessionCookieTest, IsHttpOnlyStrictAndParsedBack) {
+  const std::string token(64, 'b');
+  const auto header = webui_auth::session_cookie_header(token);
+  EXPECT_TRUE(header.starts_with("sds_session=" + token + ";"));
+  for (const auto *attribute : {"; HttpOnly", "; Secure", "; SameSite=Strict", "; Path=/", "; Max-Age=3600"}) {
+    EXPECT_NE(header.find(attribute), std::string::npos) << attribute;
+  }
+
+  EXPECT_EQ(webui_auth::session_token_from_cookie("sds_session=" + token), token);
+  EXPECT_EQ(webui_auth::session_token_from_cookie("theme=dark; sds_session=" + token + "; lang=en"), token);
+  EXPECT_FALSE(webui_auth::session_token_from_cookie("theme=dark"));
+  EXPECT_FALSE(webui_auth::session_token_from_cookie("sds_session=short"));
+  EXPECT_FALSE(webui_auth::session_token_from_cookie("sds_session=" + std::string(64, 'z')));
+  EXPECT_FALSE(webui_auth::session_token_from_cookie("xsds_session=" + token));
+  EXPECT_FALSE(webui_auth::session_token_from_cookie(""));
 }
 
 TEST_F(WebUiAuthenticateTest, LogoutCredentialsAreNotCountedAsGuesses) {

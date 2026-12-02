@@ -701,8 +701,18 @@ namespace confighttp {
       authorization = auth->second;
     }
 
-    switch (const auto result = webui_auth::authenticate(authorization, remote); result.outcome) {
+    std::optional<std::string> session_token;
+    for (auto [cookie, end] = request->header.equal_range("cookie"); cookie != end && !session_token; ++cookie) {
+      session_token = webui_auth::session_token_from_cookie(cookie->second);
+    }
+
+    switch (const auto result = webui_auth::authenticate(authorization, remote, session_token ? std::optional<std::string_view> {*session_token} : std::nullopt); result.outcome) {
       case webui_auth::outcome_e::authenticated:
+        if (!result.session_token.empty()) {
+          // An unguessable session cookie lets this login keep working while another user on
+          // the same source is locked out.
+          response->add_header("Set-Cookie", webui_auth::session_cookie_header(result.session_token));
+        }
         if (auto slot = std::static_pointer_cast<http::connection_slot_t>(request->connection_context())) {
           // A full authenticated budget keeps the connection in the pre-auth pool; the request still proceeds.
           slot->promote();

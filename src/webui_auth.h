@@ -72,6 +72,21 @@ namespace webui_auth {
   constexpr std::size_t VERIFICATION_CACHE_SIZE = 64;
 
   /**
+   * @brief Name of the session cookie issued after a successful login.
+   */
+  constexpr std::string_view SESSION_COOKIE = "sds_session";
+
+  /**
+   * @brief Idle lifetime of a session token (renewed each time it is accepted).
+   */
+  constexpr auto SESSION_IDLE_TTL = std::chrono::hours {1};
+
+  /**
+   * @brief Maximum number of live session tokens (the oldest are dropped).
+   */
+  constexpr std::size_t SESSION_STORE_SIZE = 64;
+
+  /**
    * @brief Result of checking a password against a stored hash.
    */
   enum class password_match_e {
@@ -187,6 +202,16 @@ namespace webui_auth {
      * @param now Current time.
      */
     void record_failure(const std::string &source, clock::time_point now);
+
+    /**
+     * @brief Count a credential presented while the source is locked out.
+     * @details Counted against the source only (it renews the source's lockout window), not
+     *          against the global ceiling, so it cannot lock out other sources.
+     *
+     * @param source Source key.
+     * @param now Current time.
+     */
+    void record_locked_attempt(const std::string &source, clock::time_point now);
 
     /**
      * @brief Forget the failures of a source after a successful login.
@@ -321,20 +346,41 @@ namespace webui_auth {
   struct result_t {
     outcome_e outcome;  ///< What happened.
     std::chrono::seconds retry_after {0};  ///< Remaining lockout when `outcome` is `locked_out`.
+    std::string session_token {};  ///< New session token to hand to the client in a cookie (empty when none).
   };
 
   /**
    * @brief Authenticate a Web UI request against the configured credentials.
-   * @details Accepts a recently verified Authorization header (cached) even while its source
-   *          is locked out, applies the login limiter before evaluating any password, records
-   *          failures, and transparently upgrades legacy password hashes in the credentials file
-   *          after a successful login.
+   * @details While a source is locked out, only a session token issued by an earlier
+   *          successful login of this same Authorization header is accepted (an unguessable
+   *          credential, so the lockout cannot be bypassed by probing); every other attempt is
+   *          refused unevaluated and counted. Otherwise reuses cached successful verifications,
+   *          applies the login limiter before evaluating any password, records failures, issues
+   *          a session token after a successful login and transparently upgrades legacy password
+   *          hashes.
    *
    * @param authorization Authorization header value, if present.
    * @param remote Remote address of the request.
+   * @param session_token Value of the session cookie, if present.
    * @return Authentication result.
    */
-  result_t authenticate(std::optional<std::string_view> authorization, const boost::asio::ip::address &remote);
+  result_t authenticate(std::optional<std::string_view> authorization, const boost::asio::ip::address &remote, std::optional<std::string_view> session_token = std::nullopt);
+
+  /**
+   * @brief `Set-Cookie` value carrying a session token (HttpOnly, Secure, SameSite=Strict).
+   *
+   * @param token Token from result_t::session_token.
+   * @return Header value.
+   */
+  std::string session_cookie_header(std::string_view token);
+
+  /**
+   * @brief Extract the session token from a `Cookie` header value.
+   *
+   * @param cookie_header `Cookie` header value.
+   * @return Token, or no value when the cookie is absent or malformed.
+   */
+  std::optional<std::string> session_token_from_cookie(std::string_view cookie_header);
 
   /**
    * @brief Drop all cached successful verifications (call after the credentials change).

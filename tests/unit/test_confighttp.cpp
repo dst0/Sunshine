@@ -876,6 +876,30 @@ TEST_F(ConfigHttpTest, AuthenticateAcceptsValidCredentials) {
   ASSERT_EQ(body, "authenticated");
 }
 
+// Test: a successful login sets an HttpOnly, Secure, SameSite=Strict session cookie, once
+TEST_F(ConfigHttpTest, AuthenticateSetsAStrictSessionCookie) {
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  const auto response = client->request("GET", "/auth-test", "", headers);
+  ASSERT_EQ(response->status_code, "200 OK");
+  const auto set_cookie = response->header.find("Set-Cookie");
+  ASSERT_NE(set_cookie, response->header.end());
+  EXPECT_TRUE(set_cookie->second.starts_with("sds_session="));
+  for (const auto *attribute : {"; HttpOnly", "; Secure", "; SameSite=Strict"}) {
+    EXPECT_NE(set_cookie->second.find(attribute), std::string::npos) << attribute;
+  }
+
+  headers.emplace("Cookie", set_cookie->second.substr(0, set_cookie->second.find(';')));
+  const auto again = client->request("GET", "/auth-test", "", headers);
+  ASSERT_EQ(again->status_code, "200 OK");
+  EXPECT_EQ(again->header.find("Set-Cookie"), again->header.end()) << "a valid session is not reissued";
+
+  SimpleWeb::CaseInsensitiveMultimap wrong;
+  wrong.emplace("Authorization", create_auth_header("testuser", "wrongpass"));
+  const auto rejected = client->request("GET", "/auth-test", "", wrong);
+  EXPECT_EQ(rejected->header.find("Set-Cookie"), rejected->header.end());
+}
+
 // Test: confighttp::authenticate() rejects invalid password
 TEST_F(ConfigHttpTest, AuthenticateRejectsInvalidPassword) {
   SimpleWeb::CaseInsensitiveMultimap headers;
@@ -2686,15 +2710,19 @@ TEST_F(ConfigHttpTest, EveryResponseCarriesTheContentSecurityPolicy) {
     EXPECT_EQ(csp->second, confighttp::WEB_UI_CSP) << name;
   }
 
+  const auto login = client->request("GET", "/auth-test", "", auth);
+  const auto set_cookie = login->header.find("Set-Cookie");
+  ASSERT_NE(set_cookie, login->header.end());
+  SimpleWeb::CaseInsensitiveMultimap session = auth;
+  session.emplace("Cookie", set_cookie->second.substr(0, set_cookie->second.find(';')));
+
   for (int i = 0; i < 5; ++i) {
     client->request("GET", "/auth-test", "", wrong);
   }
-  // The session verified above stays valid during a lockout; a header not verified before (the
-  // same password, another spelling of the username) is refused.
-  SimpleWeb::CaseInsensitiveMultimap unverified;
-  unverified.emplace("Authorization", create_auth_header("TESTUSER", "testpass"));
-  EXPECT_EQ(client->request("GET", "/auth-test", "", auth)->status_code, "200 OK");
-  const auto locked = client->request("GET", "/auth-test", "", unverified);
+  // The admin's session cookie keeps working during a lockout; a bare header is refused, even
+  // the one verified before (cached).
+  EXPECT_EQ(client->request("GET", "/auth-test", "", session)->status_code, "200 OK");
+  const auto locked = client->request("GET", "/auth-test", "", auth);
   ASSERT_EQ(locked->status_code, "429 Too Many Requests");
   const auto locked_csp = locked->header.find("Content-Security-Policy");
   ASSERT_NE(locked_csp, locked->header.end());

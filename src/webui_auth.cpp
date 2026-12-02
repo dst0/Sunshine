@@ -241,6 +241,110 @@ namespace webui_auth {
     };
 
     /**
+     * @brief Session tokens issued after successful logins, each bound to the Authorization header and credentials it was issued for.
+     */
+    class session_store_t {
+    public:
+      using clock = std::chrono::steady_clock;  ///< Monotonic clock used for expiry.
+
+      /**
+       * @brief Issue a new token.
+       *
+       * @param header_mac MAC of the Authorization header that logged in.
+       * @param fingerprint Fingerprint of the credentials it was verified against.
+       * @param now Current time.
+       * @return Token (hex), or empty when the random generator failed.
+       */
+      std::string issue(const std::string &header_mac, const std::string &fingerprint, const clock::time_point now) {
+        std::array<unsigned char, 32> bytes {};
+        if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+          return {};
+        }
+        auto token = util::hex_vec(bytes);
+        std::scoped_lock lock {mutex_};
+        std::erase_if(entries_, [now](const auto &entry) {
+          return entry.second.expires_at <= now;
+        });
+        while (entries_.size() >= SESSION_STORE_SIZE) {
+          entries_.erase(std::ranges::min_element(entries_, {}, [](const auto &entry) {
+            return entry.second.expires_at;
+          }));
+        }
+        entries_.insert_or_assign(keyed_digest(token), entry_t {now + SESSION_IDLE_TTL, header_mac, fingerprint});
+        return token;
+      }
+
+      /**
+       * @brief Check a token for this header and credentials, renewing it on success.
+       *
+       * @param token Token from the cookie.
+       * @param header_mac MAC of the request's Authorization header.
+       * @param fingerprint Fingerprint of the current credentials.
+       * @param now Current time.
+       * @return `true` when the token is live and bound to the same header and credentials.
+       */
+      bool accept(const std::string_view token, const std::string &header_mac, const std::string &fingerprint, const clock::time_point now) {
+        const auto key = keyed_digest(token);
+        std::scoped_lock lock {mutex_};
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) {
+          return false;
+        }
+        if (it->second.expires_at <= now || !constant_time_equals(it->second.fingerprint, fingerprint)) {
+          entries_.erase(it);
+          return false;
+        }
+        if (!constant_time_equals(it->second.header_mac, header_mac)) {
+          return false;
+        }
+        it->second.expires_at = now + SESSION_IDLE_TTL;
+        return true;
+      }
+
+      /**
+       * @brief Revoke a token (logout).
+       *
+       * @param token Token from the cookie.
+       */
+      void revoke(const std::string_view token) {
+        const auto key = keyed_digest(token);
+        std::scoped_lock lock {mutex_};
+        entries_.erase(key);
+      }
+
+      /**
+       * @brief Drop all tokens.
+       */
+      void clear() {
+        std::scoped_lock lock {mutex_};
+        entries_.clear();
+      }
+
+    private:
+      /**
+       * @brief One live token.
+       */
+      struct entry_t {
+        clock::time_point expires_at;  ///< Idle expiry.
+        std::string header_mac;  ///< Authorization header it belongs to.
+        std::string fingerprint;  ///< Credentials it was issued for.
+      };
+
+      std::mutex mutex_;  ///< Protects `entries_`.
+      std::map<std::string, entry_t> entries_;  ///< Entries keyed by a MAC of the token.
+    };
+
+    /**
+     * @brief Get the process-wide session store.
+     *
+     * @return Store instance.
+     */
+    session_store_t &sessions() {
+      static session_store_t store;
+      return store;
+    }
+
+    /**
      * @brief Get the process-wide verification cache.
      *
      * @return Cache instance.
@@ -410,6 +514,24 @@ namespace webui_auth {
   void login_limiter_t::record_failure(const std::string &source, const clock::time_point now) {
     std::scoped_lock lock {mutex_};
     record_failure_locked(source, now);
+  }
+
+  void login_limiter_t::record_locked_attempt(const std::string &source, const clock::time_point now) {
+    std::scoped_lock lock {mutex_};
+    auto it = sources_.find(source);
+    if (it == sources_.end()) {
+      return;
+    }
+    auto &state = it->second;
+    state.last_seen = now;
+    std::erase_if(state.failures, [&](const auto failure) {
+      return failure + config_.source_window <= now;
+    });
+    state.failures.push_back(now);
+    if (state.failures.size() >= config_.max_failures_per_source) {
+      state.failures.clear();
+      state.locked_until = std::max(state.locked_until, now + config_.source_lockout);
+    }
   }
 
   void login_limiter_t::record_failure_locked(const std::string &source, const clock::time_point now) {
@@ -583,7 +705,7 @@ namespace webui_auth {
     return address.to_string();
   }
 
-  result_t authenticate(const std::optional<std::string_view> authorization, const boost::asio::ip::address &remote) {
+  result_t authenticate(const std::optional<std::string_view> authorization, const boost::asio::ip::address &remote, const std::optional<std::string_view> session_token) {
     if (!authorization) {
       return {outcome_e::missing};
     }
@@ -594,6 +716,9 @@ namespace webui_auth {
     auto credentials = parse_basic_authorization(*authorization);
     if (credentials && credentials->username == LOGOUT_USERNAME && !constant_time_equals(ascii_lower(stored.username), LOGOUT_USERNAME)) {
       // The Web UI's logout sends these credentials on purpose; it is not a guess.
+      if (session_token) {
+        sessions().revoke(*session_token);
+      }
       return {outcome_e::rejected};
     }
 
@@ -602,24 +727,33 @@ namespace webui_auth {
     const bool forget_failures = !net::normalize_address(remote).is_loopback();
     const auto header_mac = keyed_digest(*authorization);
     const auto fingerprint = credentials_fingerprint(stored);
-    // A header that already passed the password check is not a guess, so it is accepted even
-    // while the source is locked out: failures of another user on a shared source (loopback,
-    // NAT) must not lock a logged-in admin out. Anything else still waits for the lockout to end
-    // and evaluates no password meanwhile.
-    const auto cached = [&](const login_limiter_t::clock::time_point at) {
-      return credentials && verification_cache().contains(header_mac, fingerprint, at);
+    const bool session_valid = credentials && session_token && sessions().accept(*session_token, header_mac, fingerprint, now);
+    const auto authenticated = [&]() {
+      limiter().record_success(source, forget_failures);
+      result_t result {outcome_e::authenticated};
+      if (!session_valid) {
+        result.session_token = sessions().issue(header_mac, credentials_fingerprint(read_stored_credentials()), login_limiter_t::clock::now());
+      }
+      return result;
     };
     const auto deadline = now + MAX_ATTEMPT_WAIT;
     for (;;) {
       now = login_limiter_t::clock::now();
       std::chrono::seconds remaining {0};
       std::uint64_t generation = 0;
-      if (cached(now)) {
-        limiter().record_success(source, forget_failures);
-        return {outcome_e::authenticated};
-      }
       if (const auto locked = limiter().locked_for(source, now)) {
+        // Another user on a shared source (loopback, NAT) must not lock a logged-in admin out,
+        // but nothing guessable may pass a lockout: only a session token issued by an earlier
+        // successful login of this header does. Everything else is refused unevaluated and
+        // counted against the source.
+        if (session_valid) {
+          return authenticated();
+        }
+        limiter().record_locked_attempt(source, now);
         return {outcome_e::locked_out, *locked};
+      }
+      if (session_valid || (credentials && verification_cache().contains(header_mac, fingerprint, now))) {
+        return authenticated();
       }
       const auto begun = limiter().try_begin(source, now, remaining, generation);
       if (begun == login_limiter_t::begin_e::started) {
@@ -679,11 +813,40 @@ namespace webui_auth {
 
     verification_cache().insert(header_mac, credentials_fingerprint(read_stored_credentials()), login_limiter_t::clock::now());
     settle(true);
-    return {outcome_e::authenticated};
+    return authenticated();
+  }
+
+  std::string session_cookie_header(const std::string_view token) {
+    return std::format("{}={}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}", SESSION_COOKIE, token, std::chrono::duration_cast<std::chrono::seconds>(SESSION_IDLE_TTL).count());
+  }
+
+  std::optional<std::string> session_token_from_cookie(std::string_view cookie_header) {
+    while (!cookie_header.empty()) {
+      const auto end = cookie_header.find(';');
+      auto pair = cookie_header.substr(0, end);
+      while (!pair.empty() && pair.front() == ' ') {
+        pair.remove_prefix(1);
+      }
+      if (pair.size() > SESSION_COOKIE.size() && pair.starts_with(SESSION_COOKIE) && pair[SESSION_COOKIE.size()] == '=') {
+        const auto value = pair.substr(SESSION_COOKIE.size() + 1);
+        if (value.size() == 64 && std::ranges::all_of(value, [](const unsigned char c) {
+              return std::isxdigit(c);
+            })) {
+          return std::string {value};
+        }
+        return std::nullopt;
+      }
+      if (end == std::string_view::npos) {
+        break;
+      }
+      cookie_header.remove_prefix(end + 1);
+    }
+    return std::nullopt;
   }
 
   void clear_verification_cache() {
     verification_cache().clear();
+    sessions().clear();
   }
 
   std::shared_mutex &credentials_mutex() {
