@@ -1132,16 +1132,16 @@ fn parked_responses_outlive_the_content_timeout_and_die_with_their_client() {
     drop(slow);
     srv.stop();
 
-    // A TLS socket is busy only once its handshake bytes start arriving.
+    // A TLS handshake is never busy, not even once its bytes start arriving: one byte would
+    // otherwise protect a socket for the whole handshake deadline.
     let mut tls = RunningTestServer::start(settings(true), false);
-    let mut silent = std::net::TcpStream::connect(("127.0.0.1", tls.port)).unwrap();
+    let mut stalled = std::net::TcpStream::connect(("127.0.0.1", tls.port)).unwrap();
     assert!(wait_until(|| !tls.state.controls.lock().unwrap().is_empty()));
     let control = tls.state.controls.lock().unwrap().last().unwrap().clone();
-    thread::sleep(Duration::from_millis(100));
-    assert!(!control.is_busy(), "a silent socket can be evicted");
-    silent.write_all(&[0x16]).unwrap();
-    assert!(wait_until(|| control.is_busy()), "a started handshake is protected");
-    drop(silent);
+    stalled.write_all(&[0x16, 0x03, 0x01]).unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert!(!control.is_busy(), "a stalled handshake stays evictable");
+    drop(stalled);
     tls.stop();
 }
 

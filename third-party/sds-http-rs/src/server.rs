@@ -186,9 +186,10 @@ impl ConnectionControl {
         })
     }
 
-    /// A TLS handshake whose first bytes arrived, or a request received in full, is being
-    /// processed (until its response is written). Admission control does not evict busy
-    /// connections, e.g. a pairing request waiting for the PIN or a password check.
+    /// A request received in full is being processed (until its response is written), e.g. a
+    /// pairing request waiting for the PIN or a password check. Admission control protects busy
+    /// connections within their source's share. A TLS handshake or a request still being
+    /// received is never busy: a peer could stall either cheaply.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
@@ -869,45 +870,12 @@ async fn serve_connection(
     let hs_timeout = handshake_duration(&settings);
 
     if let Some(acceptor) = tls_acceptor {
-        let hs_deadline = hs_timeout.map(|d| tokio::time::Instant::now() + d);
-        // A socket that never sends a byte stays evictable; once the ClientHello starts
-        // arriving, the handshake counts as in progress.
-        let mut probe = [0u8; 1];
-        let peeked = tokio::select! {
-            biased;
-            _ = wait_shutdown(&mut shutdown_rx) => return,
-            res = run_until_deadline(hs_deadline, stream.peek(&mut probe)) => res,
-        };
-        match peeked {
-            Ok(Ok(n)) if n > 0 => {}
-            Ok(Ok(_)) => {
-                emit_error(&callbacks, Some(&conn_guard), None, ErrorKind::Eof, "eof").await;
-                return;
-            }
-            Ok(Err(err)) => {
-                let kind = classify_io_error(&err);
-                emit_error(&callbacks, Some(&conn_guard), None, kind, &err.to_string()).await;
-                return;
-            }
-            Err(()) => {
-                emit_error(
-                    &callbacks,
-                    Some(&conn_guard),
-                    None,
-                    ErrorKind::TimedOut,
-                    "TLS handshake timed out",
-                )
-                .await;
-                return;
-            }
-        }
-        control.set_busy(true);
+        // The handshake is not busy: a peer can stall one cheaply, so it stays evictable.
         let hs_res = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown_rx) => return,
-            res = run_until_deadline(hs_deadline, acceptor.accept(stream)) => res,
+            res = run_with_timeout(hs_timeout, acceptor.accept(stream)) => res,
         };
-        control.set_busy(false);
 
         let mut tls_stream = match hs_res {
             Ok(Ok(s)) => s,

@@ -13,6 +13,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -125,6 +126,11 @@ protected:
   std::filesystem::path key_file;
   std::filesystem::path web_dir_test_file;
 
+  /**
+   * @brief Adjust connection admission after the production Web UI limits are installed.
+   */
+  virtual void configure_admission() {}
+
   void SetUp() override {
     BaseTest::SetUp();
     nvhttp::expire_pair_sessions(std::chrono::steady_clock::time_point::max());
@@ -203,6 +209,7 @@ protected:
     server->config.timeout_request = 5;
     server->config.timeout_content = 300;
     confighttp::configure_server_limits(*server);
+    configure_admission();
 
     // Add a route to test authentication directly
     server->resource["^/auth-test$"]["GET"] = [](
@@ -2727,6 +2734,108 @@ TEST_F(ConfigHttpTest, EveryResponseCarriesTheContentSecurityPolicy) {
   const auto locked_csp = locked->header.find("Content-Security-Policy");
   ASSERT_NE(locked_csp, locked->header.end());
   EXPECT_EQ(locked_csp->second, confighttp::WEB_UI_CSP);
+}
+
+namespace {
+  /**
+   * @brief Open sockets from loopback aliases, each stalling its TLS handshake after a record header.
+   *
+   * @param io I/O context.
+   * @param port Server port.
+   * @param aliases Source addresses used in turn.
+   * @param count Sockets to open.
+   * @param pause Pause after each socket, so the server sees it before the next.
+   * @return The open sockets.
+   */
+  std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> stall_handshakes(boost::asio::io_context &io, const unsigned short port, const std::vector<std::string> &aliases, const int count, const std::chrono::milliseconds pause) {
+    std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> stalled;
+    for (int i = 0; i < count; ++i) {
+      auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+      boost::system::error_code ec;
+      socket->open(boost::asio::ip::tcp::v4(), ec);
+      socket->bind({boost::asio::ip::make_address(aliases[i % aliases.size()]), 0}, ec);
+      socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+      if (!ec) {
+        boost::asio::write(*socket, boost::asio::buffer(std::string_view {"\x16\x03\x01", 3}), ec);
+        stalled.push_back(std::move(socket));
+      }
+      std::this_thread::sleep_for(pause);
+    }
+    return stalled;
+  }
+
+  /**
+   * @brief Web UI server whose loopback aliases stand in for separate LAN hosts (small pool).
+   */
+  class ConfigHttpMultiHostTest: public ConfigHttpTest {
+  protected:
+    void configure_admission() override {
+      http::connection_admission_t::install(*server, http::admission_limits_t {.pre_auth = 16, .pre_auth_per_source = 4, .loopback_is_one_source = false}, false);
+    }
+  };
+}  // namespace
+
+// Test: stalled TLS handshakes from every loopback alias (one source) never lock the admin out:
+// a handshake is not a request in flight, so it is displaced like a silent socket.
+TEST_F(ConfigHttpTest, StalledHandshakesFromLoopbackAliasesDoNotLockOutTheWebUi) {
+  boost::asio::io_context io;
+  const auto stalled = stall_handshakes(io, port, {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}, 40, std::chrono::milliseconds {3});
+  ASSERT_EQ(stalled.size(), 40u);
+  // Let every accept callback run, so the newest socket of the shared loopback source is the admin's.
+  std::this_thread::sleep_for(std::chrono::milliseconds {300});
+
+  SimpleWeb::CaseInsensitiveMultimap auth_headers;
+  auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  SimpleWeb::Client<SimpleWeb::HTTPS> admin {std::format("127.0.0.1:{}", port), false};
+  admin.config.timeout = 10;
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(admin.request("GET", "/auth-test", "", auth_headers)->status_code, "200 OK");
+  EXPECT_EQ(admin.request("GET", "/auth-test", "", auth_headers)->status_code, "200 OK");
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {2}) << "admitted at once, not after the handshake deadline";
+}
+
+// Test: a continuous stalled-handshake flood from eight addresses (more than twice the pool)
+// never refuses the admin's connections.
+TEST_F(ConfigHttpMultiHostTest, StalledHandshakeFloodFromManyAliasesNeverRefusesTheAdmin) {
+  std::atomic_bool stop {false};
+  std::atomic_size_t opened {0};
+  std::jthread flood {[this, &stop, &opened]() {
+    boost::asio::io_context io;
+    std::vector<std::string> aliases;
+    for (int i = 2; i < 10; ++i) {
+      aliases.push_back(std::format("127.0.0.{}", i));
+    }
+    std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+    while (!stop) {
+      auto batch = stall_handshakes(io, port, aliases, 8, std::chrono::milliseconds {2});
+      opened += batch.size();
+      for (auto &socket : batch) {
+        held.push_back(std::move(socket));
+      }
+      if (held.size() > 400) {
+        held.erase(held.begin(), held.begin() + 200);
+      }
+    }
+  }};
+  std::this_thread::sleep_for(std::chrono::milliseconds {500});
+
+  SimpleWeb::CaseInsensitiveMultimap auth_headers;
+  auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  for (int round = 0; round < 5; ++round) {
+    SimpleWeb::Client<SimpleWeb::HTTPS> admin {std::format("127.0.0.1:{}", port), false};
+    admin.config.timeout = 10;
+    std::string status;
+    try {
+      status = admin.request("GET", "/auth-test", "", auth_headers)->status_code;
+    } catch (const std::exception &e) {
+      status = e.what();
+    }
+    EXPECT_EQ(status, "200 OK") << "round " << round;
+    std::this_thread::sleep_for(std::chrono::milliseconds {200});
+  }
+  stop = true;
+  flood.join();
+  EXPECT_GT(opened.load(), 200u);
 }
 
 // Test: Web UI bind address is strictly loopback in pc mode and uses configured bind in lan/wan mode

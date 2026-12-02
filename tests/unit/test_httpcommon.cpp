@@ -243,7 +243,7 @@ TEST_F(BaseTest, ConnectionSourcesKeepOnLinkIpv6PeersApart) {
   EXPECT_EQ(http::connection_source_key("::ffff:192.0.2.1", true, "::ffff:192.0.2.2"), "192.0.2.1");
 }
 
-TEST_F(BaseTest, ConnectionAdmissionNeverEvictsBusySockets) {
+TEST_F(BaseTest, ConnectionAdmissionProtectsRequestsInFlightButNeverRefuses) {
   http::connection_admission_t admission {{.pre_auth = 4, .pre_auth_per_source = 2}};
   std::vector<std::string> closed;
   std::map<std::string, bool> busy;
@@ -263,37 +263,54 @@ TEST_F(BaseTest, ConnectionAdmissionNeverEvictsBusySockets) {
     return slots[name] != nullptr;
   };
 
-  // A source over its share displaces its oldest idle socket, never a busy one (a pairing
-  // request waiting for the PIN, a password check, a TLS handshake).
-  ASSERT_TRUE(admit("127.0.0.1", "a1", true));
-  ASSERT_TRUE(admit("127.0.0.2", "a2", false));
-  ASSERT_TRUE(admit("127.0.0.3", "a3", false));
+  // A source at its share displaces its oldest idle socket before any busy one (a request in
+  // flight: a pairing request waiting for the PIN, a password check).
+  ASSERT_TRUE(admit("192.0.2.1", "a1", true));
+  ASSERT_TRUE(admit("192.0.2.1", "a2", false));
+  ASSERT_TRUE(admit("192.0.2.1", "a3", false));
   EXPECT_EQ(closed, (std::vector<std::string> {"a2"}));
+  // With every socket of the source busy, its newcomer still gets in: the source would go over
+  // its share, so its oldest busy socket goes.
   busy["a3"] = true;
-  // With every socket busy the source may exceed its share, up to twice, never more.
-  ASSERT_TRUE(admit("127.0.0.4", "a4", true));
-  ASSERT_TRUE(admit("127.0.0.5", "a5", true));
-  EXPECT_FALSE(admit("127.0.0.6", "a6", false)) << "a source never holds more than twice its share";
-  EXPECT_EQ(closed.size(), 1u);
-  // Another source still gets in although the pool is full of busy sockets...
-  ASSERT_TRUE(admit("192.0.2.1", "b1", false));
-  EXPECT_EQ(admission.usage().pre_auth, 5u);
-  // ...and a socket that finished its work can be displaced again.
-  busy["a1"] = false;
-  ASSERT_TRUE(admit("127.0.0.6", "a6", false));
+  ASSERT_TRUE(admit("192.0.2.1", "a4", true));
   EXPECT_EQ(closed.back(), "a1");
 
-  // The pool as a whole never grows beyond twice its size.
-  http::connection_admission_t pool {{.pre_auth = 2, .pre_auth_per_source = 1}};
+  // A full pool of busy sockets within their shares still admits light newcomers...
+  ASSERT_TRUE(admit("192.0.2.2", "b1", true));
+  ASSERT_TRUE(admit("192.0.2.2", "b2", true));
+  EXPECT_EQ(admission.usage().pre_auth, 4u);
+  const auto evicted = closed.size();
+  ASSERT_TRUE(admit("198.51.100.1", "c1", false));
+  EXPECT_EQ(closed.size(), evicted) << "requests in flight within their share are protected";
+  EXPECT_EQ(admission.usage().pre_auth, 5u);
+  // ...and an idle socket goes before any protected one, even from a lighter source.
+  ASSERT_TRUE(admit("198.51.100.2", "d1", false));
+  EXPECT_EQ(closed.back(), "c1");
+  ASSERT_TRUE(admit("198.51.100.3", "e1", false));
+  EXPECT_EQ(closed.back(), "d1");
+  EXPECT_EQ(admission.usage().pre_auth, 5u);
+
+  // At twice the pool size the heaviest source loses its oldest socket even if busy; nobody is
+  // ever refused.
+  busy["e1"] = true;
+  ASSERT_TRUE(admit("198.51.100.4", "f1", true));
+  ASSERT_TRUE(admit("198.51.100.5", "g1", true));
+  ASSERT_TRUE(admit("198.51.100.6", "h1", true));
+  EXPECT_LE(admission.usage().pre_auth, 8u);
+  ASSERT_TRUE(admit("198.51.100.7", "i1", true));
+  EXPECT_LE(admission.usage().pre_auth, 8u);
+  EXPECT_EQ(std::ranges::count(closed, std::string {"a3"}), 1) << "the oldest socket of a heaviest source";
+
+  // Stalled TLS handshakes are never busy, so a flood from many sources is displaced and every
+  // newcomer gets in.
+  http::connection_admission_t pool {{.pre_auth = 4, .pre_auth_per_source = 2}};
   std::vector<std::shared_ptr<http::connection_slot_t>> held;
-  for (int i = 0; i < 4; ++i) {
-    held.push_back(pool.try_admit(std::format("198.51.100.{}", i), {}, {}, []() {
-      return true;
-    }));
+  for (int i = 0; i < 64; ++i) {
+    held.push_back(pool.try_admit(std::format("203.0.113.{}", i % 8)));
     ASSERT_NE(held.back(), nullptr) << i;
   }
-  EXPECT_EQ(pool.try_admit("198.51.100.99"), nullptr);
-  EXPECT_EQ(pool.usage().evicted, 0u);
+  EXPECT_EQ(pool.usage().pre_auth, 4u);
+  EXPECT_NE(pool.try_admit("192.0.2.200"), nullptr);
 }
 
 TEST_F(BaseTest, ConnectionAdmissionEvictsInsteadOfRefusingNewcomers) {

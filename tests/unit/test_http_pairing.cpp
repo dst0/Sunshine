@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <format>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -1258,4 +1259,48 @@ TEST_F(PairingShortContentTimeoutTest, AParkedPairingRequestOutlivesTheContentTi
   cancel_all_pairings();
   ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+}
+
+TEST_F(PairingMultiAddressAttackTest, StalledRequestFloodFromManyAliasesNeverRefusesPairing) {
+  // Plain HTTP has no handshake; eight addresses (more than twice the pool) keep opening sockets
+  // that stall in the middle of a request head. Such a socket is not busy, so it is displaced.
+  std::atomic_bool stop {false};
+  std::atomic_size_t opened {0};
+  std::jthread flood {[this, &stop, &opened]() {
+    boost::asio::io_context io;
+    std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+    for (std::size_t i = 0; !stop; ++i) {
+      auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+      boost::system::error_code ec;
+      socket->open(boost::asio::ip::tcp::v4(), ec);
+      socket->bind({boost::asio::ip::make_address(std::format("127.0.0.{}", 2 + i % 8)), 0}, ec);
+      socket->connect({boost::asio::ip::make_address("127.0.0.1"), port_.load()}, ec);
+      if (!ec) {
+        boost::asio::write(*socket, boost::asio::buffer(std::string_view {"GET /pair HTTP/1.1\r\nHost: l"}), ec);
+        held.push_back(std::move(socket));
+        ++opened;
+      }
+      if (held.size() > 400) {
+        held.erase(held.begin(), held.begin() + 200);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {2});
+    }
+  }};
+  std::this_thread::sleep_for(std::chrono::milliseconds {500});
+
+  for (int round = 0; round < 3; ++round) {
+    EXPECT_NE(request("/pair?uniqueid=challenge&phrase=pairchallenge").find("status_code=\"200\""), std::string::npos) << "round " << round;
+    std::this_thread::sleep_for(std::chrono::milliseconds {200});
+  }
+  auto response = std::async(std::launch::async, [this]() {
+    return request(server_certificate_target("stalled-flood"));
+  });
+  const auto ids = wait_for_test_client_pairings();
+  cancel_all_pairings();
+  ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_EQ(ids.size(), 1u);
+  EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+  stop = true;
+  flood.join();
+  EXPECT_GT(opened.load(), 200u);
 }

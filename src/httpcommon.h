@@ -207,7 +207,7 @@ namespace http {
     std::uint64_t order_ = 0;  ///< Admission order (lower is older).
     std::function<void()> close_;  ///< Closes the connection when it is evicted.
     std::function<void()> on_authenticated_;  ///< Tells the transport the connection authenticated.
-    std::function<bool()> busy_;  ///< Whether a handshake or request is in progress (never evicted then).
+    std::function<bool()> busy_;  ///< Whether a request is in flight or its response parked (protected within the source's share).
     std::size_t requests_ = 0;  ///< Requests seen while unauthenticated.
     bool authenticated_ = false;  ///< Holds an authenticated slot instead of a pre-auth one.
     bool evicted_ = false;  ///< Lost its pre-auth slot to a newer connection.
@@ -215,13 +215,15 @@ namespace http {
 
   /**
    * @brief Two-stage connection admission: a pool for unauthenticated sockets and a separate authenticated budget.
-   * @details A newcomer normally gets in by displacing an idle socket: when its source already
-   *          holds `pre_auth_per_source` slots, that source's oldest idle unauthenticated socket
-   *          is closed; when the pool is full, the oldest idle socket of the source holding the
-   *          most slots is. A socket with a TLS handshake or a request in progress (a pairing
-   *          request waiting for the PIN, a password check; a client still sending its request
-   *          is not busy) is never closed. When nothing can be displaced, a source may grow to
-   *          twice its share and the pool to twice its size before newcomers are refused.
+   * @details A newcomer is never refused. When its source already holds
+   *          `pre_auth_per_source` slots, that source's oldest idle unauthenticated socket is
+   *          closed, else its oldest busy one. When the pool is full, the heaviest source (never
+   *          one lighter than the newcomer's) loses its oldest idle socket, else its oldest busy
+   *          one beyond its share. A busy socket (a request received in full and not answered
+   *          yet: a pairing request waiting for the PIN, a password check) is protected within
+   *          its source's share while the pool is below twice its size; at that bound the
+   *          heaviest source loses its oldest socket regardless. A TLS handshake or a client
+   *          still sending its request is never busy, since a peer can stall either cheaply.
    *          Together with the lifetime cap this keeps a peer with several addresses from
    *          locking paired clients and pairing out, and authenticated connections never
    *          compete with unauthenticated ones.
@@ -241,9 +243,9 @@ namespace http {
      * @param remote_address Peer address.
      * @param close Closes this connection if it is evicted later (may be empty).
      * @param on_authenticated Called when promote() succeeds (may be empty).
-     * @param busy Reports a handshake or request in progress (may be empty: never busy).
+     * @param busy Reports a request in flight or a parked response (may be empty: never busy).
      * @param local_address Server address the connection arrived on (empty when unknown).
-     * @return Slot (keep it in the connection context), or null when the pool has no room at all.
+     * @return Slot (keep it in the connection context), or null only when the limits allow no unauthenticated connection at all.
      */
     std::shared_ptr<connection_slot_t> try_admit(std::string_view remote_address, std::function<void()> close = {}, std::function<void()> on_authenticated = {}, std::function<bool()> busy = {}, std::string_view local_address = {});
 
@@ -294,7 +296,7 @@ namespace http {
      *
      * @tparam Request SimpleWeb request type.
      * @param request Connection-level request of the accepted connection.
-     * @return Slot, or null when the pool has no room at all.
+     * @return Slot, or null only when the limits allow no unauthenticated connection at all.
      */
     template<class Request>
     std::shared_ptr<connection_slot_t> admit(const Request &request) {

@@ -733,7 +733,7 @@ namespace {
     }
   };
 
-  /** @brief Opens silent sockets from rotating loopback aliases until stopped. */
+  /** @brief Opens silent (or stalled) sockets from rotating loopback aliases until stopped. */
   class connect_flood_t {
   public:
     /**
@@ -742,9 +742,11 @@ namespace {
      * @param port Server port.
      * @param sources Source addresses used in turn.
      * @param interval Pause between connections.
+     * @param payload Bytes written right after connecting, then the socket stalls (e.g. the start
+     *        of a TLS record to stall a handshake); empty for silent sockets.
      */
-    connect_flood_t(unsigned short port, std::vector<std::string> sources, std::chrono::milliseconds interval):
-        thread_([this, port, sources = std::move(sources), interval](std::stop_token stop) {
+    connect_flood_t(unsigned short port, std::vector<std::string> sources, std::chrono::milliseconds interval, std::string payload = {}):
+        thread_([this, port, sources = std::move(sources), interval, payload = std::move(payload)](std::stop_token stop) {
           boost::asio::io_context io;
           std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
           for (std::size_t i = 0; !stop.stop_requested(); ++i) {
@@ -753,6 +755,9 @@ namespace {
             socket->open(boost::asio::ip::tcp::v4(), ec);
             socket->bind({boost::asio::ip::make_address(sources[i % sources.size()]), 0}, ec);
             socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+            if (!ec && !payload.empty()) {
+              boost::asio::write(*socket, boost::asio::buffer(payload), ec);
+            }
             if (!ec) {
               held.push_back(std::move(socket));
               ++opened;
@@ -919,6 +924,27 @@ TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
   }
   EXPECT_GT(flood.opened.load(), 100u);
   EXPECT_GT(transport->usage().pre_auth_evicted, 50u);
+}
+
+TEST_F(SdsPreAuthHttpTest, StalledHandshakeFloodFromManyAliasesCannotLockOutPairedClients) {
+  // Eight addresses keep starting TLS handshakes and stalling them after a record header, more
+  // than twice the pool. A stalled handshake must stay evictable, so paired clients get in.
+  std::vector<std::string> aliases;
+  for (int i = 2; i < 10; ++i) {
+    aliases.push_back(std::format("127.0.0.{}", i));
+  }
+  connect_flood_t flood {https_port, aliases, 2ms, std::string {"\x16\x03\x01", 3}};
+  std::this_thread::sleep_for(500ms);
+
+  for (int round = 0; round < 5; ++round) {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200) << "round " << round;
+    auto b = client(&client_b);
+    EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200) << "round " << round;
+    std::this_thread::sleep_for(200ms);
+  }
+  EXPECT_GT(flood.opened.load(), 200u);
+  EXPECT_LE(transport->usage().pre_auth_connections, 32u);
 }
 
 TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {

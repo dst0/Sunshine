@@ -11,6 +11,7 @@
 #include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 #include <utility>
 
 #ifndef _WIN32
@@ -326,24 +327,33 @@ namespace http {
     }
 
     /**
-     * @brief Evict an idle pre-auth slot (mutex held): among the sources `in_scope` accepts, the
-     *        oldest socket of the source holding the most slots.
+     * @brief Evict one pre-auth slot (mutex held): among the sources `in_scope` accepts, the
+     *        heaviest source's oldest idle socket, else its oldest busy one.
+     * @details A busy socket (request in flight or parked response) is protected while its
+     *          source holds no more than its share, unless `spare_protected` is false.
      *
      * @param in_scope Which sources may lose a socket.
+     * @param spare_protected Skip protected sockets.
      * @param closes Receives the victim's close callback, run after unlocking.
-     * @return `true` when a socket was evicted; `false` when every candidate is busy.
+     * @return `true` when a socket was evicted.
      */
-    bool evict_oldest_locked(const std::function<bool(const std::string &)> &in_scope, std::vector<std::function<void()>> &closes) {
+    bool evict_locked(const std::function<bool(const std::string &)> &in_scope, const bool spare_protected, std::vector<std::function<void()>> &closes) {
       connection_slot_t *victim = nullptr;
-      std::size_t victim_load = 0;
+      std::tuple<std::size_t, bool, std::uint64_t> victim_rank {};
       for (auto *slot : pending) {
-        if (!in_scope(slot->source_) || (slot->busy_ && slot->busy_())) {
+        if (!in_scope(slot->source_)) {
           continue;
         }
+        const bool busy = slot->busy_ && slot->busy_();
         const auto load = sources.at(slot->source_);
-        if (!victim || load > victim_load || (load == victim_load && slot->order_ < victim->order_)) {
+        if (spare_protected && busy && load <= limits.pre_auth_per_source) {
+          continue;
+        }
+        // Heaviest source first, then idle before busy, then oldest.
+        const std::tuple<std::size_t, bool, std::uint64_t> rank {~load, busy, slot->order_};
+        if (!victim || rank < victim_rank) {
           victim = slot;
-          victim_load = load;
+          victim_rank = rank;
         }
       }
       if (!victim) {
@@ -429,51 +439,59 @@ namespace http {
       if (limits.pre_auth == 0 || limits.pre_auth_per_source == 0) {
         return nullptr;
       }
-      // A source over its share only ever displaces its own oldest idle socket. When all of its
-      // sockets are busy it may exceed its share, up to twice, never more.
-      bool over_source_cap = false;
+      // A newcomer is never refused. A source at its share displaces its own oldest idle socket,
+      // else its oldest busy one: the newcomer would take it over its share, where nothing is
+      // protected.
       while (true) {
         const auto it = state_->sources.find(source);
         if (it == state_->sources.end() || it->second < limits.pre_auth_per_source) {
           break;
         }
-        if (!state_->evict_oldest_locked(
+        if (!state_->evict_locked(
               [&source](const std::string &candidate) {
                 return candidate == source;
               },
+              false,
               closes
             )) {
-          over_source_cap = it->second >= 2 * limits.pre_auth_per_source;
           break;
         }
       }
-      // A full pool displaces the oldest idle socket of the heaviest source, so a newcomer from
-      // a light source (a paired client, a pairing request) gets in. Busy sockets are never
-      // displaced, and a newcomer never displaces a source lighter than its own; if nothing
-      // qualifies the pool may grow to twice its size, then refuses.
-      const auto own = state_->sources.find(source);
-      const std::size_t own_load = own == state_->sources.end() ? 0 : own->second;
-      const auto &loads = state_->sources;
-      const bool full = over_source_cap ||
-                        (state_->pending.size() >= limits.pre_auth &&
-                         !state_->evict_oldest_locked(
-                           [&loads, own_load](const std::string &candidate) {
-                             return loads.at(candidate) >= own_load;
-                           },
-                           closes
-                         ) &&
-                         state_->pending.size() >= 2 * limits.pre_auth);
-      if (!full) {
-        slot = std::make_shared<connection_slot_t>();
-        slot->state_ = state_;
-        slot->source_ = source;
-        slot->order_ = ++state_->next_order;
-        slot->close_ = std::move(close);
-        slot->on_authenticated_ = std::move(on_authenticated);
-        slot->busy_ = std::move(busy);
-        state_->pending.push_back(slot.get());
-        ++state_->sources[std::move(source)];
+      // A full pool displaces the heaviest source's oldest idle socket, else its oldest busy one
+      // beyond its share, never a source lighter than the newcomer's, so a light newcomer (a
+      // paired client, a pairing request, the admin) always gets in. Busy sockets within their
+      // source's share are protected while the pool is below twice its size; at that bound the
+      // heaviest source loses its oldest socket regardless.
+      if (state_->pending.size() >= limits.pre_auth) {
+        const auto own = state_->sources.find(source);
+        const std::size_t own_load = own == state_->sources.end() ? 0 : own->second;
+        const auto &loads = state_->sources;
+        if (!state_->evict_locked(
+              [&loads, own_load](const std::string &candidate) {
+                return loads.at(candidate) >= own_load;
+              },
+              true,
+              closes
+            ) &&
+            state_->pending.size() >= 2 * limits.pre_auth) {
+          state_->evict_locked(
+            [](const std::string &) {
+              return true;
+            },
+            false,
+            closes
+          );
+        }
       }
+      slot = std::make_shared<connection_slot_t>();
+      slot->state_ = state_;
+      slot->source_ = source;
+      slot->order_ = ++state_->next_order;
+      slot->close_ = std::move(close);
+      slot->on_authenticated_ = std::move(on_authenticated);
+      slot->busy_ = std::move(busy);
+      state_->pending.push_back(slot.get());
+      ++state_->sources[std::move(source)];
     }
     for (const auto &evict : closes) {
       evict();
