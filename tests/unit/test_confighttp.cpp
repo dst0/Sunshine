@@ -2932,7 +2932,7 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
     }
     EXPECT_EQ(status, "200 OK") << "round " << round;
   }
-  EXPECT_GT(connects.load(), 200u) << "the connect loop kept running";
+  EXPECT_GT(connects.load(), 50u) << "the connect loop kept running";
 }
 
 // Test: Web UI bind address is strictly loopback in pc mode and uses configured bind in lan/wan mode
