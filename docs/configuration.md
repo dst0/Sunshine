@@ -1741,6 +1741,12 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Description</td>
         <td colspan="2">
             Set the address family that Sunshine will use.
+            <br><br>
+            <strong>Warning:</strong> unauthenticated connections and pending pairing requests are
+            shared fairly by source address. With IPv6, one attacker can hold many routable addresses
+            (a /48 from a tunnel broker is free), which this fairness cannot defend against; this is an
+            accepted limitation, and Sunshine logs a warning at startup when "both" is set. Keep the
+            default "ipv4" and use a firewall allowlist where untrusted IPv6 peers can reach the host.
         </td>
     </tr>
     <tr>
