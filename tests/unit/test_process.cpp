@@ -6,6 +6,7 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -58,9 +59,10 @@ namespace proc {
    * @param command Command line used for logging.
    * @param ec Launch error, updated by the wait or cleared for an allowed permission denial.
    * @param allow_permission_denied Whether permission-denied launches may be skipped for Desktop access.
+   * @param timeout Longest wait before the command is terminated.
    * @return True if the command succeeded or its permission-denied launch was allowed.
    */
-  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied);
+  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied, std::chrono::milliseconds timeout = PREP_COMMAND_TIMEOUT);
 }  // namespace proc
 
 namespace {
@@ -154,6 +156,54 @@ TEST(ProcessTest, PrepWaitErrorsRemainFatalForDesktop) {
   EXPECT_FALSE(proc::wait_for_prep_command(child, "prep-command", ec, true));
   EXPECT_TRUE(ec);
 }
+
+#ifndef _WIN32
+TEST(ProcessTest, CommandWaitTerminatesACommandThatOutlivesTheTimeout) {
+  std::error_code ec;
+  boost::process::v1::child child("/bin/sh", "-c", "sleep 5", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_FALSE(proc::wait_for_command_exit(child, "sleep 5", std::chrono::milliseconds {200}, ec));
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {2});
+  EXPECT_EQ(ec, std::errc::timed_out);
+  EXPECT_FALSE(child.running());
+
+  ec.clear();
+  auto quick = launch_prep_test_child(3, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_TRUE(proc::wait_for_command_exit(quick, "exit 3", std::chrono::seconds {5}, ec));
+  EXPECT_FALSE(ec);
+  EXPECT_EQ(quick.exit_code(), 3);
+}
+
+TEST(ProcessTest, HungPrepAndUndoCommandsAreTerminatedSoTheLaunchLockIsReleased) {
+  boost::process::v1::environment env = boost::this_process::environment();
+  proc::ctx_t hung {};
+  hung.id = "42";
+  hung.name = "Desktop";
+  hung.working_dir = SUNSHINE_SOURCE_DIR;
+  hung.prep_cmds.emplace_back("sleep 5", "", false);
+  proc::proc_t hung_launch(boost::process::v1::environment {env}, {std::move(hung)});
+  hung_launch.set_command_timeout_for_testing(std::chrono::milliseconds {300});
+  auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(hung_launch.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), -1);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {3});
+  EXPECT_EQ(hung_launch.running(), 0);
+
+  proc::ctx_t hung_undo {};
+  hung_undo.id = "42";
+  hung_undo.name = "Desktop";
+  hung_undo.working_dir = SUNSHINE_SOURCE_DIR;
+  hung_undo.prep_cmds.emplace_back("true", "sleep 5", false);
+  proc::proc_t undo(boost::process::v1::environment {env}, {std::move(hung_undo)});
+  undo.set_command_timeout_for_testing(std::chrono::milliseconds {300});
+  ASSERT_EQ(undo.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  started = std::chrono::steady_clock::now();
+  undo.terminate();
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {3});
+  EXPECT_EQ(undo.running(), 0);
+}
+#endif
 
 TEST(ProcessTest, PrepLaunchErrorsAbortDesktopLaunch) {
   proc::ctx_t app {};

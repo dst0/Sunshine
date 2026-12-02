@@ -178,6 +178,23 @@ namespace proc {
 #endif
   }
 
+  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, const std::chrono::milliseconds timeout, std::error_code &ec) {
+    // Prep and undo commands run while /launch or /cancel hold the host-state lock, which also
+    // serializes the other nvhttp server and Web UI writers: a hung command must not keep it.
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (child.running(ec)) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        BOOST_LOG(error) << '[' << command << "] did not finish within "sv << std::chrono::duration_cast<std::chrono::seconds>(timeout).count() << "s; terminating it"sv;
+        std::error_code ignored;
+        child.terminate(ignored);
+        ec = std::make_error_code(std::errc::timed_out);
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    }
+    return !ec;
+  }
+
   /**
    * @brief Check a prep-command launch and wait for successful completion.
    *
@@ -185,9 +202,10 @@ namespace proc {
    * @param command Command line used for logging.
    * @param ec Launch error, updated by the wait or cleared when permission denial is allowed.
    * @param allow_permission_denied Whether a permission-denied launch may be skipped for Desktop access before login.
+   * @param timeout Longest wait before the command is terminated and the launch fails.
    * @return True if the command succeeded or its permission-denied launch was allowed.
    */
-  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied) {
+  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied, const std::chrono::milliseconds timeout) {
     if (ec) {
       BOOST_LOG(error) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
       // User impersonation can fail before anyone signs in after a reboot. Allow Desktop access
@@ -199,8 +217,7 @@ namespace proc {
       return false;
     }
 
-    child.wait(ec);
-    if (ec) {
+    if (!wait_for_command_exit(child, command, timeout, ec)) {
       BOOST_LOG(error) << '[' << command << "] wait failed with error code ["sv << ec << ']';
       return false;
     }
@@ -323,7 +340,7 @@ namespace proc {
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
       auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
 
-      if (!wait_for_prep_command(child, command, ec, _app.cmd.empty())) {
+      if (!wait_for_prep_command(child, command, ec, _app.cmd.empty(), _command_timeout)) {
         return -1;
       }
     }
@@ -424,9 +441,13 @@ namespace proc {
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();
+        continue;
       }
 
-      child.wait();
+      if (!wait_for_command_exit(child, command, _command_timeout, ec)) {
+        BOOST_LOG(warning) << '[' << command << "] wait failed with error code ["sv << ec << ']';
+        continue;
+      }
       auto ret = child.exit_code();
 
       if (ret != 0) {

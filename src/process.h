@@ -13,6 +13,7 @@
 #endif
 
 // standard includes
+#include <chrono>
 #include <optional>
 #include <unordered_map>
 
@@ -84,6 +85,24 @@ namespace proc {
   /**
    * @brief Tracks launched child processes and terminates them during shutdown.
    */
+  /**
+   * @brief Longest time a prep or undo command may run before it is terminated.
+   * @details They run while `/launch` or `/cancel` hold the host-state lock shared by both
+   *          nvhttp servers and the Web UI writers. Long-running helpers belong in `detached`.
+   */
+  inline constexpr std::chrono::seconds PREP_COMMAND_TIMEOUT {60};
+
+  /**
+   * @brief Wait for a prep or undo command, terminating it after a timeout.
+   *
+   * @param child Running command.
+   * @param command Command line used for logging.
+   * @param timeout Longest wait.
+   * @param ec Wait error, or `timed_out` when the command was terminated.
+   * @return `true` when the command exited by itself and its exit code can be read.
+   */
+  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, std::chrono::milliseconds timeout, std::error_code &ec);
+
   class proc_t {
   public:
     KITTY_DEFAULT_CONSTR_MOVE_THROW(proc_t)
@@ -168,6 +187,15 @@ namespace proc {
     const boost::process::v1::environment &get_env() const {
       return _env;
     }
+
+    /**
+     * @brief Shorten the prep/undo command timeout (strictly for unit tests).
+     *
+     * @param timeout New timeout.
+     */
+    void set_command_timeout_for_testing(std::chrono::milliseconds timeout) {
+      _command_timeout = timeout;
+    }
 #endif
 
   private:
@@ -188,6 +216,7 @@ namespace proc {
     file_t _pipe;
     std::vector<cmd_t>::const_iterator _app_prep_it;
     std::vector<cmd_t>::const_iterator _app_prep_begin;
+    std::chrono::milliseconds _command_timeout {PREP_COMMAND_TIMEOUT};  ///< Prep/undo command timeout.
   };
 
   /**
