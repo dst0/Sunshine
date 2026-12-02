@@ -695,4 +695,221 @@ TEST(LosslessCodec, CursorPacketRoundtripAndMalformed) {
     EXPECT_FALSE(sds::lossless::serialize_cursor_packet(bad_shape, wire));
   }
 }
+
+TEST(LosslessCodec, CursorPacketsAreBoundedToTheMaximumSpriteSize) {
+  sds::lossless::cursor_packet_t pkt;
+  pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+  pkt.width = sds::lossless::MAX_CURSOR_DIM;
+  pkt.height = sds::lossless::MAX_CURSOR_DIM;
+  pkt.hot_x = sds::lossless::MAX_CURSOR_DIM - 1;
+  pkt.hot_y = sds::lossless::MAX_CURSOR_DIM - 1;
+  pkt.bgra.assign(static_cast<std::size_t>(pkt.width) * pkt.height * 4u, 0x7Fu);
+
+  std::vector<std::uint8_t> wire;
+  ASSERT_TRUE(sds::lossless::serialize_cursor_packet(pkt, wire));
+  EXPECT_EQ(wire.size(), sds::lossless::CURSOR_HEADER_SIZE + 256u * 256u * 4u);
+
+  auto too_wide = pkt;
+  too_wide.width = sds::lossless::MAX_CURSOR_DIM + 1;
+  too_wide.bgra.resize(static_cast<std::size_t>(too_wide.width) * too_wide.height * 4u);
+  EXPECT_FALSE(sds::lossless::serialize_cursor_packet(too_wide, wire));
+
+  auto unknown_flag = pkt;
+  unknown_flag.flags |= 0x0004u;
+  EXPECT_FALSE(sds::lossless::serialize_cursor_packet(unknown_flag, wire));
+
+  // A hidden cursor carries no pixels: stray bytes are never sent.
+  sds::lossless::cursor_packet_t hidden;
+  hidden.bgra.assign(64, 0xEEu);
+  ASSERT_TRUE(sds::lossless::serialize_cursor_packet(hidden, wire));
+  EXPECT_EQ(wire.size(), sds::lossless::CURSOR_HEADER_SIZE);
+}
+
+TEST(LosslessStream, CursorSendBudgetBoundsPacketsAndBytes) {
+  using budget_t = sds::lossless::cursor_send_budget_t;
+  const auto t0 = budget_t::clock::now();
+  constexpr std::size_t small = sds::lossless::CURSOR_HEADER_SIZE;
+  constexpr std::size_t largest = sds::lossless::CURSOR_HEADER_SIZE + 256u * 256u * 4u;
+
+  // Packet bucket: a full bucket allows the burst, then one packet per 1/120 s.
+  budget_t packets(t0);
+  for (int i = 0; i < static_cast<int>(budget_t::kPacketBurst); ++i) {
+    EXPECT_TRUE(packets.try_consume(small, t0)) << i;
+  }
+  EXPECT_FALSE(packets.try_consume(small, t0));
+  EXPECT_FALSE(packets.try_consume(small, t0 + std::chrono::milliseconds(5)));
+  EXPECT_TRUE(packets.try_consume(small, t0 + std::chrono::milliseconds(9)));
+  EXPECT_FALSE(packets.try_consume(small, t0 + std::chrono::milliseconds(9)));
+  // A clock that goes backwards adds nothing.
+  EXPECT_FALSE(packets.try_consume(small, t0));
+  // Refill never exceeds the burst.
+  const auto later = t0 + std::chrono::seconds(60);
+  int allowed = 0;
+  while (packets.try_consume(small, later)) {
+    ++allowed;
+  }
+  EXPECT_EQ(allowed, static_cast<int>(budget_t::kPacketBurst));
+
+  // Byte bucket: four maximum-size shapes, then about 4 MiB per second.
+  budget_t bytes(t0);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(bytes.try_consume(largest, t0)) << i;
+  }
+  EXPECT_FALSE(bytes.try_consume(largest, t0)) << "packet tokens remain, byte tokens do not";
+  EXPECT_FALSE(bytes.try_consume(largest, t0 + std::chrono::milliseconds(50)));
+  EXPECT_TRUE(bytes.try_consume(largest, t0 + std::chrono::milliseconds(70)));
+  EXPECT_FALSE(bytes.try_consume(largest + static_cast<std::size_t>(budget_t::kByteBurst), later)) << "a packet larger than the burst never fits";
+
+  // A refund returns what a refused send took; reset refills.
+  budget_t refunds(t0);
+  for (int i = 0; i < static_cast<int>(budget_t::kPacketBurst); ++i) {
+    ASSERT_TRUE(refunds.try_consume(small, t0));
+  }
+  EXPECT_FALSE(refunds.try_consume(small, t0));
+  refunds.refund(small);
+  EXPECT_TRUE(refunds.try_consume(small, t0));
+  EXPECT_FALSE(refunds.try_consume(small, t0));
+  refunds.reset(t0);
+  EXPECT_TRUE(refunds.try_consume(small, t0));
+}
+
+TEST(LosslessStream, ControlBytesFromAStreamThatIsNotAttachedAreIgnored) {
+  sds::lossless::lossless_stream_t stream;
+  stream.configure_session("client-cert-a", sds::lossless::hash_algo_e::crc32c, "cpu");
+  stream.set_active(true);
+
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> cursor_on {};
+  sds::lossless::serialize_control_msg(sds::lossless::control_msg_e::set_cursor_mode, 1, cursor_on.data());
+
+  // A stream that is not the attached one (replaced, closed, or never attached) cannot
+  // negotiate the cursor or touch the session, and its close does not detach anything.
+  stream.on_stream_bytes(1, cursor_on.data(), cursor_on.size());
+  EXPECT_FALSE(stream.client_cursor_requested());
+  EXPECT_EQ(stream.cursor_generation(), 0u);
+  stream.on_stream_bytes(0, cursor_on.data(), cursor_on.size());
+  EXPECT_FALSE(stream.client_cursor_requested());
+  stream.on_raw_stream_closed(1);
+  stream.on_raw_stream_closed(0);
+
+  // Without an attached stream a cursor packet is never sent.
+  sds::lossless::cursor_packet_t hidden;
+  EXPECT_FALSE(stream.send_cursor_packet(hidden));
+  stream.on_client_bytes(cursor_on.data(), cursor_on.size());
+  ASSERT_TRUE(stream.client_cursor_requested());
+  EXPECT_FALSE(stream.send_cursor_packet(hidden));
+
+  // Ending the stream (even with no raw stream attached) drops the negotiation with it.
+  stream.set_active(false);
+  EXPECT_FALSE(stream.client_cursor_requested());
+  stream.shutdown();
+}
+
+TEST(LosslessCodec, FrameAnalysisMustMatchTheFrameBeforeItDrivesAnEncode) {
+  const int w = 100;  // 4 x 3 tiles of 32 px
+  const int h = 70;
+  const int stride = w * 4;
+  const auto f1 = make_pattern_bgra(w, h, 5);
+  auto f2 = f1;
+  f2[(static_cast<std::size_t>(40) * w + 70) * 4u] ^= 0xFFu;  // tile (2, 1) = index 6
+
+  sds::lossless::cpu_encoder_t enc(2);
+  sds::lossless::frame_analysis_t a;
+  std::vector<std::uint8_t> pkt;
+
+  // Without a reference only a keyframe may be encoded.
+  sds::lossless::frame_analysis_t delta_without_reference;
+  delta_without_reference.valid = true;
+  delta_without_reference.width = w;
+  delta_without_reference.height = h;
+  delta_without_reference.dirty_tiles = {6};
+  ASSERT_TRUE(enc.analyze_frame(f1.data(), stride, w, h, true, a));
+  EXPECT_TRUE(sds::lossless::validate_frame_analysis(a, w, h));
+  EXPECT_EQ(a.dirty_tiles.size(), 12u);
+  enc.reset();
+  ASSERT_TRUE(enc.analyze_frame(f1.data(), stride, w, h, false, a));
+  EXPECT_TRUE(a.is_keyframe) << "no reference yet";
+  EXPECT_FALSE(enc.encode_analyzed(f1.data(), stride, delta_without_reference, 1, 0, sds::lossless::hash_algo_e::crc32c, pkt));
+  ASSERT_TRUE(enc.encode_analyzed(f1.data(), stride, a, 1, 0, sds::lossless::hash_algo_e::crc32c, pkt));
+
+  ASSERT_TRUE(enc.analyze_frame(f2.data(), stride, w, h, false, a));
+  ASSERT_TRUE(sds::lossless::validate_frame_analysis(a, w, h));
+  ASSERT_EQ(a.dirty_tiles, std::vector<std::uint32_t>({6u}));
+
+  const auto rejects = [&](sds::lossless::frame_analysis_t bad, const char *why) {
+    EXPECT_FALSE(sds::lossless::validate_frame_analysis(bad, w, h)) << why;
+    std::vector<std::uint8_t> out;
+    EXPECT_FALSE(enc.encode_analyzed(f2.data(), stride, bad, 2, 0, sds::lossless::hash_algo_e::crc32c, out)) << why;
+    EXPECT_TRUE(out.empty()) << why;
+  };
+  {
+    auto bad = a;
+    bad.dirty_tiles = {12u};
+    rejects(bad, "tile index past the grid");
+  }
+  {
+    auto bad = a;
+    bad.dirty_tiles = {6u, 3u};
+    rejects(bad, "descending tiles");
+  }
+  {
+    auto bad = a;
+    bad.dirty_tiles = {6u, 6u};
+    rejects(bad, "duplicate tiles");
+  }
+  {
+    auto bad = a;
+    bad.dirty_tiles.assign(13, 0u);
+    rejects(bad, "more tiles than the grid");
+  }
+  {
+    auto bad = a;
+    bad.width = w + 32;
+    rejects(bad, "stale frame size");
+  }
+  {
+    auto bad = a;
+    bad.valid = false;
+    rejects(bad, "invalid analysis");
+  }
+  {
+    auto bad = a;
+    bad.copy_rects = {sds::lossless::copy_rect_t {0, 0, 0, 40, static_cast<std::uint16_t>(w), 40}};
+    rejects(bad, "copy rect leaves the frame");
+  }
+  {
+    auto bad = a;
+    bad.copy_rects.assign(static_cast<std::size_t>(sds::lossless::MAX_COPY_RECTS) + 1, sds::lossless::copy_rect_t {0, 0, 0, 1, 8, 8});
+    rejects(bad, "too many copy rects");
+  }
+  {
+    auto bad = a;
+    bad.is_keyframe = true;
+    rejects(bad, "keyframe without every tile");
+  }
+  {
+    sds::lossless::frame_analysis_t key;
+    ASSERT_TRUE(enc.analyze_frame(f2.data(), stride, w, h, true, key));
+    key.copy_rects = {sds::lossless::copy_rect_t {0, 0, 0, 1, 8, 8}};
+    rejects(key, "keyframe with a copy rect");
+  }
+  EXPECT_FALSE(sds::lossless::validate_frame_analysis(a, 0, h));
+  EXPECT_FALSE(sds::lossless::validate_frame_analysis(a, sds::lossless::MAX_FRAME_DIM + 1, h));
+
+  // A tampered analysis must not move the reference either: the real delta still decodes.
+  {
+    auto bad = a;
+    bad.dirty_tiles = {99u};
+    enc.commit_analyzed(f1.data(), stride, bad, sds::lossless::hash_algo_e::crc32c);
+  }
+  ASSERT_TRUE(enc.analyze_frame(f2.data(), stride, w, h, false, a));
+  ASSERT_TRUE(enc.encode_analyzed(f2.data(), stride, a, 2, 0, sds::lossless::hash_algo_e::crc32c, pkt));
+  sds::lossless::cpu_decoder_t dec(1);
+  std::vector<std::uint8_t> key_pkt;
+  sds::lossless::cpu_encoder_t key_enc(1);
+  ASSERT_TRUE(key_enc.encode_frame(f1.data(), stride, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key_pkt));
+  sds::lossless::decode_stats_t stats {};
+  ASSERT_TRUE(dec.decode_frame(key_pkt.data(), key_pkt.size(), true, nullptr, &stats));
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
+  EXPECT_TRUE(stats.hash_matched);
+}
 #endif
