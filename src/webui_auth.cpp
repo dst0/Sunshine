@@ -590,11 +590,6 @@ namespace webui_auth {
 
     auto now = login_limiter_t::clock::now();
     const auto source = source_key(remote);
-    if (const auto remaining = limiter().locked_for(source, now)) {
-      // Do not evaluate anything (not even the cache) while locked.
-      return {outcome_e::locked_out, *remaining};
-    }
-
     const auto stored = read_stored_credentials();
     auto credentials = parse_basic_authorization(*authorization);
     if (credentials && credentials->username == LOGOUT_USERNAME && !constant_time_equals(ascii_lower(stored.username), LOGOUT_USERNAME)) {
@@ -607,17 +602,24 @@ namespace webui_auth {
     const bool forget_failures = !net::normalize_address(remote).is_loopback();
     const auto header_mac = keyed_digest(*authorization);
     const auto fingerprint = credentials_fingerprint(stored);
+    // A header that already passed the password check is not a guess, so it is accepted even
+    // while the source is locked out: failures of another user on a shared source (loopback,
+    // NAT) must not lock a logged-in admin out. Anything else still waits for the lockout to end
+    // and evaluates no password meanwhile.
+    const auto cached = [&](const login_limiter_t::clock::time_point at) {
+      return credentials && verification_cache().contains(header_mac, fingerprint, at);
+    };
     const auto deadline = now + MAX_ATTEMPT_WAIT;
     for (;;) {
       now = login_limiter_t::clock::now();
       std::chrono::seconds remaining {0};
       std::uint64_t generation = 0;
-      if (const auto locked = limiter().locked_for(source, now)) {
-        return {outcome_e::locked_out, *locked};
-      }
-      if (credentials && verification_cache().contains(header_mac, fingerprint, now)) {
+      if (cached(now)) {
         limiter().record_success(source, forget_failures);
         return {outcome_e::authenticated};
+      }
+      if (const auto locked = limiter().locked_for(source, now)) {
+        return {outcome_e::locked_out, *locked};
       }
       const auto begun = limiter().try_begin(source, now, remaining, generation);
       if (begun == login_limiter_t::begin_e::started) {

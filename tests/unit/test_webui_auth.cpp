@@ -482,7 +482,7 @@ TEST_F(WebUiAuthenticateTest, LoopbackLoginsKeepTheSharedFailureHistory) {
     // The admin's own successful login on the same (shared) source must not wipe the guesses.
     ASSERT_EQ(attempt(basic("admin:let me in"), loopback).outcome, webui_auth::outcome_e::authenticated);
     EXPECT_EQ(attempt(basic("admin:guess"), loopback).outcome, webui_auth::outcome_e::rejected);
-    EXPECT_EQ(attempt(basic("admin:let me in"), loopback).outcome, webui_auth::outcome_e::locked_out) << loopback;
+    EXPECT_EQ(attempt(basic("ADMIN:let me in"), loopback).outcome, webui_auth::outcome_e::locked_out) << loopback;
   }
 
   // A LAN source's own success still forgets its failures.
@@ -494,12 +494,23 @@ TEST_F(WebUiAuthenticateTest, LoopbackLoginsKeepTheSharedFailureHistory) {
   EXPECT_EQ(attempt(basic("admin:let me in"), "192.0.2.20").outcome, webui_auth::outcome_e::authenticated);
 }
 
-TEST_F(WebUiAuthenticateTest, CachedSessionsDoNotBypassALockout) {
-  ASSERT_EQ(attempt(basic("admin:let me in")).outcome, webui_auth::outcome_e::authenticated);
-  for (int i = 0; i < 5; ++i) {
-    attempt(basic("admin:guess"));
+TEST_F(WebUiAuthenticateTest, VerifiedSessionsSurviveALockoutThatStillStopsGuesses) {
+  for (const auto *source : {"127.0.0.1", "192.0.2.10"}) {
+    webui_auth::reset_limiter_for_testing();
+    webui_auth::clear_verification_cache();
+    // The admin is logged in (verified header cached) when someone on the same source guesses.
+    ASSERT_EQ(attempt(basic("admin:let me in"), source).outcome, webui_auth::outcome_e::authenticated);
+    for (int i = 0; i < 5; ++i) {
+      EXPECT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::rejected);
+    }
+    const auto evaluations = webui_auth::password_evaluations_for_testing();
+    EXPECT_EQ(attempt(basic("admin:let me in"), source).outcome, webui_auth::outcome_e::authenticated) << source << ": the admin's verified session keeps working";
+    // Anything not verified before is still a guess and waits out the lockout unevaluated, even
+    // the right password under another spelling of the username.
+    EXPECT_EQ(attempt(basic("ADMIN:let me in"), source).outcome, webui_auth::outcome_e::locked_out) << source;
+    EXPECT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::locked_out) << source;
+    EXPECT_EQ(webui_auth::password_evaluations_for_testing(), evaluations) << source;
   }
-  EXPECT_EQ(attempt(basic("admin:let me in")).outcome, webui_auth::outcome_e::locked_out);
 }
 
 TEST_F(WebUiAuthenticateTest, LogoutCredentialsAreNotCountedAsGuesses) {

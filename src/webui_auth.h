@@ -325,9 +325,10 @@ namespace webui_auth {
 
   /**
    * @brief Authenticate a Web UI request against the configured credentials.
-   * @details Applies the login limiter before evaluating anything, reuses cached successful
-   *          verifications, records failures, and transparently upgrades legacy password hashes
-   *          in the credentials file after a successful login.
+   * @details Accepts a recently verified Authorization header (cached) even while its source
+   *          is locked out, applies the login limiter before evaluating any password, records
+   *          failures, and transparently upgrades legacy password hashes in the credentials file
+   *          after a successful login.
    *
    * @param authorization Authorization header value, if present.
    * @param remote Remote address of the request.
