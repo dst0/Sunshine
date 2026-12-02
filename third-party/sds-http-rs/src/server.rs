@@ -120,7 +120,9 @@ impl RawStreamHandle {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let _ = self.close_tx.send(true);
+        // `send` drops the value when nobody watches yet, and the upgraded stream's loop only
+        // subscribes once it starts: a stream closed before that would never close its socket.
+        self.close_tx.send_replace(true);
         let _guard = self.writable_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.writable_cv.notify_all();
     }
@@ -1607,5 +1609,34 @@ fn classify_tls_io_error(err: &io::Error) -> ErrorKind {
         ErrorKind::TimedOut
     } else {
         ErrorKind::Tls
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_raw_stream_closed_before_anyone_watches_is_seen_closed_by_later_watchers() {
+        let handle = RawStreamHandle::new(2);
+        handle.close();
+        assert!(handle.is_closed());
+        let mut late = handle.subscribe_close();
+        let seen = tokio::time::timeout(Duration::from_secs(1), wait_close(&mut late)).await;
+        assert!(seen.is_ok(), "a watcher that subscribes after the close must still see it");
+        assert!(handle.try_send(vec![1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_raw_stream_closed_while_watched_wakes_the_watcher() {
+        let handle = RawStreamHandle::new(2);
+        let mut early = handle.subscribe_close();
+        let closer = handle.clone();
+        let waiter = tokio::spawn(async move {
+            wait_close(&mut early).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        closer.close();
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.is_ok());
     }
 }
