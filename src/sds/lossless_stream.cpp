@@ -264,6 +264,7 @@ namespace sds::lossless {
     const bool prev = active_.exchange(active, std::memory_order_acq_rel);
     if (prev && !active) {
       session_epoch_.fetch_add(1, std::memory_order_acq_rel);
+      client_cursor_requested_.store(false, std::memory_order_release);
       frame_ref_t old_pending;
       frame_ref_t old_last;
       {
@@ -373,6 +374,7 @@ namespace sds::lossless {
       active_cert_ = std::string {client_cert};
       ctrl_rx_buf_.clear();
     }
+    client_cursor_requested_.store(false, std::memory_order_release);
     force_keyframe_.store(true, std::memory_order_release);
     {
       std::lock_guard lock {slot_mutex_};
@@ -494,6 +496,12 @@ namespace sds::lossless {
             }
           }
           slot_cv_.notify_one();
+        } else if (msg.type == control_msg_e::set_cursor_mode) {
+          const bool enable = (msg.arg != 0u);
+          client_cursor_requested_.store(enable, std::memory_order_release);
+          if (enable) {
+            cursor_generation_.fetch_add(1, std::memory_order_acq_rel);
+          }
         }
       } else {
         // Resync on next magic byte if misaligned
@@ -514,6 +522,7 @@ namespace sds::lossless {
       }
     }
     if (cleared) {
+      client_cursor_requested_.store(false, std::memory_order_release);
       {
         std::lock_guard slock {slot_mutex_};
         ack_pacing_enabled_ = false;
@@ -533,6 +542,7 @@ namespace sds::lossless {
       }
     }
     if (cleared) {
+      client_cursor_requested_.store(false, std::memory_order_release);
       {
         std::lock_guard slock {slot_mutex_};
         ack_pacing_enabled_ = false;
@@ -543,6 +553,7 @@ namespace sds::lossless {
   }
 
   void lossless_stream_t::shutdown() {
+    client_cursor_requested_.store(false, std::memory_order_release);
     if (alive_) {
       std::lock_guard lock {alive_->mutex};
       alive_->alive = false;
@@ -566,6 +577,24 @@ namespace sds::lossless {
     if (worker_.joinable()) {
       worker_.join();
     }
+  }
+
+  bool lossless_stream_t::send_cursor_packet(const cursor_packet_t &cursor) {
+    std::lock_guard lock {stream_mutex_};
+    if (!active_.load(std::memory_order_acquire) ||
+        !client_cursor_requested_.load(std::memory_order_acquire) ||
+        !active_raw_ || !active_raw_->raw || sds_http_raw_stream_is_closed(active_raw_->raw)) {
+      return false;
+    }
+    if (!serialize_cursor_packet(cursor, cursor_pkt_buf_)) {
+      return false;
+    }
+    const std::int32_t rc = sds_http_raw_stream_try_send(
+      active_raw_->raw,
+      cursor_pkt_buf_.data(),
+      cursor_pkt_buf_.size()
+    );
+    return rc > 0;
   }
 
   std::string lossless_stream_t::active_backend_name() const {

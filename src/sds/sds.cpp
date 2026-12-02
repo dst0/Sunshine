@@ -2761,6 +2761,26 @@ namespace sds {
           lossless_stream_->submit_bgra_frame_shared(std::move(owner), bgra, stride, width, height, capture_ts_us);
         }
       }
+
+      [[nodiscard]] bool lossless_client_cursor_requested() const {
+        return !shut_down_.load(std::memory_order_acquire) &&
+               lossless_stream_ != nullptr &&
+               lossless_stream_->client_cursor_requested();
+      }
+
+      [[nodiscard]] std::uint64_t lossless_cursor_generation() const {
+        if (shut_down_.load(std::memory_order_acquire) || !lossless_stream_) {
+          return 0;
+        }
+        return lossless_stream_->cursor_generation();
+      }
+
+      bool submit_lossless_cursor(const lossless::cursor_packet_t &cursor) {
+        if (shut_down_.load(std::memory_order_acquire) || !lossless_stream_) {
+          return false;
+        }
+        return lossless_stream_->send_cursor_packet(cursor);
+      }
     };
 
     std::mutex runtime_mutex;  ///< Protects current_runtime.
@@ -2965,6 +2985,36 @@ namespace sds {
     if (const auto runtime = current(); runtime) {
       runtime->submit_lossless_bgra_shared(std::move(owner), bgra, stride, width, height, capture_ts_us);
     }
+  }
+
+  bool lossless_client_cursor_requested() {
+    if (!lossless_enabled_atomic.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (const auto runtime = current(); runtime) {
+      return runtime->lossless_client_cursor_requested();
+    }
+    return false;
+  }
+
+  std::uint64_t lossless_cursor_generation() {
+    if (!lossless_enabled_atomic.load(std::memory_order_acquire)) {
+      return 0;
+    }
+    if (const auto runtime = current(); runtime) {
+      return runtime->lossless_cursor_generation();
+    }
+    return 0;
+  }
+
+  bool submit_lossless_cursor(const lossless::cursor_packet_t &cursor) {
+    if (!lossless_enabled_atomic.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (const auto runtime = current(); runtime) {
+      return runtime->submit_lossless_cursor(cursor);
+    }
+    return false;
   }
 
   void drain_for_test() {

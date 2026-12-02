@@ -492,8 +492,25 @@ TEST(LosslessStream, ControlMessagesAndLifecycle) {
   stream.end_stream("other-client");
   stream.end_stream("client-cert-a");
 
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> msg_cursor_on {};
+  sds::lossless::serialize_control_msg(sds::lossless::control_msg_e::set_cursor_mode, 1, msg_cursor_on.data());
+  stream.on_client_bytes(msg_cursor_on.data(), msg_cursor_on.size());
+  EXPECT_TRUE(stream.client_cursor_requested());
+  EXPECT_EQ(stream.cursor_generation(), 1u);
+
+  std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> msg_cursor_off {};
+  sds::lossless::serialize_control_msg(sds::lossless::control_msg_e::set_cursor_mode, 0, msg_cursor_off.data());
+  stream.on_client_bytes(msg_cursor_off.data(), msg_cursor_off.size());
+  EXPECT_FALSE(stream.client_cursor_requested());
+  EXPECT_EQ(stream.cursor_generation(), 1u);
+
+  stream.on_client_bytes(msg_cursor_on.data(), msg_cursor_on.size());
+  EXPECT_TRUE(stream.client_cursor_requested());
+  EXPECT_EQ(stream.cursor_generation(), 2u);
+
   stream.set_active(false);
   EXPECT_FALSE(stream.active());
+  EXPECT_FALSE(stream.client_cursor_requested());
   stream.submit_bgra_frame(f1.data(), w * 4, w, h, 3000);
 
   stream.shutdown();
@@ -594,6 +611,88 @@ TEST(LosslessGpuEncoder, HybridSwitchingBitExact) {
   run_hybrid(sds::lossless::make_cpu_encoder_backend(2));
   if (auto gpu = sds::lossless::make_gpu_encoder_backend()) {
     run_hybrid(std::move(gpu));
+  }
+}
+
+TEST(LosslessCodec, CursorPacketRoundtripAndMalformed) {
+  sds::lossless::cursor_packet_t pkt;
+  pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+  pkt.serial = 0x12345678u;
+  pkt.x = -12;
+  pkt.y = 480;
+  pkt.hot_x = 3;
+  pkt.hot_y = 5;
+  pkt.width = 16;
+  pkt.height = 12;
+  pkt.bgra.resize(static_cast<std::size_t>(pkt.width) * pkt.height * 4u);
+  for (std::size_t i = 0; i < pkt.bgra.size(); ++i) {
+    pkt.bgra[i] = static_cast<std::uint8_t>((i * 29u + 7u) & 0xFFu);
+  }
+
+  std::vector<std::uint8_t> wire;
+  ASSERT_TRUE(sds::lossless::serialize_cursor_packet(pkt, wire));
+  ASSERT_EQ(wire.size(), sds::lossless::CURSOR_HEADER_SIZE + pkt.bgra.size());
+
+  sds::lossless::cursor_packet_t meta {};
+  std::uint32_t shape_len = 0;
+  ASSERT_TRUE(sds::lossless::parse_cursor_header(wire.data(), wire.size(), meta, shape_len));
+  EXPECT_EQ(shape_len, pkt.bgra.size());
+
+  sds::lossless::cursor_packet_t parsed {};
+  ASSERT_TRUE(sds::lossless::parse_cursor_packet(wire.data(), wire.size(), parsed));
+  EXPECT_EQ(parsed.flags, pkt.flags);
+  EXPECT_EQ(parsed.serial, pkt.serial);
+  EXPECT_EQ(parsed.x, pkt.x);
+  EXPECT_EQ(parsed.y, pkt.y);
+  EXPECT_EQ(parsed.hot_x, pkt.hot_x);
+  EXPECT_EQ(parsed.hot_y, pkt.hot_y);
+  EXPECT_EQ(parsed.width, pkt.width);
+  EXPECT_EQ(parsed.height, pkt.height);
+  EXPECT_EQ(parsed.bgra, pkt.bgra);
+
+  // Hidden cursor (no shape bytes) roundtrips cleanly.
+  sds::lossless::cursor_packet_t hidden {};
+  hidden.flags = 0;
+  hidden.serial = 99u;
+  ASSERT_TRUE(sds::lossless::serialize_cursor_packet(hidden, wire));
+  ASSERT_EQ(wire.size(), sds::lossless::CURSOR_HEADER_SIZE);
+  ASSERT_TRUE(sds::lossless::parse_cursor_packet(wire.data(), wire.size(), parsed));
+  EXPECT_EQ(parsed.flags, 0u);
+  EXPECT_EQ(parsed.serial, 99u);
+  EXPECT_TRUE(parsed.bgra.empty());
+
+  // Malformed: wrong magic, bad version, oversized dims, hot >= dim, mismatched shape_len
+  ASSERT_TRUE(sds::lossless::serialize_cursor_packet(pkt, wire));
+  {
+    auto bad = wire;
+    bad[0] = 'X';
+    EXPECT_FALSE(sds::lossless::parse_cursor_packet(bad.data(), bad.size(), parsed));
+  }
+  {
+    auto bad = wire;
+    bad[4] = 99;
+    EXPECT_FALSE(sds::lossless::parse_cursor_packet(bad.data(), bad.size(), parsed));
+  }
+  {
+    auto bad = wire;
+    bad[20] = 0x01;
+    bad[21] = 0x01;  // width = 257 > MAX_CURSOR_DIM
+    EXPECT_FALSE(sds::lossless::parse_cursor_header(bad.data(), bad.size(), meta, shape_len));
+  }
+  {
+    auto bad = wire;
+    bad[16] = 16;  // hot_x == width
+    EXPECT_FALSE(sds::lossless::parse_cursor_header(bad.data(), bad.size(), meta, shape_len));
+  }
+  {
+    auto bad = wire;
+    bad.pop_back();
+    EXPECT_FALSE(sds::lossless::parse_cursor_packet(bad.data(), bad.size(), parsed));
+  }
+  {
+    sds::lossless::cursor_packet_t bad_shape = pkt;
+    bad_shape.bgra.pop_back();
+    EXPECT_FALSE(sds::lossless::serialize_cursor_packet(bad_shape, wire));
   }
 }
 #endif

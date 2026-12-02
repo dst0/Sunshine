@@ -3395,7 +3395,13 @@ namespace video {
 
     std::vector<std::string> display_names;
     int display_p = -1;
-    bool display_cursor = true;
+    auto cursor_src = platf::make_cursor_shape_source();
+    platf::cursor_shape_t cur_shape;
+    std::uint64_t sent_cursor_gen = 0;
+    std::uint32_t sent_cursor_serial = 0;
+    bool sent_cursor_visible = false;
+    bool has_sent_cursor = false;
+    bool display_cursor = !(cursor_src != nullptr && sds::lossless_client_cursor_requested());
 
     while (!shutdown_event->peek()) {
       refresh_displays(platf::mem_type_e::system, display_names, display_p);
@@ -3451,6 +3457,39 @@ namespace video {
       bool artificial_reinit = false;
       bool logged_bad_frame = false;
       auto push_cb = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
+        const bool want_client_cursor = (cursor_src != nullptr) && sds::lossless_client_cursor_requested();
+        display_cursor = !want_client_cursor;
+        if (want_client_cursor) {
+          const std::uint64_t gen = sds::lossless_cursor_generation();
+          if (cursor_src->poll(cur_shape)) {
+            const bool need_send = !has_sent_cursor ||
+                                   gen != sent_cursor_gen ||
+                                   cur_shape.serial != sent_cursor_serial ||
+                                   cur_shape.visible != sent_cursor_visible;
+            if (need_send) {
+              sds::lossless::cursor_packet_t pkt;
+              pkt.serial = cur_shape.serial;
+              pkt.hot_x = cur_shape.hot_x;
+              pkt.hot_y = cur_shape.hot_y;
+              if (cur_shape.visible && !cur_shape.bgra.empty() &&
+                  cur_shape.width > 0 && cur_shape.height > 0) {
+                pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+                pkt.width = cur_shape.width;
+                pkt.height = cur_shape.height;
+                pkt.bgra = cur_shape.bgra;
+              }
+              if (sds::submit_lossless_cursor(pkt)) {
+                has_sent_cursor = true;
+                sent_cursor_gen = gen;
+                sent_cursor_serial = cur_shape.serial;
+                sent_cursor_visible = cur_shape.visible;
+              }
+            }
+          }
+        } else {
+          has_sent_cursor = false;
+        }
+
         if (frame_captured && img) {
           if (!img->is_vram_only && img->data && img->pixel_pitch == 4 &&
               img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {

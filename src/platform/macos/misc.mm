@@ -924,6 +924,10 @@ namespace platf {
   std::optional<render_adapter_t> resolve_capture_adapter() {
     return std::nullopt;
   }
+
+  std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
+    return nullptr;
+  }
 }  // namespace platf
 
 namespace dyn {

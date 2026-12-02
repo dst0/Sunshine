@@ -1235,6 +1235,10 @@ namespace platf {
   std::vector<std::string> x11_display_names();
   std::shared_ptr<display_t> x11_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
+  namespace x11 {
+    std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source();
+  }
+
   bool verify_x11() {
     return window_system == window_system_e::X11 && !x11_display_names().empty();
   }
@@ -1436,6 +1440,15 @@ namespace platf {
     }
 #endif
 
+    return nullptr;
+  }
+
+  std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
+#ifdef SUNSHINE_BUILD_X11
+    if (window_system == window_system_e::X11) {
+      return x11::make_cursor_shape_source();
+    }
+#endif
     return nullptr;
   }
 

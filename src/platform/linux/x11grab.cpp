@@ -1173,6 +1173,113 @@ namespace platf {
       CloseDisplay((xdisplay_t::pointer) ctx);
     }
 
+    namespace {
+      /**
+       * @brief X11 XFixes cursor-shape poller producing straight-alpha BGRA8 sprites.
+       */
+      class x11_cursor_shape_source_t final: public cursor_shape_source_t {
+      public:
+        explicit x11_cursor_shape_source_t(xdisplay_t dpy) : dpy_(std::move(dpy)) {}
+
+        bool poll(cursor_shape_t &out) override {
+          if (!dpy_) {
+            return false;
+          }
+          xcursor_t xcursor {fix::GetCursorImage(dpy_.get())};
+          if (!xcursor) {
+            return false;
+          }
+          const std::uint32_t serial = static_cast<std::uint32_t>(xcursor->cursor_serial);
+          if (has_last_ && serial == last_.serial) {
+            if (out.serial != last_.serial || out.visible != last_.visible ||
+                out.width != last_.width || out.height != last_.height ||
+                out.bgra.size() != last_.bgra.size()) {
+              out = last_;
+            }
+            return true;
+          }
+
+          constexpr int kMaxDim = 256;
+          const int raw_w = static_cast<int>(xcursor->width);
+          const int raw_h = static_cast<int>(xcursor->height);
+          const int w = std::clamp(raw_w, 0, kMaxDim);
+          const int h = std::clamp(raw_h, 0, kMaxDim);
+
+          last_ = cursor_shape_t {};
+          last_.serial = serial;
+
+          if (w <= 0 || h <= 0 || !xcursor->pixels) {
+            has_last_ = true;
+            out = last_;
+            return true;
+          }
+
+          last_.width = static_cast<std::uint16_t>(w);
+          last_.height = static_cast<std::uint16_t>(h);
+          last_.hot_x = static_cast<std::uint16_t>(std::clamp<int>(static_cast<int>(xcursor->xhot), 0, w - 1));
+          last_.hot_y = static_cast<std::uint16_t>(std::clamp<int>(static_cast<int>(xcursor->yhot), 0, h - 1));
+          last_.bgra.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+
+          bool any_visible = false;
+          for (int y = 0; y < h; ++y) {
+            const unsigned long *src_row = xcursor->pixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(raw_w);
+            std::uint8_t *dst_row = last_.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
+            for (int x = 0; x < w; ++x) {
+              const std::uint32_t argb = static_cast<std::uint32_t>(src_row[x]);
+              const std::uint8_t a = static_cast<std::uint8_t>((argb >> 24) & 0xFFu);
+              std::uint8_t r = static_cast<std::uint8_t>((argb >> 16) & 0xFFu);
+              std::uint8_t g = static_cast<std::uint8_t>((argb >> 8) & 0xFFu);
+              std::uint8_t b = static_cast<std::uint8_t>(argb & 0xFFu);
+              if (a == 0u) {
+                r = 0u;
+                g = 0u;
+                b = 0u;
+              } else if (a < 255u) {
+                r = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(r) * 255 + (a / 2)) / a));
+                g = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(g) * 255 + (a / 2)) / a));
+                b = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(b) * 255 + (a / 2)) / a));
+              }
+              if (a > 0u) {
+                any_visible = true;
+              }
+              dst_row[x * 4 + 0] = b;
+              dst_row[x * 4 + 1] = g;
+              dst_row[x * 4 + 2] = r;
+              dst_row[x * 4 + 3] = a;
+            }
+          }
+
+          last_.visible = any_visible;
+          if (!any_visible) {
+            last_.width = 0;
+            last_.height = 0;
+            last_.hot_x = 0;
+            last_.hot_y = 0;
+            last_.bgra.clear();
+          }
+          has_last_ = true;
+          out = last_;
+          return true;
+        }
+
+      private:
+        xdisplay_t dpy_;
+        bool has_last_ {false};
+        cursor_shape_t last_ {};
+      };
+    }  // namespace
+
+    std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
+      if (load_x11()) {
+        return nullptr;
+      }
+      auto dpy = make_display();
+      if (!dpy) {
+        return nullptr;
+      }
+      return std::make_unique<x11_cursor_shape_source_t>(std::move(dpy));
+    }
+
 #ifdef SUNSHINE_TESTS
     namespace {
       /**

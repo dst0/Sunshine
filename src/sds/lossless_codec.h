@@ -22,9 +22,11 @@ namespace sds::lossless {
 
   inline constexpr std::array<std::uint8_t, 4> SDLL_MAGIC {'S', 'D', 'L', 'L'};
   inline constexpr std::array<std::uint8_t, 4> SDLC_MAGIC {'S', 'D', 'L', 'C'};
+  inline constexpr std::array<std::uint8_t, 4> SDCU_MAGIC {'S', 'D', 'C', 'U'};
   inline constexpr std::uint16_t PROTOCOL_VERSION = 1;
 
   inline constexpr std::size_t HEADER_SIZE = 72;
+  inline constexpr std::size_t CURSOR_HEADER_SIZE = 28;
   inline constexpr std::size_t COPY_RECT_WIRE_SIZE = 12;
   inline constexpr std::size_t TILE_HEADER_SIZE = 3;
   inline constexpr std::size_t CONTROL_MSG_SIZE = 12;
@@ -35,11 +37,15 @@ namespace sds::lossless {
   inline constexpr int GPU_TILE_SLOT_STRIDE = 3088;              // 16-byte aligned fixed slot for GPU shaders
   inline constexpr int MAX_COPY_RECTS = 4;
   inline constexpr int MAX_FRAME_DIM = 16384;
+  inline constexpr int MAX_CURSOR_DIM = 256;
   inline constexpr std::size_t MAX_PAYLOAD_BYTES = 128u * 1024u * 1024u;
   inline constexpr int RICE_ESCAPE_Q = 16;
 
   inline constexpr std::uint16_t FLAG_KEYFRAME = 0x0001u;
   inline constexpr std::uint16_t FLAG_GPU_ENCODED = 0x0002u;
+
+  inline constexpr std::uint16_t CURSOR_FLAG_VISIBLE = 0x0001u;
+  inline constexpr std::uint16_t CURSOR_FLAG_SHAPE = 0x0002u;
 
   enum class tile_mode_e : std::uint8_t {
     solid = 1,
@@ -53,6 +59,7 @@ namespace sds::lossless {
     request_keyframe = 1,
     set_hash_algo = 2,
     ack_frame = 3,
+    set_cursor_mode = 4,
   };
 
   struct copy_rect_t {
@@ -63,7 +70,25 @@ namespace sds::lossless {
     std::uint16_t w = 0;
     std::uint16_t h = 0;
 
-    bool operator==(const copy_rect_t &) const = default;
+    bool operator==(const copy_rect_t &o) const {
+      return src_x == o.src_x && src_y == o.src_y && dst_x == o.dst_x && dst_y == o.dst_y && w == o.w && h == o.h;
+    }
+
+    bool operator!=(const copy_rect_t &o) const {
+      return !(*this == o);
+    }
+  };
+
+  struct cursor_packet_t {
+    std::uint16_t flags = 0;
+    std::uint32_t serial = 0;
+    std::int16_t x = 0;
+    std::int16_t y = 0;
+    std::uint16_t hot_x = 0;
+    std::uint16_t hot_y = 0;
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    std::vector<std::uint8_t> bgra;
   };
 
   struct frame_header_t {
@@ -187,6 +212,15 @@ namespace sds::lossless {
 
   void serialize_control_msg(control_msg_e type, std::uint32_t arg, std::uint8_t out[CONTROL_MSG_SIZE]);
   bool parse_control_msg(const std::uint8_t *data, std::size_t len, control_msg_t &out);
+
+  bool serialize_cursor_packet(const cursor_packet_t &cursor, std::vector<std::uint8_t> &out);
+  bool parse_cursor_header(
+    const std::uint8_t *data,
+    std::size_t len,
+    cursor_packet_t &out_meta,
+    std::uint32_t &out_shape_len
+  );
+  bool parse_cursor_packet(const std::uint8_t *data, std::size_t len, cursor_packet_t &out);
 
   // Scroll CopyRect detection & BGRA ping-pong application
   std::vector<copy_rect_t> detect_scroll_copy_rects(

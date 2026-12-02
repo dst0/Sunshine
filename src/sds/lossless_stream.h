@@ -82,6 +82,16 @@ namespace sds::lossless {
     void end_stream(std::string_view client_cert);
     void shutdown();
 
+    [[nodiscard]] bool client_cursor_requested() const {
+      return client_cursor_requested_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::uint64_t cursor_generation() const {
+      return cursor_generation_.load(std::memory_order_acquire);
+    }
+
+    bool send_cursor_packet(const cursor_packet_t &cursor);
+
     [[nodiscard]] std::string active_backend_name() const;
 
   private:
@@ -124,6 +134,8 @@ namespace sds::lossless {
     std::atomic_bool force_keyframe_ {true};
     std::atomic<std::uint8_t> hash_algo_ {static_cast<std::uint8_t>(hash_algo_e::crc32c)};
     std::atomic_uint64_t session_epoch_ {1};
+    std::atomic_bool client_cursor_requested_ {false};
+    std::atomic_uint64_t cursor_generation_ {0};
 
     mutable std::mutex config_mutex_;
     std::string session_cert_;
@@ -171,6 +183,7 @@ namespace sds::lossless {
     std::string active_cert_;
     std::vector<std::uint8_t> ctrl_rx_buf_;
     std::vector<std::uint8_t> packet_buf_;
+    std::vector<std::uint8_t> cursor_pkt_buf_;
     std::uint64_t frame_id_counter_ = 0;
 
     std::thread worker_;

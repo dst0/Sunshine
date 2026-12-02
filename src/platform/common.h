@@ -561,6 +561,34 @@ namespace platf {
   };
 
   /**
+   * @brief Host cursor sprite metadata and straight-alpha BGRA8 pixels.
+   */
+  struct cursor_shape_t {
+    bool visible {false};  ///< True when the cursor is visible (at least one pixel has alpha > 0).
+    std::uint32_t serial {0};  ///< Native cursor shape serial for change detection.
+    std::uint16_t width {0};  ///< Cursor width in pixels.
+    std::uint16_t height {0};  ///< Cursor height in pixels.
+    std::uint16_t hot_x {0};  ///< Hotspot X offset in pixels.
+    std::uint16_t hot_y {0};  ///< Hotspot Y offset in pixels.
+    std::vector<std::uint8_t> bgra;  ///< Un-premultiplied straight-alpha BGRA8 pixel data.
+  };
+
+  /**
+   * @brief Platform reader for polling the active cursor shape without screen blending.
+   */
+  class cursor_shape_source_t {
+  public:
+    virtual ~cursor_shape_source_t() = default;
+
+    /**
+     * @brief Query the current host cursor shape into `out`.
+     * @param out Populated with current visibility, serial, dimensions, hotspot, and BGRA8 pixels.
+     * @return `true` when the cursor shape was read successfully.
+     */
+    virtual bool poll(cursor_shape_t &out) = 0;
+  };
+
+  /**
    * @brief Host and virtual audio sink names for audio routing.
    */
   struct sink_t {
@@ -997,6 +1025,13 @@ namespace platf {
    * @return The display_t instance based on hwdevice_type.
    */
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+
+  /**
+   * @brief Create a lightweight platform cursor-shape reader for client-side cursor rendering.
+   *
+   * @return Cursor shape source, or `nullptr` if unavailable on the active display backend.
+   */
+  std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source();
 
   // A list of names of displays accepted as display_name with the mem_type_e
   /**

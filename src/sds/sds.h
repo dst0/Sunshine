@@ -260,6 +260,21 @@ namespace sds {
   );
 
   /**
+   * @brief Check whether the active SDLL v1 client requested client-side hardware cursor rendering.
+   */
+  bool lossless_client_cursor_requested();
+
+  /**
+   * @brief Monotonic generation counter incremented whenever the client enables client-side cursor mode.
+   */
+  std::uint64_t lossless_cursor_generation();
+
+  /**
+   * @brief Send a cursor shape/visibility packet (`SDCU`) over the active SDLL v1 raw stream.
+   */
+  bool submit_lossless_cursor(const lossless::cursor_packet_t &cursor);
+
+  /**
    * @brief Block until both worker threads have run every job queued so far (tests).
    */
   void drain_for_test();

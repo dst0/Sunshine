@@ -1115,7 +1115,44 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
   EXPECT_TRUE(dstats.hash_matched);
   verify_rgb24(dec.current_bgra(), f1);
 
+  // Verify set_cursor_mode control message toggles state & resets on new upgrade.
+  EXPECT_FALSE(sds::lossless_client_cursor_requested());
+  const std::uint64_t gen_before = sds::lossless_cursor_generation();
+  control(control_msg_e::set_cursor_mode, 1);
+  // Synchronization barrier: request_keyframe triggers another packet after set_cursor_mode is parsed.
+  control(control_msg_e::ack_frame, static_cast<std::uint32_t>(hdr.frame_id));
+  control(control_msg_e::request_keyframe, 0);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  EXPECT_TRUE(sds::lossless_client_cursor_requested());
+  EXPECT_GT(sds::lossless_cursor_generation(), gen_before);
+
+  sds::lossless::cursor_packet_t cur_pkt;
+  cur_pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+  cur_pkt.serial = 42u;
+  cur_pkt.width = 4;
+  cur_pkt.height = 4;
+  cur_pkt.hot_x = 1;
+  cur_pkt.hot_y = 1;
+  cur_pkt.bgra.assign(64, 0x80u);
+  EXPECT_TRUE(sds::submit_lossless_cursor(cur_pkt));
+
+  // New upgrade from the same paired client must reset client_cursor_requested() until re-negotiated.
+  lossless_peer_t peer2(https_port, client_a);
+  ASSERT_FALSE(peer2.error);
+  peer2.send(
+    "GET /sds/v1/lossless-stream HTTP/1.1\r\n"
+    "Host: 127.0.0.1\r\n"
+    "Upgrade: sds-lossless-v1\r\n"
+    "Connection: Upgrade\r\n"
+    "\r\n"
+  );
+  ASSERT_FALSE(peer2.error);
+  std::string upgrade_head2;
+  ASSERT_TRUE(peer2.read_http_head(upgrade_head2));
+  ASSERT_TRUE(upgrade_head2.starts_with("HTTP/1.1 101 ")) << upgrade_head2;
+  EXPECT_FALSE(sds::lossless_client_cursor_requested());
+
   // Stop the lossless session and verify the upgraded TLS stream closes cleanly.
   set_lossless_session(client_a.cert_pem, false);
-  EXPECT_TRUE(peer.wait_closed());
+  EXPECT_TRUE(peer2.wait_closed());
 }

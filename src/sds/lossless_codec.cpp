@@ -514,11 +514,122 @@ namespace sds::lossless {
     const std::uint16_t type = read_u16_le(data + 6);
     if (ver != PROTOCOL_VERSION ||
         type < static_cast<std::uint16_t>(control_msg_e::request_keyframe) ||
-        type > static_cast<std::uint16_t>(control_msg_e::ack_frame)) {
+        type > static_cast<std::uint16_t>(control_msg_e::set_cursor_mode)) {
       return false;
     }
     out.type = static_cast<control_msg_e>(type);
     out.arg = read_u32_le(data + 8);
+    return true;
+  }
+
+  bool serialize_cursor_packet(const cursor_packet_t &cursor, std::vector<std::uint8_t> &out) {
+    if ((cursor.flags & ~(CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE)) != 0u) {
+      return false;
+    }
+    std::uint32_t shape_len = 0;
+    if ((cursor.flags & CURSOR_FLAG_SHAPE) != 0u) {
+      if (cursor.width == 0 || cursor.width > MAX_CURSOR_DIM ||
+          cursor.height == 0 || cursor.height > MAX_CURSOR_DIM ||
+          cursor.hot_x >= cursor.width || cursor.hot_y >= cursor.height) {
+        return false;
+      }
+      shape_len = static_cast<std::uint32_t>(cursor.width) * static_cast<std::uint32_t>(cursor.height) * 4u;
+      if (cursor.bgra.size() != shape_len) {
+        return false;
+      }
+    } else {
+      if (cursor.width > MAX_CURSOR_DIM || cursor.height > MAX_CURSOR_DIM ||
+          (cursor.width > 0 && cursor.hot_x >= cursor.width) ||
+          (cursor.height > 0 && cursor.hot_y >= cursor.height)) {
+        return false;
+      }
+    }
+
+    out.resize(CURSOR_HEADER_SIZE + shape_len);
+    std::memcpy(out.data(), SDCU_MAGIC.data(), 4);
+    write_u16_le(out.data() + 4, PROTOCOL_VERSION);
+    write_u16_le(out.data() + 6, cursor.flags);
+    write_u32_le(out.data() + 8, cursor.serial);
+    write_u16_le(out.data() + 12, static_cast<std::uint16_t>(cursor.x));
+    write_u16_le(out.data() + 14, static_cast<std::uint16_t>(cursor.y));
+    write_u16_le(out.data() + 16, cursor.hot_x);
+    write_u16_le(out.data() + 18, cursor.hot_y);
+    write_u16_le(out.data() + 20, cursor.width);
+    write_u16_le(out.data() + 22, cursor.height);
+    write_u32_le(out.data() + 24, shape_len);
+    if (shape_len > 0) {
+      std::memcpy(out.data() + CURSOR_HEADER_SIZE, cursor.bgra.data(), shape_len);
+    }
+    return true;
+  }
+
+  bool parse_cursor_header(
+    const std::uint8_t *data,
+    std::size_t len,
+    cursor_packet_t &out_meta,
+    std::uint32_t &out_shape_len
+  ) {
+    out_meta = cursor_packet_t {};
+    out_shape_len = 0;
+    if (!data || len < CURSOR_HEADER_SIZE || std::memcmp(data, SDCU_MAGIC.data(), 4) != 0) {
+      return false;
+    }
+    const std::uint16_t ver = read_u16_le(data + 4);
+    if (ver != PROTOCOL_VERSION) {
+      return false;
+    }
+    const std::uint16_t flags = read_u16_le(data + 6);
+    if ((flags & ~(CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE)) != 0u) {
+      return false;
+    }
+    out_meta.flags = flags;
+    out_meta.serial = read_u32_le(data + 8);
+    out_meta.x = static_cast<std::int16_t>(read_u16_le(data + 12));
+    out_meta.y = static_cast<std::int16_t>(read_u16_le(data + 14));
+    out_meta.hot_x = read_u16_le(data + 16);
+    out_meta.hot_y = read_u16_le(data + 18);
+    out_meta.width = read_u16_le(data + 20);
+    out_meta.height = read_u16_le(data + 22);
+    const std::uint32_t shape_len = read_u32_le(data + 24);
+
+    if ((flags & CURSOR_FLAG_SHAPE) != 0u) {
+      if (out_meta.width == 0 || out_meta.width > MAX_CURSOR_DIM ||
+          out_meta.height == 0 || out_meta.height > MAX_CURSOR_DIM ||
+          out_meta.hot_x >= out_meta.width || out_meta.hot_y >= out_meta.height) {
+        return false;
+      }
+      const std::uint32_t expected = static_cast<std::uint32_t>(out_meta.width) *
+                                     static_cast<std::uint32_t>(out_meta.height) * 4u;
+      if (shape_len != expected) {
+        return false;
+      }
+    } else {
+      if (shape_len != 0u ||
+          out_meta.width > MAX_CURSOR_DIM || out_meta.height > MAX_CURSOR_DIM ||
+          (out_meta.width > 0 && out_meta.hot_x >= out_meta.width) ||
+          (out_meta.height > 0 && out_meta.hot_y >= out_meta.height)) {
+        return false;
+      }
+    }
+    out_shape_len = shape_len;
+    return true;
+  }
+
+  bool parse_cursor_packet(const std::uint8_t *data, std::size_t len, cursor_packet_t &out) {
+    std::uint32_t shape_len = 0;
+    if (!parse_cursor_header(data, len, out, shape_len)) {
+      out = cursor_packet_t {};
+      return false;
+    }
+    if (len != CURSOR_HEADER_SIZE + static_cast<std::size_t>(shape_len)) {
+      out = cursor_packet_t {};
+      return false;
+    }
+    if (shape_len > 0) {
+      out.bgra.assign(data + CURSOR_HEADER_SIZE, data + CURSOR_HEADER_SIZE + shape_len);
+    } else {
+      out.bgra.clear();
+    }
     return true;
   }
 
