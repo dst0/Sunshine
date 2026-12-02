@@ -346,7 +346,7 @@ namespace webui_auth {
   struct result_t {
     outcome_e outcome;  ///< What happened.
     std::chrono::seconds retry_after {0};  ///< Remaining lockout when `outcome` is `locked_out`.
-    std::string session_token {};  ///< New session token to hand to the client in a cookie (empty when none).
+    std::string session_token {};  ///< Session token to send in a cookie on success: a new one, or the accepted one whose idle lifetime was just renewed (empty when none).
   };
 
   /**

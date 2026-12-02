@@ -710,7 +710,8 @@ namespace confighttp {
       case webui_auth::outcome_e::authenticated:
         if (!result.session_token.empty()) {
           // An unguessable session cookie lets this login keep working while another user on
-          // the same source is locked out.
+          // the same source is locked out. It is re-sent on every success so the browser's
+          // copy (Max-Age) is renewed together with the server-side idle lifetime.
           response->add_header("Set-Cookie", webui_auth::session_cookie_header(result.session_token));
         }
         if (auto slot = std::static_pointer_cast<http::connection_slot_t>(request->connection_context())) {

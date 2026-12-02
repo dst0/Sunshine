@@ -543,7 +543,7 @@ TEST_F(WebUiAuthenticateTest, OnlyTheAdminsSessionTokenPassesALockout) {
     ASSERT_EQ(login.outcome, webui_auth::outcome_e::authenticated);
     ASSERT_EQ(login.session_token.size(), 64u) << "a successful login issues a session token";
     const auto &token = login.session_token;
-    EXPECT_TRUE(attempt_with_session(basic("admin:let me in"), token, source).session_token.empty()) << "a valid token is not reissued";
+    EXPECT_EQ(attempt_with_session(basic("admin:let me in"), token, source).session_token, token) << "an accepted token is renewed and handed back, not replaced";
 
     for (int i = 0; i < 5; ++i) {
       ASSERT_EQ(attempt(basic("admin:guess"), source).outcome, webui_auth::outcome_e::rejected);
@@ -558,6 +558,21 @@ TEST_F(WebUiAuthenticateTest, OnlyTheAdminsSessionTokenPassesALockout) {
     EXPECT_EQ(attempt_with_session(basic("admin:guess"), token, source).outcome, webui_auth::outcome_e::locked_out) << source;
     EXPECT_EQ(attempt_with_session(basic("admin:let me in"), std::string(64, 'a'), source).outcome, webui_auth::outcome_e::locked_out) << source;
     EXPECT_EQ(webui_auth::password_evaluations_for_testing(), evaluations) << source;
+  }
+}
+
+TEST_F(WebUiAuthenticateTest, AnAcceptedTokenIsHandedBackForTheCookieEvenDuringALockout) {
+  const auto login = attempt(basic("admin:let me in"));
+  ASSERT_EQ(login.session_token.size(), 64u);
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(attempt(basic("admin:guess")).outcome, webui_auth::outcome_e::rejected);
+  }
+  // Every accepted request returns the token, so the browser's cookie (Max-Age) is renewed
+  // together with the server-side idle lifetime and never lapses while the tab polls.
+  for (int i = 0; i < 3; ++i) {
+    const auto renewed = attempt_with_session(basic("admin:let me in"), login.session_token);
+    ASSERT_EQ(renewed.outcome, webui_auth::outcome_e::authenticated);
+    EXPECT_EQ(renewed.session_token, login.session_token);
   }
 }
 

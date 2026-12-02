@@ -731,9 +731,9 @@ namespace webui_auth {
     const auto authenticated = [&]() {
       limiter().record_success(source, forget_failures);
       result_t result {outcome_e::authenticated};
-      if (!session_valid) {
-        result.session_token = sessions().issue(header_mac, credentials_fingerprint(read_stored_credentials()), login_limiter_t::clock::now());
-      }
+      // The cookie is (re)sent with every authenticated response, so the browser's copy is
+      // renewed together with the server-side idle lifetime.
+      result.session_token = session_valid ? std::string {*session_token} : sessions().issue(header_mac, credentials_fingerprint(read_stored_credentials()), login_limiter_t::clock::now());
       return result;
     };
     const auto deadline = now + MAX_ATTEMPT_WAIT;

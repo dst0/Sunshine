@@ -883,7 +883,7 @@ TEST_F(ConfigHttpTest, AuthenticateAcceptsValidCredentials) {
   ASSERT_EQ(body, "authenticated");
 }
 
-// Test: a successful login sets an HttpOnly, Secure, SameSite=Strict session cookie, once
+// Test: a successful login sets an HttpOnly, Secure, SameSite=Strict session cookie and re-sends it on use
 TEST_F(ConfigHttpTest, AuthenticateSetsAStrictSessionCookie) {
   SimpleWeb::CaseInsensitiveMultimap headers;
   headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
@@ -899,7 +899,9 @@ TEST_F(ConfigHttpTest, AuthenticateSetsAStrictSessionCookie) {
   headers.emplace("Cookie", set_cookie->second.substr(0, set_cookie->second.find(';')));
   const auto again = client->request("GET", "/auth-test", "", headers);
   ASSERT_EQ(again->status_code, "200 OK");
-  EXPECT_EQ(again->header.find("Set-Cookie"), again->header.end()) << "a valid session is not reissued";
+  const auto renewed = again->header.find("Set-Cookie");
+  ASSERT_NE(renewed, again->header.end()) << "an accepted session cookie is re-sent so the browser renews its Max-Age";
+  EXPECT_EQ(renewed->second, set_cookie->second) << "the same token, renewed, not a new one";
 
   SimpleWeb::CaseInsensitiveMultimap wrong;
   wrong.emplace("Authorization", create_auth_header("testuser", "wrongpass"));
