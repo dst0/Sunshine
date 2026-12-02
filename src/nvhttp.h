@@ -222,6 +222,7 @@ namespace nvhttp {
       std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
       std::string address = {};  ///< Network address from which the pairing request originated.
+      std::string local_address = {};  ///< Server address the request arrived on (groups on-link IPv6 peers by address).
       std::uint64_t connection_id = 0;  ///< Connection carrying the parked response (0 when none).
       std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();  ///< Deadline for completing this pairing session.
     } async_insert_pin;  ///< Async insert pin.

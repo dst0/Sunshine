@@ -856,13 +856,14 @@ namespace nvhttp {
 
   namespace {
     /**
-     * @brief Source a pairing session is charged to (grouped like connection admission).
+     * @brief Source a pairing session is charged to, grouped like connection admission (on-link
+     *        IPv6 peers by address and scope, off-link ones by /64, loopback as one source).
      *
      * @param sess Pairing session.
      * @return Source key.
      */
     std::string pairing_source(const pair_session_t &sess) {
-      return http::connection_source_key(sess.async_insert_pin.address);
+      return http::connection_source_key(sess.async_insert_pin.address, true, sess.async_insert_pin.local_address);
     }
 
     /**
@@ -1354,6 +1355,7 @@ namespace nvhttp {
       fresh_sess.async_insert_pin.salt = get_arg(args, "salt");
       fresh_sess.async_insert_pin.device_name = get_arg(args, "devicename");
       fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
+      fresh_sess.async_insert_pin.local_address = request->local_endpoint().address().to_string();
       if (!pin_stdin) {
         fresh_sess.async_insert_pin.response = response;
         fresh_sess.async_insert_pin.connection_id = request->connection_id();

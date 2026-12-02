@@ -385,9 +385,10 @@ namespace {
    * @param unique_id Client-controlled GameStream unique identifier.
    * @param device_name Client-reported device name.
    * @param address Network address associated with the request.
+   * @param local_address Server address the request arrived on.
    * @return Pairing session ready for insertion into pending storage.
    */
-  pair_session_t pending_session(std::string unique_id, std::string device_name, std::string address) {
+  pair_session_t pending_session(std::string unique_id, std::string device_name, std::string address, std::string local_address = {}) {
     return {
       .client = {
         .uniqueID = std::move(unique_id),
@@ -396,6 +397,7 @@ namespace {
         .salt = "ff5dc6eda99339a8a0793e216c4257c4",
         .device_name = std::move(device_name),
         .address = std::move(address),
+        .local_address = std::move(local_address),
       },
     };
   }
@@ -806,6 +808,30 @@ TEST_F(PairingSessionRegistryTest, PendingSessionStorageIsBoundedPerSource) {
   std::string other_id;
   EXPECT_EQ(insert_pair_session(pending_session("other", "Other", "192.0.2.20"), other_id), pair_session_insert_e::ADDED);
   EXPECT_EQ(get_pending_pairings().size(), 2 * MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE + 1);
+}
+
+TEST_F(PairingSessionRegistryTest, OnLinkIpv6HostsEachGetTheirOwnShare) {
+  const auto count = [](const std::string_view name) {
+    return std::ranges::count_if(get_pending_pairings(), [name](const auto &entry) {
+      return entry.name == name;
+    });
+  };
+  std::string pairing_id;
+  // Hosts on the server's own /64 are separate hosts, as for connections.
+  for (int index = 0; index < 8; ++index) {
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("lan-{}", index), "lan", std::format("2001:db8:1:2::{}", index + 1), "2001:db8:1:2::ff"), pairing_id), pair_session_insert_e::ADDED);
+  }
+  EXPECT_EQ(count("lan"), 8) << "neighbours on the host's own /64 must not share one host's sessions";
+  // Off-link addresses in one /64 are still one host.
+  for (int index = 0; index < 8; ++index) {
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("wan-{}", index), "wan", std::format("2001:db8:9:9::{}", index + 1), "2001:db8:1:2::ff"), pairing_id), pair_session_insert_e::ADDED);
+  }
+  EXPECT_EQ(count("wan"), static_cast<std::ptrdiff_t>(MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE));
+  // Link-local hosts are on-link too.
+  for (int index = 0; index < 6; ++index) {
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("ll-{}", index), "ll", std::format("fe80::{}%2", index + 1), "fe80::ff%2"), pairing_id), pair_session_insert_e::ADDED);
+  }
+  EXPECT_EQ(count("ll"), 6);
 }
 
 TEST_F(PairingSessionRegistryTest, AFullStoreReplacesTheOldestSessionOfTheHeaviestSource) {
