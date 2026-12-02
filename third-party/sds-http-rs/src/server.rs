@@ -186,11 +186,11 @@ impl ConnectionControl {
         })
     }
 
-    /// A handler is running for a request received in full, or its response is parked (e.g. a
-    /// pairing request waiting for the PIN, a password check). Cleared as soon as the response
-    /// is ready. Admission control evicts busy connections only from sources above their fair
-    /// share. A TLS handshake, a request still being received or a response being written is
-    /// never busy: a peer could stall any of them cheaply.
+    /// A handler is running for a request received in full (e.g. a password check), or its
+    /// response is parked (e.g. a pairing request waiting for the PIN). Cleared as soon as the
+    /// response is ready. Admission control evicts busy connections only from source groups
+    /// above their fair share. A TLS handshake, a request still being received or a response
+    /// being written is never busy: a peer could stall any of them cheaply.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
