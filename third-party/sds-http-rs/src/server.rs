@@ -168,6 +168,61 @@ impl Drop for UpgradeClosedGuard {
     }
 }
 
+/// Per-connection handle shared with the embedder: lets admission control close a connection it
+/// evicts and mark it authenticated, which lifts the pre-authentication lifetime cap.
+pub struct ConnectionControl {
+    close_tx: watch::Sender<bool>,
+    authenticated: AtomicBool,
+    busy: AtomicBool,
+}
+
+impl ConnectionControl {
+    pub fn new() -> Arc<Self> {
+        let (close_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            close_tx,
+            authenticated: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+        })
+    }
+
+    /// A handler is running for a request received in full (e.g. a password check), or its
+    /// response is parked (e.g. a pairing request waiting for the PIN). Cleared as soon as the
+    /// response is ready. Admission control evicts a busy connection only to enforce its own
+    /// source's or group's cap, when a full pool takes from a group above its fair share, or when
+    /// the pool reaches twice its size. A TLS handshake, a request still being received or a
+    /// response being written is never busy: a peer could stall any of them cheaply.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::Release);
+    }
+
+    /// Ask the connection task to drop the connection at its next await point.
+    pub fn close(&self) {
+        self.close_tx.send_replace(true);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.close_tx.borrow()
+    }
+
+    /// The connection authenticated: it is no longer subject to `pre_auth_lifetime_ms`.
+    pub fn mark_authenticated(&self) {
+        self.authenticated.store(true, Ordering::Release);
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.close_tx.subscribe()
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -198,11 +253,27 @@ pub enum ResponseAction {
 
 pub struct ResponseSenderHandle {
     tx: Option<oneshot::Sender<ResponseAction>>,
+    wait_limit_ms: Arc<AtomicU64>,
 }
 
 impl ResponseSenderHandle {
     pub fn new(tx: oneshot::Sender<ResponseAction>) -> Self {
-        Self { tx: Some(tx) }
+        Self::with_wait_limit(tx, Arc::new(AtomicU64::new(0)))
+    }
+
+    /// `wait_limit_ms` is read by the connection after the handler returns.
+    pub fn with_wait_limit(tx: oneshot::Sender<ResponseAction>, wait_limit_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            tx: Some(tx),
+            wait_limit_ms,
+        }
+    }
+
+    /// Let the connection wait up to `ms` for this response instead of `timeout_content_secs`
+    /// (a handler parks it, e.g. a pairing request waiting for the operator's PIN). Must be
+    /// called before the handler returns.
+    pub fn set_wait_limit_ms(&self, ms: u64) {
+        self.wait_limit_ms.store(ms, Ordering::Release);
     }
 
     pub fn send(mut self, bytes: Vec<u8>, close_connection: bool) {
@@ -285,6 +356,10 @@ pub struct ServerCallbacks {
     pub attach_request_body: extern "C" fn(*mut c_void, *mut c_void, *const u8, usize),
     pub dispatch_request: extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle),
     pub on_error: Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize)>,
+    /// Hands the embedder its own reference to the connection's control (released through the
+    /// FFI), before `on_connection_accepted`.
+    pub attach_connection_control:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut crate::ffi::SdsHttpConnectionControl)>,
 }
 
 // Safety: C++ ServerBase lifetime outlives the Rust runtime and all callbacks guard with ScopeRunner
@@ -337,6 +412,14 @@ pub struct ServerSettings {
     pub key_file: Option<String>,
     pub verify_file: Option<String>,
     pub require_client_cert: bool,
+    /// Deadline for the TLS handshake and for the first byte of the first request, in
+    /// milliseconds, so silent unauthenticated sockets release their admission slot quickly.
+    /// Zero falls back to `timeout_request_secs`.
+    pub timeout_handshake_ms: u64,
+    /// Longest time a connection may stay open before the embedder marks it authenticated
+    /// (handshake, request reads, response writes and keep-alive idle time all count; time spent
+    /// waiting for the embedder's own response does not). Zero disables the cap.
+    pub pre_auth_lifetime_ms: u64,
 }
 
 struct CxxConnectionGuard {
@@ -637,6 +720,27 @@ fn timeout_duration(secs: i64) -> Option<Duration> {
     }
 }
 
+/// Handshake and first-byte deadline; falls back to the request timeout when unset.
+fn handshake_duration(settings: &ServerSettings) -> Option<Duration> {
+    if settings.timeout_handshake_ms > 0 {
+        Some(Duration::from_millis(settings.timeout_handshake_ms))
+    } else {
+        timeout_duration(settings.timeout_request_secs)
+    }
+}
+
+/// Earlier of two optional deadlines.
+fn earliest(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
 async fn run_with_timeout<F, T>(dur: Option<Duration>, fut: F) -> Result<T, ()>
 where
     F: std::future::Future<Output = T>,
@@ -667,11 +771,45 @@ async fn handle_connection(
     tls_acceptor: Option<TlsAcceptor>,
     settings: ServerSettings,
     callbacks: Arc<ServerCallbacks>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
+    let control = ConnectionControl::new();
+    let mut close_rx = control.subscribe();
+    // An eviction drops the whole connection future: the socket closes and the embedder's
+    // connection object goes away once in-flight callbacks return.
+    tokio::select! {
+        biased;
+        _ = wait_close(&mut close_rx) => {}
+        _ = serve_connection(stream, local_addr, remote_addr, tls_acceptor, settings, callbacks, shutdown_rx, control.clone()) => {}
+    }
+}
+
+/// Text form of a peer address. A link-local IPv6 peer keeps its scope (`fe80::1%2`): the same
+/// link-local address on two interfaces is two different hosts.
+pub fn peer_address_string(addr: &SocketAddr) -> String {
+    match addr {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 && (v6.ip().segments()[0] & 0xffc0) == 0xfe80 => {
+            format!("{}%{}", v6.ip(), v6.scope_id())
+        }
+        _ => addr.ip().to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    tls_acceptor: Option<TlsAcceptor>,
+    settings: ServerSettings,
+    callbacks: Arc<ServerCallbacks>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    control: Arc<ConnectionControl>,
+) {
+    let accepted_at = tokio::time::Instant::now();
     let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let local_str = local_addr.ip().to_string();
-    let remote_str = remote_addr.ip().to_string();
+    let remote_str = peer_address_string(&remote_addr);
     let local_port = local_addr.port();
     let remote_port = remote_addr.port();
 
@@ -704,6 +842,22 @@ async fn handle_connection(
         }
     };
 
+    if let Some(attach) = callbacks.attach_connection_control {
+        let ud = callbacks.user_data;
+        let g = conn_guard.clone();
+        let handle = Box::into_raw(Box::new(crate::ffi::SdsHttpConnectionControl(control.clone()))) as usize;
+        let _ = tokio::task::spawn_blocking(move || {
+            attach(ud as *mut c_void, g.ptr, handle as *mut crate::ffi::SdsHttpConnectionControl)
+        })
+        .await;
+    }
+
+    let pre_auth_deadline = if settings.pre_auth_lifetime_ms > 0 {
+        Some(accepted_at + Duration::from_millis(settings.pre_auth_lifetime_ms))
+    } else {
+        None
+    };
+
     if let Some(on_accepted) = callbacks.on_connection_accepted {
         let ud = callbacks.user_data;
         let g = conn_guard.clone();
@@ -715,13 +869,14 @@ async fn handle_connection(
         }
     }
 
-    let req_timeout = timeout_duration(settings.timeout_request_secs);
+    let hs_timeout = handshake_duration(&settings);
 
     if let Some(acceptor) = tls_acceptor {
+        // The handshake is not busy: a peer can stall one cheaply, so it stays evictable.
         let hs_res = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown_rx) => return,
-            res = run_with_timeout(req_timeout, acceptor.accept(stream)) => res,
+            res = run_with_timeout(hs_timeout, acceptor.accept(stream)) => res,
         };
 
         let mut tls_stream = match hs_res {
@@ -821,6 +976,8 @@ async fn handle_connection(
             &settings,
             &callbacks,
             &mut shutdown_rx,
+            &control,
+            pre_auth_deadline,
         )
         .await;
     } else {
@@ -845,6 +1002,8 @@ async fn handle_connection(
             &settings,
             &callbacks,
             &mut shutdown_rx,
+            &control,
+            pre_auth_deadline,
         )
         .await;
     }
@@ -861,10 +1020,21 @@ async fn run_http_loop<S>(
     settings: &ServerSettings,
     callbacks: &Arc<ServerCallbacks>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    control: &Arc<ConnectionControl>,
+    pre_auth_deadline: Option<tokio::time::Instant>,
 ) where
     S: AsyncRead + AsyncWrite + StreamSockOpt + Unpin,
 {
+    // The lifetime cap only binds until the embedder marks the connection authenticated.
+    let unauthenticated_deadline = || {
+        if control.is_authenticated() {
+            None
+        } else {
+            pre_auth_deadline
+        }
+    };
     let req_timeout = timeout_duration(settings.timeout_request_secs);
+    let first_byte_timeout = handshake_duration(settings);
     let content_timeout = timeout_duration(settings.timeout_content_secs);
     let max_header = settings.max_request_header_size.max(1);
     let max_body = settings.max_request_streambuf_size;
@@ -876,6 +1046,13 @@ async fn run_http_loop<S>(
         // 1. Read request head up to \r\n\r\n within a single req_timeout deadline across reads
         //    so slowloris 1-byte drips cannot extend the header deadline.
         let head_deadline = req_timeout.map(|d| tokio::time::Instant::now() + d);
+        // The first request must start within the short pre-authentication deadline; later
+        // keep-alive requests only use the regular header deadline.
+        let first_byte_deadline = if served_any {
+            None
+        } else {
+            first_byte_timeout.map(|d| tokio::time::Instant::now() + d)
+        };
         let head_end = loop {
             match scan_head_end(&read_buf, max_header) {
                 Ok(Some(idx)) => break idx,
@@ -904,10 +1081,18 @@ async fn run_http_loop<S>(
                 }
             }
 
+            let read_deadline = earliest(
+                if read_buf.is_empty() {
+                    earliest(head_deadline, first_byte_deadline)
+                } else {
+                    head_deadline
+                },
+                unauthenticated_deadline(),
+            );
             let read_res = tokio::select! {
                 biased;
                 _ = wait_shutdown(shutdown_rx) => return,
-                res = run_until_deadline(head_deadline, stream.read(&mut tmp)) => res,
+                res = run_until_deadline(read_deadline, stream.read(&mut tmp)) => res,
             };
 
             match read_res {
@@ -1034,10 +1219,14 @@ async fn run_http_loop<S>(
             }
             if body_buf.len() < body_len {
                 body_buf.reserve(body_len - body_buf.len());
+                let body_deadline = earliest(
+                    content_timeout.map(|d| tokio::time::Instant::now() + d),
+                    unauthenticated_deadline(),
+                );
                 let read_body_res = tokio::select! {
                     biased;
                     _ = wait_shutdown(shutdown_rx) => return,
-                    res = run_with_timeout(content_timeout, async {
+                    res = run_until_deadline(body_deadline, async {
                         while body_buf.len() < body_len {
                             let needed = (body_len - body_buf.len()).min(tmp.len());
                             let n = stream.read(&mut tmp[..needed]).await?;
@@ -1090,9 +1279,14 @@ async fn run_http_loop<S>(
             .await;
         }
 
-        // 5. Dispatch C++ handler and await oneshot response.
-        let (tx, rx) = oneshot::channel();
-        let sender_addr = Box::into_raw(Box::new(ResponseSenderHandle::new(tx))) as usize;
+        // 5. Dispatch C++ handler and await oneshot response. While the handler runs or its
+        // response is parked the connection is protected; reading the request before and
+        // writing the response after are not (a peer could stall either cheaply).
+        control.set_busy(true);
+        let (tx, mut rx) = oneshot::channel();
+        let wait_limit_ms = Arc::new(AtomicU64::new(0));
+        let sender_addr =
+            Box::into_raw(Box::new(ResponseSenderHandle::with_wait_limit(tx, wait_limit_ms.clone()))) as usize;
         {
             let cb = callbacks.clone();
             let rg = req_guard.clone();
@@ -1106,28 +1300,67 @@ async fn run_http_loop<S>(
             .await;
         }
 
-        let action = tokio::select! {
-            biased;
-            _ = wait_shutdown(shutdown_rx) => return,
-            res = run_with_timeout(content_timeout, rx) => {
-                match res {
-                    Ok(Ok(act)) => act,
-                    Ok(Err(_)) => return,
-                    Err(()) => {
+        // A handler that parks its response may extend the wait; meanwhile the socket is watched
+        // so that a client that went away releases its connection (and parked state) at once.
+        let waiting_since = tokio::time::Instant::now();
+        let deadline_for = |limit_ms: u64| {
+            match limit_ms {
+                0 => content_timeout,
+                ms => Some(Duration::from_millis(ms)),
+            }
+            .map(|d| waiting_since + d)
+        };
+        let mut response_deadline = deadline_for(wait_limit_ms.load(Ordering::Acquire));
+        let action = loop {
+            let watch_peer = read_buf.len() < max_header;
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => return,
+                res = run_until_deadline(response_deadline, &mut rx) => {
+                    match res {
+                        Ok(Ok(act)) => break act,
+                        Ok(Err(_)) => return,
+                        Err(()) => {
+                            // A handler that parked its response from another thread may have
+                            // extended the wait after it began.
+                            let extended = deadline_for(wait_limit_ms.load(Ordering::Acquire));
+                            if let (Some(new_deadline), Some(old_deadline)) = (extended, response_deadline) {
+                                if new_deadline > old_deadline && new_deadline > tokio::time::Instant::now() {
+                                    response_deadline = extended;
+                                    continue;
+                                }
+                            }
+                            emit_error(
+                                callbacks,
+                                Some(conn_guard),
+                                Some(&req_guard),
+                                ErrorKind::TimedOut,
+                                "response timeout",
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                read = stream.read(&mut tmp), if watch_peer => match read {
+                    Ok(n) if n > 0 => read_buf.extend_from_slice(&tmp[..n]),
+                    _ => {
                         emit_error(
                             callbacks,
                             Some(conn_guard),
                             Some(&req_guard),
-                            ErrorKind::TimedOut,
-                            "response timeout",
+                            ErrorKind::Eof,
+                            "peer closed while waiting for the response",
                         )
                         .await;
                         return;
                     }
-                }
+                },
             }
         };
 
+        // The response is ready: writing it is not protected.
+        control.set_busy(false);
         let (bytes, close_after) = match action {
             ResponseAction::Abort => return,
             ResponseAction::Upgrade {
@@ -1244,6 +1477,18 @@ async fn run_http_loop<S>(
         served_any = true;
 
         if close_after {
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
+            return;
+        }
+        if unauthenticated_deadline().is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            emit_error(
+                callbacks,
+                Some(conn_guard),
+                None,
+                ErrorKind::TimedOut,
+                "pre-authentication lifetime exceeded",
+            )
+            .await;
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
             return;
         }

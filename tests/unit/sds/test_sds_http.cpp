@@ -11,6 +11,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -36,6 +37,7 @@
 // local includes
 #include <src/config.h>
 #include <src/crypto.h>
+#include <src/httpcommon.h>
 #include <src/nvhttp.h>
 #include <src/sds/http.h>
 #include <src/sds/lossless_codec.h>
@@ -579,6 +581,10 @@ namespace {
       transport_limits.client_bytes = 64 * 1024;
       transport_limits.content_timeout = 5;
     }
+    void configure_transport_server() override {
+      // These tests keep verified sockets idle before their first request.
+      https_server->config.timeout_handshake_ms = 10000;
+    }
   };
 
   /** @brief A short body timeout is isolated from quota/collision timing tests. */
@@ -617,6 +623,156 @@ namespace {
     }
     std::mutex retained_mutex;  ///< Protects the test observer.
     std::shared_ptr<sds::http::https_server_t::Request> retained;  ///< Independent Request owner.
+  };
+
+  /** @brief Silent TCP peers that never start TLS, each bound to a chosen loopback source address. */
+  struct silent_peers_t {
+    /**
+     * @brief Connect sockets that send nothing.
+     *
+     * @param source Local source address (any 127.0.0.0/8 address works on Linux).
+     * @param port Server port.
+     * @param count Number of sockets.
+     */
+    void open(const char *source, unsigned short port, int count) {
+      for (int i = 0; i < count; ++i) {
+        auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+        boost::system::error_code ec;
+        socket->open(boost::asio::ip::tcp::v4(), ec);
+        socket->bind({boost::asio::ip::make_address(source), 0}, ec);
+        socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+        ASSERT_FALSE(ec) << source << ": " << ec.message();
+        socket->non_blocking(true);
+        sockets.push_back(std::move(socket));
+      }
+    }
+
+    /**
+     * @brief Count sockets the server has not closed yet.
+     *
+     * @return Open sockets.
+     */
+    std::size_t open_count() {
+      std::size_t open = 0;
+      for (auto &socket : sockets) {
+        std::array<char, 64> buffer {};
+        boost::system::error_code ec;
+        socket->read_some(boost::asio::buffer(buffer), ec);
+        if (ec == boost::asio::error::would_block) {
+          ++open;
+        }
+      }
+      return open;
+    }
+
+    /**
+     * @brief Wait until the server closed every socket.
+     *
+     * @param limit Maximum wait.
+     * @return Time until all were closed, or no value on timeout.
+     */
+    std::optional<std::chrono::steady_clock::duration> wait_all_closed(std::chrono::seconds limit) {
+      const auto started = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() - started < limit) {
+        if (open_count() == 0) {
+          return std::chrono::steady_clock::now() - started;
+        }
+        std::this_thread::sleep_for(20ms);
+      }
+      return std::nullopt;
+    }
+
+    boost::asio::io_context io;  ///< Socket context (never run).
+    std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> sockets;  ///< Connected sockets.
+  };
+
+  /** @brief Production server plus two GameStream-style handlers that expose handler concurrency. */
+  class SdsSerializedHandlersHttpTest: public SdsHttpTest {
+  protected:
+    void configure_transport_server() override {
+      https_server->resource["^/test-hold$"]["GET"] = [this](auto response, auto) {
+        entered.set_value();
+        released.wait();
+        response->write(SimpleWeb::StatusCode::success_ok, "held");
+      };
+      https_server->resource["^/test-probe$"]["GET"] = [this](auto response, auto) {
+        ++probes;
+        response->write(SimpleWeb::StatusCode::success_ok, "probe");
+      };
+    }
+    void TearDown() override {
+      release_hold();
+      SdsHttpTest::TearDown();
+    }
+    /** @brief Let `/test-hold` return. */
+    void release_hold() {
+      std::call_once(release_once, [this]() {
+        release.set_value();
+      });
+    }
+    std::promise<void> entered;  ///< Set when `/test-hold` runs.
+    std::promise<void> release;  ///< Ends `/test-hold`.
+    std::shared_future<void> released = release.get_future().share();  ///< Waited on by `/test-hold`.
+    std::once_flag release_once;  ///< Releases exactly once.
+    std::atomic_int probes {0};  ///< `/test-probe` executions.
+  };
+
+  /**
+   * @brief Small pre-auth pool and short deadlines; loopback aliases stand in for separate LAN hosts.
+   */
+  class SdsPreAuthHttpTest: public SdsHttpTest {
+  protected:
+    void configure_transport_limits() override {
+      transport_limits.pre_auth_connections = 16;
+      transport_limits.pre_auth_per_source = 4;
+      transport_limits.pre_auth_lifetime = 1500ms;
+      transport_limits.pre_auth_loopback_is_one_source = false;
+    }
+    void configure_transport_server() override {
+      https_server->config.timeout_handshake_ms = 1000;
+    }
+  };
+
+  /** @brief Opens silent (or stalled) sockets from rotating loopback aliases until stopped. */
+  class connect_flood_t {
+  public:
+    /**
+     * @brief Start flooding.
+     *
+     * @param port Server port.
+     * @param sources Source addresses used in turn.
+     * @param interval Pause between connections.
+     * @param payload Bytes written right after connecting, then the socket stalls (e.g. the start
+     *        of a TLS record to stall a handshake); empty for silent sockets.
+     */
+    connect_flood_t(unsigned short port, std::vector<std::string> sources, std::chrono::milliseconds interval, std::string payload = {}):
+        thread_([this, port, sources = std::move(sources), interval, payload = std::move(payload)](std::stop_token stop) {
+          boost::asio::io_context io;
+          std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+          for (std::size_t i = 0; !stop.stop_requested(); ++i) {
+            auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+            boost::system::error_code ec;
+            socket->open(boost::asio::ip::tcp::v4(), ec);
+            socket->bind({boost::asio::ip::make_address(sources[i % sources.size()]), 0}, ec);
+            socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+            if (!ec && !payload.empty()) {
+              boost::asio::write(*socket, boost::asio::buffer(payload), ec);
+            }
+            if (!ec) {
+              held.push_back(std::move(socket));
+              ++opened;
+            }
+            if (held.size() > 400) {
+              held.erase(held.begin(), held.begin() + 200);
+            }
+            std::this_thread::sleep_for(interval);
+          }
+        }) {}
+
+    std::atomic_size_t opened {0};  ///< Connections opened so far.
+
+  private:
+    std::jthread thread_;  ///< Flooding thread.
   };
 
   /** @brief Two large outputs fit globally, only one fits per certificate. */
@@ -688,7 +844,7 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   raw_peer_t first(https_port, client_a);
   raw_peer_t second(https_port, client_a);
   raw_peer_t third(https_port, client_a);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 3; }));
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 3 && usage.pre_auth_connections == 0; }));
   raw_peer_t denied_client(https_port, client_a);
   denied_client.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_EQ(denied_client.drain(), 0u);
@@ -696,10 +852,160 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   raw_peer_t other(https_port, client_b);
   ASSERT_FALSE(other.error);
   ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 4; }));
+  // The verified-connection budget is charged after client verification, so a fifth verified
+  // socket finishes TLS and is then closed without serving a request.
   raw_peer_t denied_global(https_port, client_b);
-  EXPECT_TRUE(denied_global.error) << "global cap must refuse before TLS processing";
+  denied_global.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_EQ(denied_global.drain(), 0u);
+  EXPECT_NE(denied_global.error, boost::asio::error::timed_out);
   first.reset(); second.reset(); third.reset(); other.reset();
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 0 && usage.pre_auth_connections == 0; }));
+}
+
+TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
+  // An unpaired LAN peer opens more silent sockets than the whole 64-connection budget.
+  silent_peers_t attacker;
+  attacker.open("127.0.0.2", https_port, 80);
+  // Loopback is one source (like the paired clients here): let every accept callback run, so
+  // the newest sockets of that source are the clients' own.
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 72; }));
+
+  // Paired clients still connect and complete requests.
+  auto a = client(&client_a);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);
+  auto b = client(&client_b);
+  EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200);
+
+  // The 2 s handshake deadline closes the silent sockets that were admitted (well before the
+  // 5 s request timeout that used to bound them); the others were refused at once.
+  const auto closed_after = attacker.wait_all_closed(6s);
+  ASSERT_TRUE(closed_after) << attacker.open_count() << " silent sockets still open";
+  EXPECT_LT(*closed_after, 4s);
+}
+
+TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
+  silent_peers_t peers;
+  peers.open("127.0.0.2", https_port, 10);
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 4 && usage.pre_auth_evicted == 6; })) << "per-source cap";
+  peers.open("127.0.0.3", https_port, 10);
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8; }));
+  for (const auto *source : {"127.0.0.4", "127.0.0.5", "127.0.0.6"}) {
+    peers.open(source, https_port, 10);
+  }
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; })) << "pool cap across sources";
+  EXPECT_EQ(transport->usage().connections, 0u) << "unverified sockets never charge the verified budget";
+
+  // The handshake deadline releases every admitted silent socket.
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 0; }));
+  EXPECT_TRUE(peers.wait_all_closed(3s));
+
+  // A verified socket moves to the verified budget and frees its pre-auth slot.
+  raw_peer_t verified(https_port, client_a);
+  ASSERT_FALSE(verified.error);
+  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 1 && usage.pre_auth_connections == 0; }));
+}
+
+TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
+  // A LAN peer with four addresses keeps its sockets filling the pool and opens new ones all the
+  // time, so freed slots are contested; newcomers displace the heaviest sources' oldest sockets.
+  silent_peers_t peers;
+  for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    peers.open(source, https_port, 6);
+  }
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; }));
+  connect_flood_t flood {https_port, {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}, 5ms};
+
+  for (int round = 0; round < 5; ++round) {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200) << "round " << round;
+    auto b = client(&client_b);
+    EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200) << "round " << round;
+    std::this_thread::sleep_for(300ms);
+  }
+  EXPECT_GT(flood.opened.load(), 100u);
+  EXPECT_GT(transport->usage().pre_auth_evicted, 50u);
+}
+
+TEST_F(SdsPreAuthHttpTest, StalledHandshakeFloodFromManyAliasesCannotLockOutPairedClients) {
+  // Eight addresses keep starting TLS handshakes and stalling them after a record header, more
+  // than twice the pool. A stalled handshake must stay evictable, so paired clients get in.
+  std::vector<std::string> aliases;
+  for (int i = 2; i < 10; ++i) {
+    aliases.push_back(std::format("127.0.0.{}", i));
+  }
+  connect_flood_t flood {https_port, aliases, 2ms, std::string {"\x16\x03\x01", 3}};
+  std::this_thread::sleep_for(500ms);
+
+  for (int round = 0; round < 5; ++round) {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200) << "round " << round;
+    auto b = client(&client_b);
+    EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200) << "round " << round;
+    std::this_thread::sleep_for(200ms);
+  }
+  EXPECT_GT(flood.opened.load(), 200u);
+  EXPECT_LE(transport->usage().pre_auth_connections, 32u);
+}
+
+TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {
+  // Any local user can bind every 127.0.0.0/8 address: together they get one source's share.
+  silent_peers_t peers;
+  for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    peers.open(source, https_port, 10);
+  }
+  EXPECT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 32; }));
+  EXPECT_LE(transport->usage().pre_auth_connections, 8u);
+  auto a = client(&client_a);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersRunOneAtATimeWhileSdsStaysConcurrent) {
+  auto holder = client(&client_a);
+  auto held = std::async(std::launch::async, [&]() {
+    return send(*holder, "GET", "/test-hold");
+  });
+  ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+  auto prober = client(&client_b);
+  auto probe = std::async(std::launch::async, [&]() {
+    return send(*prober, "GET", "/test-probe");
+  });
+  EXPECT_EQ(probe.wait_for(300ms), std::future_status::timeout) << "a second GameStream handler must wait for the running one";
+  EXPECT_EQ(probes.load(), 0);
+
+  // `/sds` only enqueues work and never waits for a GameStream handler.
+  auto sds_client = client(&client_b);
+  EXPECT_EQ(send(*sds_client, "GET", "/sds/v1/capabilities").status, 200);
+
+  release_hold();
+  ASSERT_EQ(held.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(held.get().status, 200);
+  ASSERT_EQ(probe.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(probe.get().status, 200);
+  EXPECT_EQ(probes.load(), 1);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersShareTheHostStateLockWithTheWebUi) {
+  for (const auto *path : {"/sds", "/sds/v1/events", "/pair"}) {
+    EXPECT_TRUE(nvhttp::handler_runs_outside_host_state_lock(path)) << path;
+  }
+  for (const auto *path : {"/launch", "/resume", "/cancel", "/serverinfo", "/applist", "/sdsx", "/pairing"}) {
+    EXPECT_FALSE(nvhttp::handler_runs_outside_host_state_lock(path)) << path;
+  }
+
+  auto prober = client(&client_a);
+  std::future<result_t> probe;
+  {
+    const auto host_state = http::lock_host_state();
+    probe = std::async(std::launch::async, [&]() {
+      return send(*prober, "GET", "/test-probe");
+    });
+    EXPECT_EQ(probe.wait_for(300ms), std::future_status::timeout) << "a Web UI writer holding the lock delays GameStream handlers";
+    auto sds_client = client(&client_b);
+    EXPECT_EQ(send(*sds_client, "GET", "/sds/v1/capabilities").status, 200);
+  }
+  ASSERT_EQ(probe.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(probe.get().status, 200);
 }
 
 TEST_F(SdsHttpTest, AmbiguousFramingAndOversizedHeadersCloseBeforeDispatch) {

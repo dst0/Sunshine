@@ -29,6 +29,7 @@
 #include "entry_handler.h"
 #include "file_handler.h"
 #include "logging.h"
+#include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "rtsp.h"
@@ -2131,6 +2132,10 @@ namespace config {
 
     string_restricted_f(vars, "address_family", sunshine.address_family, {"ipv4"sv, "both"sv});
     string_f(vars, "bind_address", sunshine.bind_address);
+    // IPv6 is off by default ("ipv4" above); with it on, address-based fairness has a known limit.
+    if (const auto fairness_warning = net::ipv6_fairness_warning(net::af_from_enum_string(sunshine.address_family))) {
+      BOOST_LOG(warning) << "config: "sv << *fairness_warning;
+    }
 
     bool upnp = false;
     bool_f(vars, "upnp"s, upnp);

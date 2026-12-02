@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -171,8 +172,26 @@ namespace sds {
       return std::nullopt;
     }
 
-    reply_t write_staged_chunk(staged_upload_entry_t &entry, std::uint64_t offset, std::string_view data) {
-      if (!entry.started || entry.committed || !entry.part_file) {
+    /**
+     * @brief Append one chunk to a staged drop/offer entry, keeping the staging free-space floor.
+     *
+     * @param entry Entry being written.
+     * @param offset Chunk offset (must equal the bytes received so far).
+     * @param data Chunk bytes.
+     * @param stage Stage directory holding the entry (its filesystem is re-checked for every chunk).
+     * @param floor Bytes that must stay free after the write (file_clipboard::staging_floor()).
+     * @param reservation Declared-size reservation, told about the bytes that reached the disk.
+     * @return 200 with the new offset, or the failure.
+     */
+    reply_t write_staged_chunk(
+      staged_upload_entry_t &entry,
+      std::uint64_t offset,
+      std::string_view data,
+      const file_clipboard::chunk_stage_t *stage,
+      std::uint64_t floor,
+      file_clipboard::staging_reservation_t *reservation
+    ) {
+      if (!entry.started || entry.committed || !entry.part_file || !stage) {
         return reply_t::failure(409, "conflict", "upload entry is not open");
       }
       if (offset != entry.received) {
@@ -184,6 +203,11 @@ namespace sds {
         return reply_t::failure(413, "too_large", "chunk exceeds declared entry size");
       }
       if (!data.empty()) {
+        // S11: like uploads, every staged chunk re-checks the floor (other writers may have used
+        // the space since the stage was created; the stage may be RAM-backed).
+        if (const auto free = stage->free_space(); !free || *free < floor || *free - floor < data.size()) {
+          return reply_t::failure(507, "insufficient_space", "staging write would cross the free-space floor");
+        }
         if (auto ec = entry.part_file->write_at(offset, data); ec) {
           return reply_t::failure(500, "internal", "failed to write staged chunk");
         }
@@ -191,8 +215,32 @@ namespace sds {
           return reply_t::failure(500, "internal", "failed to hash staged chunk");
         }
         entry.received += data.size();
+        if (reservation) {
+          reservation->written(data.size());
+        }
       }
       return reply_t::success(200, nlohmann::json {{"offset", entry.received}});
+    }
+
+    /**
+     * @brief Global staging budget: two maximum-size transfers.
+     *
+     * @param file_max Per-transfer maximum.
+     * @return Global declared-byte budget (saturating).
+     */
+    std::uint64_t staging_global_max(std::uint64_t file_max) {
+      return file_max > std::numeric_limits<std::uint64_t>::max() / 2 ? std::numeric_limits<std::uint64_t>::max() : file_max * 2;
+    }
+
+    /**
+     * @brief Reply for a client that already has the maximum number of uploads and drops open.
+     *
+     * @return 429 reply with Retry-After.
+     */
+    reply_t too_many_transfers() {
+      auto reply = reply_t::failure(429, "rate_limited", "too many concurrent uploads");
+      reply.headers.emplace_back("Retry-After", "1");
+      return reply;
     }
 
     std::optional<reply_t> finalize_staged_entry(
@@ -1551,6 +1599,10 @@ namespace sds {
               }
               switch (op) {
                 case op_e::upload_create:
+                  if (files_->open_uploads(cert) + open_drops(cert) >= options_.files.uploads_max) {
+                    respond(too_many_transfers());
+                    return;
+                  }
                   respond(files_->create(cert, body));
                   return;
                 case op_e::upload_chunk:
@@ -1704,6 +1756,7 @@ namespace sds {
         std::string mime;
         std::uint64_t total_size = 0;
         std::shared_ptr<file_clipboard::chunk_stage_t> client_stage;
+        std::shared_ptr<file_clipboard::staging_reservation_t> reservation;  ///< Declared size, held until completion or retirement.
         std::vector<std::string> client_entry_order;
         std::map<std::string, staged_upload_entry_t> client_entries;
         bool completed = false;
@@ -1721,6 +1774,7 @@ namespace sds {
         double ny = 0.0;
         std::uint64_t total_size = 0;
         std::shared_ptr<file_clipboard::chunk_stage_t> stage;
+        std::shared_ptr<file_clipboard::staging_reservation_t> reservation;  ///< Declared size, released with the drop.
         std::vector<staged_upload_entry_t> entries;
         std::chrono::steady_clock::time_point touched_at = worker_t::clock::now();
       };
@@ -1747,6 +1801,7 @@ namespace sds {
         {
           std::lock_guard lock {offer->mutex};
           offer->failed = true;
+          offer->reservation.reset();
         }
         if (offer->from_client && file_clipboard_backend_) {
           file_clipboard_backend_->fail_lazy_offer(offer->offer_id);
@@ -2160,9 +2215,21 @@ namespace sds {
               }
 
               if (op == op_e::clipboard_offer_cancel) {
+                {
+                  std::lock_guard lock {offer->mutex};
+                  if (!offer->from_client || offer->cert != cert) {
+                    // Only the client that published an offer may withdraw it.
+                    respond(reply_t::failure(404, "not_found", "unknown offer"));
+                    return;
+                  }
+                }
                 retire_offer_object(offer);
-                std::lock_guard lock {lazy_mutex_};
-                lazy_offers_.erase(offer_id);
+                {
+                  std::lock_guard lock {lazy_mutex_};
+                  if (const auto it = lazy_offers_.find(offer_id); it != lazy_offers_.end() && it->second == offer) {
+                    lazy_offers_.erase(it);
+                  }
+                }
                 respond(reply_t::success(200, nlohmann::json {{"cancelled", true}}));
                 return;
               }
@@ -2179,11 +2246,18 @@ namespace sds {
                   return;
                 }
                 if (!offer->client_stage) {
-                  offer->client_stage = file_clipboard::create_chunk_stage(offer->total_size, options_.files.min_free_space);
+                  auto reservation = staging_.reserve(cert, offer->total_size);
+                  if (!reservation) {
+                    respond(reply_t::failure(507, "insufficient_space", "staging budget exhausted"));
+                    return;
+                  }
+                  // Leave room for every other drop/offer's declared bytes that are not on disk yet.
+                  offer->client_stage = file_clipboard::create_chunk_stage(staging_.unwritten(), options_.files.min_free_space);
                   if (!offer->client_stage) {
                     respond(reply_t::failure(507, "insufficient_space", "insufficient staging space"));
                     return;
                   }
+                  offer->reservation = std::move(reservation);
                 }
                 const bool already_started = it->second.started;
                 if (auto err = start_staged_entry(it->second, *offer->client_stage)) {
@@ -2205,7 +2279,7 @@ namespace sds {
                   respond(reply_t::failure(404, "not_found", "unknown entry"));
                   return;
                 }
-                respond(write_staged_chunk(it->second, *offset, body));
+                respond(write_staged_chunk(it->second, *offset, body, offer->client_stage.get(), file_clipboard::staging_floor(options_.files.min_free_space), offer->reservation.get()));
                 return;
               }
 
@@ -2268,6 +2342,7 @@ namespace sds {
                   committed_names.push_back(entry.name);
                 }
                 offer->completed = true;
+                offer->reservation.reset();
                 if (offer->kind == "files") {
                   native_offer = offer->client_stage->native_copy_offer(committed_names);
                 } else {
@@ -2439,8 +2514,20 @@ namespace sds {
                   respond(unavailable());
                   return;
                 }
+                // Re-check on the io worker: uploads and drops of a client share one cap, and every
+                // create runs here, so queued creates cannot all pass the handler-time check.
+                if (files_->open_uploads(cert) + open_drops(cert) >= options_.files.uploads_max) {
+                  respond(too_many_transfers());
+                  return;
+                }
+                drop->reservation = staging_.reserve(cert, drop->total_size);
+                if (!drop->reservation) {
+                  respond(reply_t::failure(507, "insufficient_space", "staging budget exhausted"));
+                  return;
+                }
                 drop->id = *drop_id;
-                drop->stage = file_clipboard::create_chunk_stage(drop->total_size, options_.files.min_free_space);
+                // Leave room for every other drop/offer's declared bytes that are not on disk yet.
+                drop->stage = file_clipboard::create_chunk_stage(staging_.unwritten(), options_.files.min_free_space);
                 if (!drop->stage) {
                   respond(reply_t::failure(507, "insufficient_space", "insufficient drop staging space"));
                   return;
@@ -2486,7 +2573,7 @@ namespace sds {
                   return;
                 }
                 drop->touched_at = worker_t::clock::now();
-                respond(write_staged_chunk(drop->entries[index], *offset, body));
+                respond(write_staged_chunk(drop->entries[index], *offset, body, drop->stage.get(), file_clipboard::staging_floor(options_.files.min_free_space), drop->reservation.get()));
                 return;
               }
 
@@ -2636,6 +2723,7 @@ namespace sds {
       }
 
       options_t options_;  ///< Configuration.
+      file_clipboard::staging_budget_t staging_ {staging_global_max(options_.files.file_max), options_.files.file_max};  ///< Declared bytes of open drops and client offers (S11).
       dependencies_t deps_;  ///< Collaborators.
       rate_limiter_t clipboard_rate_;  ///< Clipboard token buckets.
       event_hub_t events_;  ///< Event queues and parked polls.

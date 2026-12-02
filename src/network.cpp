@@ -134,6 +134,13 @@ namespace net {
     return !ec && bind_address.is_v4() ? IPV4 : af;
   }
 
+  std::optional<std::string_view> ipv6_fairness_warning(const af_e af) {
+    if (get_effective_address_family(af) != BOTH) {
+      return std::nullopt;
+    }
+    return IPV6_FAIRNESS_WARNING;
+  }
+
   std::string_view af_to_any_address_string(const af_e af) {
     switch (af) {
       case IPV4:

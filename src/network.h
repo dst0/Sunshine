@@ -5,6 +5,8 @@
 #pragma once
 
 // standard includes
+#include <optional>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -111,6 +113,24 @@ namespace net {
    * @return IPv4 for a valid IPv4 bind address in dual-stack mode, or `af` otherwise.
    */
   af_e get_effective_address_family(af_e af);
+
+  /**
+   * @brief Startup warning for listening sockets that accept IPv6.
+   * @details Connection admission and pairing sessions are shared fairly per address group, and
+   *          every IPv6 prefix level only moves the limit: one attacker with many routable IPv6
+   *          addresses (a /48 is free from tunnel brokers) gets many groups. This is an accepted
+   *          limitation; IPv6 is off by default (`address_family = ipv4`).
+   */
+  constexpr std::string_view IPV6_FAIRNESS_WARNING =
+    "address_family = both: address-based connection and pairing fairness cannot defend against an attacker with many routable IPv6 addresses; "
+    "use address_family = ipv4 with a firewall allowlist where untrusted IPv6 peers can reach this host";
+
+  /**
+   * @brief The IPv6 fairness warning when the listening sockets accept IPv6.
+   * @param af Configured address family.
+   * @return The warning when the effective family is dual-stack (`both` without an IPv4 bind address), nothing otherwise.
+   */
+  std::optional<std::string_view> ipv6_fairness_warning(af_e af);
 
   /**
    * @brief Get the wildcard binding address for a given address family.

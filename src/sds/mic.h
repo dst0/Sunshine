@@ -656,6 +656,7 @@ namespace sds::mic {
     void receive_loop(boost::asio::io_context &io, boost::asio::ip::udp::socket &socket);
 
     mutable std::mutex _mutex;  ///< Guards the session list and socket ownership.
+    std::mutex _bind_mutex;  ///< Makes the "endpoint free" check and the binding ping one step.
     std::vector<std::shared_ptr<session_t>> _sessions;  ///< Registered sessions.
     std::unique_ptr<boost::asio::io_context> _io;  ///< Asio context driving the socket.
     std::unique_ptr<boost::asio::ip::udp::socket> _socket;  ///< Microphone UDP socket (open while sessions exist).
