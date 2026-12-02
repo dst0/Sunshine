@@ -131,15 +131,19 @@ namespace http {
 
   /**
    * @brief Key used to group a peer's unauthenticated connections.
-   * @details IPv4-mapped IPv6 is folded to IPv4, IPv6 is grouped by its /64 prefix (one host can
-   *          use any address in it), and with `loopback_is_one_source` all of 127.0.0.0/8 and
-   *          `::1` count as one source (any local user can bind every loopback address).
+   * @details IPv4-mapped IPv6 is folded to IPv4. An off-link IPv6 peer is grouped by its /64
+   *          prefix (one remote host can use any address in it); an on-link one (link-local, or
+   *          in the /64 of the server's own address for the connection) keeps its own address and
+   *          scope (`fe80::1%2`), so hosts sharing the LAN prefix stay apart. With `loopback_is_one_source` all of
+   *          127.0.0.0/8 and `::1` count as one source (any local user can bind every loopback
+   *          address).
    *
    * @param remote_address Peer address as reported by the server.
    * @param loopback_is_one_source Group every loopback address together.
+   * @param local_address Server address the connection arrived on (empty when unknown).
    * @return Source key, or the input when it is not an address.
    */
-  std::string connection_source_key(std::string_view remote_address, bool loopback_is_one_source = true);
+  std::string connection_source_key(std::string_view remote_address, bool loopback_is_one_source = true, std::string_view local_address = {});
 
   /**
    * @brief Connection admission limits.
@@ -203,6 +207,7 @@ namespace http {
     std::uint64_t order_ = 0;  ///< Admission order (lower is older).
     std::function<void()> close_;  ///< Closes the connection when it is evicted.
     std::function<void()> on_authenticated_;  ///< Tells the transport the connection authenticated.
+    std::function<bool()> busy_;  ///< Whether a handshake or request is in progress (never evicted then).
     std::size_t requests_ = 0;  ///< Requests seen while unauthenticated.
     bool authenticated_ = false;  ///< Holds an authenticated slot instead of a pre-auth one.
     bool evicted_ = false;  ///< Lost its pre-auth slot to a newer connection.
@@ -210,9 +215,13 @@ namespace http {
 
   /**
    * @brief Two-stage connection admission: a pool for unauthenticated sockets and a separate authenticated budget.
-   * @details A newcomer is never refused for lack of room: when its source already holds
-   *          `pre_auth_per_source` slots, that source's oldest unauthenticated socket is closed;
-   *          when the pool is full, the oldest socket of the source holding the most slots is.
+   * @details A newcomer normally gets in by displacing an idle socket: when its source already
+   *          holds `pre_auth_per_source` slots, that source's oldest idle unauthenticated socket
+   *          is closed; when the pool is full, the oldest idle socket of the source holding the
+   *          most slots is. A socket with a TLS handshake or a request in progress (a pairing
+   *          request waiting for the PIN, a password check; a client still sending its request
+   *          is not busy) is never closed. When nothing can be displaced, a source may grow to
+   *          twice its share and the pool to twice its size before newcomers are refused.
    *          Together with the lifetime cap this keeps a peer with several addresses from
    *          locking paired clients and pairing out, and authenticated connections never
    *          compete with unauthenticated ones.
@@ -232,9 +241,11 @@ namespace http {
      * @param remote_address Peer address.
      * @param close Closes this connection if it is evicted later (may be empty).
      * @param on_authenticated Called when promote() succeeds (may be empty).
+     * @param busy Reports a handshake or request in progress (may be empty: never busy).
+     * @param local_address Server address the connection arrived on (empty when unknown).
      * @return Slot (keep it in the connection context), or null when the pool has no room at all.
      */
-    std::shared_ptr<connection_slot_t> try_admit(std::string_view remote_address, std::function<void()> close = {}, std::function<void()> on_authenticated = {});
+    std::shared_ptr<connection_slot_t> try_admit(std::string_view remote_address, std::function<void()> close = {}, std::function<void()> on_authenticated = {}, std::function<bool()> busy = {}, std::string_view local_address = {});
 
     /**
      * @brief Current counts.
@@ -289,6 +300,7 @@ namespace http {
     std::shared_ptr<connection_slot_t> admit(const Request &request) {
       std::function<void()> close;
       std::function<void()> on_authenticated;
+      std::function<bool()> busy;
       if (auto control = request.connection_control()) {
         close = [control]() {
           control->close();
@@ -296,8 +308,11 @@ namespace http {
         on_authenticated = [control]() {
           control->mark_authenticated();
         };
+        busy = [control]() {
+          return control->busy();
+        };
       }
-      return try_admit(request.remote_endpoint().address().to_string(), std::move(close), std::move(on_authenticated));
+      return try_admit(request.remote_endpoint().address().to_string(), std::move(close), std::move(on_authenticated), std::move(busy), request.local_endpoint().address().to_string());
     }
 
   private:

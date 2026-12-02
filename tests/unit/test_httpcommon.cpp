@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <future>
 #include <map>
@@ -227,6 +228,72 @@ TEST_F(BaseTest, ConnectionSourcesGroupMappedIpv6Prefixes64AndLoopback) {
   }
   EXPECT_EQ(http::connection_source_key("127.0.0.2", false), "127.0.0.2");
   EXPECT_EQ(http::connection_source_key("not an address"), "not an address");
+}
+
+TEST_F(BaseTest, ConnectionSourcesKeepOnLinkIpv6PeersApart) {
+  // Hosts on the server's own /64 are separate sources; off-link peers are grouped by /64.
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1", true, "2001:db8:1:2::ff"), "2001:db8:1:2::1");
+  EXPECT_NE(http::connection_source_key("2001:db8:1:2::1", true, "2001:db8:1:2::ff"), http::connection_source_key("2001:db8:1:2::2", true, "2001:db8:1:2::ff"));
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1", true, "2001:db8:9::1"), "2001:db8:1:2::/64");
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1", true, "192.0.2.1"), "2001:db8:1:2::/64");
+  // Link-local peers are always on-link: grouped by address and scope.
+  EXPECT_NE(http::connection_source_key("fe80::1"), http::connection_source_key("fe80::2"));
+  EXPECT_NE(http::connection_source_key("fe80::1%2"), http::connection_source_key("fe80::1%3"));
+  EXPECT_EQ(http::connection_source_key("fe80::1%2"), http::connection_source_key("fe80::1%2"));
+  EXPECT_EQ(http::connection_source_key("::ffff:192.0.2.1", true, "::ffff:192.0.2.2"), "192.0.2.1");
+}
+
+TEST_F(BaseTest, ConnectionAdmissionNeverEvictsBusySockets) {
+  http::connection_admission_t admission {{.pre_auth = 4, .pre_auth_per_source = 2}};
+  std::vector<std::string> closed;
+  std::map<std::string, bool> busy;
+  std::map<std::string, std::shared_ptr<http::connection_slot_t>> slots;
+  const auto admit = [&](const std::string &address, const std::string &name, const bool is_busy) {
+    busy[name] = is_busy;
+    slots[name] = admission.try_admit(
+      address,
+      [&closed, name]() {
+        closed.push_back(name);
+      },
+      {},
+      [&busy, name]() {
+        return busy.at(name);
+      }
+    );
+    return slots[name] != nullptr;
+  };
+
+  // A source over its share displaces its oldest idle socket, never a busy one (a pairing
+  // request waiting for the PIN, a password check, a TLS handshake).
+  ASSERT_TRUE(admit("127.0.0.1", "a1", true));
+  ASSERT_TRUE(admit("127.0.0.2", "a2", false));
+  ASSERT_TRUE(admit("127.0.0.3", "a3", false));
+  EXPECT_EQ(closed, (std::vector<std::string> {"a2"}));
+  busy["a3"] = true;
+  // With every socket busy the source may exceed its share, up to twice, never more.
+  ASSERT_TRUE(admit("127.0.0.4", "a4", true));
+  ASSERT_TRUE(admit("127.0.0.5", "a5", true));
+  EXPECT_FALSE(admit("127.0.0.6", "a6", false)) << "a source never holds more than twice its share";
+  EXPECT_EQ(closed.size(), 1u);
+  // Another source still gets in although the pool is full of busy sockets...
+  ASSERT_TRUE(admit("192.0.2.1", "b1", false));
+  EXPECT_EQ(admission.usage().pre_auth, 5u);
+  // ...and a socket that finished its work can be displaced again.
+  busy["a1"] = false;
+  ASSERT_TRUE(admit("127.0.0.6", "a6", false));
+  EXPECT_EQ(closed.back(), "a1");
+
+  // The pool as a whole never grows beyond twice its size.
+  http::connection_admission_t pool {{.pre_auth = 2, .pre_auth_per_source = 1}};
+  std::vector<std::shared_ptr<http::connection_slot_t>> held;
+  for (int i = 0; i < 4; ++i) {
+    held.push_back(pool.try_admit(std::format("198.51.100.{}", i), {}, {}, []() {
+      return true;
+    }));
+    ASSERT_NE(held.back(), nullptr) << i;
+  }
+  EXPECT_EQ(pool.try_admit("198.51.100.99"), nullptr);
+  EXPECT_EQ(pool.usage().evicted, 0u);
 }
 
 TEST_F(BaseTest, ConnectionAdmissionEvictsInsteadOfRefusingNewcomers) {
