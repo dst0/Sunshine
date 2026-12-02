@@ -1179,7 +1179,8 @@ namespace sds {
         lossless_stream_->configure_session(
           client.cert,
           static_cast<lossless::hash_algo_e>(hash_algo),
-          std::move(encoder_pref)
+          std::move(encoder_pref),
+          options_.lossless_hybrid_max_cpu_tiles
         );
         lossless_stream_->set_active(true);
         if (!lossless_stream_->accept_http_upgrade(client.cert, request.upgrade_raw)) {
@@ -2821,6 +2822,7 @@ namespace sds {
     options.mic_passthrough = config::sds.mic_passthrough;
     options.lossless_video = config::sds.lossless_video;
     options.lossless_encoder = config::sds.lossless_encoder;
+    options.lossless_hybrid_max_cpu_tiles = config::sds.lossless_hybrid_max_cpu_tiles;
     options.clipboard_text_max = config::sds.clipboard_text_max;
     options.clipboard_image_max = config::sds.clipboard_image_max;
     options.clipboard_rate = config::sds.clipboard_rate;

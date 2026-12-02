@@ -361,6 +361,8 @@
     "lossless_encoder_cpu": "CPU SIMD Only",
     "lossless_encoder_desc": "Default host encoder backend for bit-exact SDLL lossless streaming. Clients may override this per stream.",
     "lossless_encoder_gpu": "GPU Compute Shader",
+    "lossless_hybrid_max_cpu_tiles": "Hybrid Lossless CPU Tile Cutoff",
+    "lossless_hybrid_max_cpu_tiles_desc": "Maximum dirty tiles routed to CPU SIMD before switching to GPU compute in Auto mode. Set to -1 for adaptive auto-tuning, or 0 to always use GPU.",
     "lossless_video": "Bit-Exact Lossless Video",
     "lossless_video_desc": "Allow paired Moonlight clients to request bit-exact SDLL lossless video mode over the post-quantum mTLS stream.",
     "max_bitrate": "Maximum Bitrate",

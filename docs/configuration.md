@@ -1685,6 +1685,27 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### lossless_hybrid_max_cpu_tiles
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Maximum dirty tiles per frame encoded on CPU SIMD before switching to GPU compute when <code>lossless_encoder</code> is <code>auto</code>. Set to <code>-1</code> for adaptive auto-tuning, or <code>0</code> to always encode deltas on GPU.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            -1
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">[-1, 1000000]</td>
+    </tr>
+</table>
+
 ## Network
 
 ### upnp

@@ -902,6 +902,7 @@ namespace config {
     true,  // mic_passthrough
     true,  // lossless_video
     "auto",  // lossless_encoder
+    -1,  // lossless_hybrid_max_cpu_tiles: adaptive auto
     1024 * 1024,  // clipboard_text_max: 1 MiB
     16 * 1024 * 1024,  // clipboard_image_max: 16 MiB
     10,  // clipboard_rate per second
@@ -1814,6 +1815,28 @@ namespace config {
         sds.lossless_encoder != "gpu" && sds.lossless_encoder != "cpu") {
       BOOST_LOG(warning) << "Invalid lossless_encoder value '"sv << sds.lossless_encoder << "', falling back to 'auto'"sv;
       sds.lossless_encoder = "auto";
+    }
+    if (std::string hybrid_tiles_raw; vars.contains("lossless_hybrid_max_cpu_tiles")) {
+      string_f(vars, "lossless_hybrid_max_cpu_tiles", hybrid_tiles_raw);
+      std::string_view sv {hybrid_tiles_raw};
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+      }
+      if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+        sv = sv.substr(1, sv.size() - 2);
+      }
+      long parsed = 0;
+      const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed, 10);
+      if (sv.empty() || ec != std::errc {} || ptr != sv.data() + sv.size() ||
+          parsed < -1L || parsed > 1000000L) {
+        BOOST_LOG(warning) << "Invalid lossless_hybrid_max_cpu_tiles value '"sv << hybrid_tiles_raw << "', falling back to -1 (adaptive)"sv;
+        sds.lossless_hybrid_max_cpu_tiles = -1;
+      } else {
+        sds.lossless_hybrid_max_cpu_tiles = static_cast<int>(parsed);
+      }
     }
     byte_size_between(vars, "clipboard_text_max", sds.clipboard_text_max, {1, 16 * MiB});
     byte_size_between(vars, "clipboard_image_max", sds.clipboard_image_max, {1, 64 * MiB});

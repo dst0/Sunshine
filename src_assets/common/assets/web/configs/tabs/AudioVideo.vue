@@ -146,5 +146,11 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.lossless_encoder_desc') }}</div>
     </div>
 
+    <div class="mb-3" v-if="(config.lossless_video === 'enabled' || config.lossless_video === true) && (config.lossless_encoder === 'auto' || !config.lossless_encoder)">
+      <label for="lossless_hybrid_max_cpu_tiles" class="form-label">{{ $t('config.lossless_hybrid_max_cpu_tiles') }}</label>
+      <input type="number" min="-1" max="1000000" step="1" class="form-control" id="lossless_hybrid_max_cpu_tiles" v-model.number="config.lossless_hybrid_max_cpu_tiles" placeholder="-1" />
+      <div class="form-text">{{ $t('config.lossless_hybrid_max_cpu_tiles_desc') }}</div>
+    </div>
+
   </div>
 </template>

@@ -29,6 +29,7 @@
     #if defined(__x86_64__) || defined(_M_X64)
       #include <immintrin.h>
       #define SDS_HAVE_X86_AVX2 1
+      #define SDS_HAVE_X86_AVX512 1
     #endif
   #endif
 #endif
@@ -661,6 +662,164 @@ namespace sds::lossless {
     }
 #endif
 
+#ifdef SDS_HAVE_X86_AVX512
+    bool cpu_has_avx512() {
+      static const bool supported = []() {
+        if (__get_cpuid_max(0, nullptr) < 7) {
+          return false;
+        }
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) {
+          return false;
+        }
+        // Check XMM(1), YMM(2), opmask(5), ZMM_Hi256(6), Hi16_ZMM(7) -> 0xE6.
+        if ((read_xcr0_xsave() & 0xE6u) != 0xE6u) {
+          return false;
+        }
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        constexpr unsigned int kAvx512Mask = (1u << 16) | (1u << 30) | (1u << 31);  // AVX512F + BW + VL
+        return (ebx & kAvx512Mask) == kAvx512Mask;
+      }();
+      return supported;
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    inline void g_avx512(
+      __m512i s[16],
+      std::size_t a,
+      std::size_t b,
+      std::size_t c,
+      std::size_t d,
+      __m512i mx,
+      __m512i my
+    ) {
+      s[a] = _mm512_add_epi32(_mm512_add_epi32(s[a], s[b]), mx);
+      s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 16);
+      s[c] = _mm512_add_epi32(s[c], s[d]);
+      s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 12);
+      s[a] = _mm512_add_epi32(_mm512_add_epi32(s[a], s[b]), my);
+      s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 8);
+      s[c] = _mm512_add_epi32(s[c], s[d]);
+      s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 7);
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    inline __m512i load_quad_avx512(
+      const std::uint8_t *p0,
+      const std::uint8_t *p1,
+      const std::uint8_t *p2,
+      const std::uint8_t *p3
+    ) {
+      __m512i v = _mm512_castsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p0)));
+      v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1)), 1);
+      v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i *>(p2)), 2);
+      v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i *>(p3)), 3);
+      return v;
+    }
+
+    /**
+     * @brief Compress 16 contiguous 1024-byte BLAKE3 chunks in parallel across 16 AVX-512 lanes.
+     */
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    void blake3_compress_16x_avx512(
+      const std::uint8_t *input,
+      std::uint64_t counter_base,
+      std::array<std::array<std::uint32_t, 8>, 16> &out_cvs
+    ) {
+      __m512i cv[8];
+      for (std::size_t i = 0; i < 8; ++i) {
+        cv[i] = _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[i]));
+      }
+
+      alignas(64) std::uint32_t clo[16];
+      alignas(64) std::uint32_t chi[16];
+      for (std::size_t k = 0; k < 16; ++k) {
+        const std::uint64_t c = counter_base + k;
+        clo[k] = static_cast<std::uint32_t>(c);
+        chi[k] = static_cast<std::uint32_t>(c >> 32);
+      }
+      const __m512i s12_init = _mm512_load_si512(clo);
+      const __m512i s13_init = _mm512_load_si512(chi);
+      const __m512i s14_init = _mm512_set1_epi32(static_cast<int>(BLAKE3_BLOCK_LEN));
+      const __m512i iv0 = _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[0]));
+      const __m512i iv1 = _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[1]));
+      const __m512i iv2 = _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[2]));
+      const __m512i iv3 = _mm512_set1_epi32(static_cast<int>(BLAKE3_IV[3]));
+
+      for (std::size_t blk = 0; blk < 16; ++blk) {
+        __m512i m[16];
+        const std::size_t blk_off = blk * BLAKE3_BLOCK_LEN;
+        const std::uint8_t *b[16];
+        for (std::size_t k = 0; k < 16; ++k) {
+          b[k] = input + k * BLAKE3_CHUNK_LEN + blk_off;
+        }
+
+        for (std::size_t w = 0; w < 16; w += 4) {
+          const std::size_t off = w * 4;
+          const __m512i r0 = load_quad_avx512(b[0] + off, b[4] + off, b[8] + off, b[12] + off);
+          const __m512i r1 = load_quad_avx512(b[1] + off, b[5] + off, b[9] + off, b[13] + off);
+          const __m512i r2 = load_quad_avx512(b[2] + off, b[6] + off, b[10] + off, b[14] + off);
+          const __m512i r3 = load_quad_avx512(b[3] + off, b[7] + off, b[11] + off, b[15] + off);
+          const __m512i t0 = _mm512_unpacklo_epi32(r0, r1);
+          const __m512i t1 = _mm512_unpackhi_epi32(r0, r1);
+          const __m512i t2 = _mm512_unpacklo_epi32(r2, r3);
+          const __m512i t3 = _mm512_unpackhi_epi32(r2, r3);
+          m[w + 0] = _mm512_unpacklo_epi64(t0, t2);
+          m[w + 1] = _mm512_unpackhi_epi64(t0, t2);
+          m[w + 2] = _mm512_unpacklo_epi64(t1, t3);
+          m[w + 3] = _mm512_unpackhi_epi64(t1, t3);
+        }
+
+        const std::uint32_t flags = (blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u);
+        __m512i s[16] {
+          cv[0], cv[1], cv[2], cv[3],
+          cv[4], cv[5], cv[6], cv[7],
+          iv0, iv1, iv2, iv3,
+          s12_init, s13_init, s14_init, _mm512_set1_epi32(static_cast<int>(flags)),
+        };
+
+        for (int r = 0; r < 7; ++r) {
+          g_avx512(s, 0, 4, 8, 12, m[0], m[1]);
+          g_avx512(s, 1, 5, 9, 13, m[2], m[3]);
+          g_avx512(s, 2, 6, 10, 14, m[4], m[5]);
+          g_avx512(s, 3, 7, 11, 15, m[6], m[7]);
+          g_avx512(s, 0, 5, 10, 15, m[8], m[9]);
+          g_avx512(s, 1, 6, 11, 12, m[10], m[11]);
+          g_avx512(s, 2, 7, 8, 13, m[12], m[13]);
+          g_avx512(s, 3, 4, 9, 14, m[14], m[15]);
+          if (r < 6) {
+            __m512i perm[16];
+            for (std::size_t i = 0; i < 16; ++i) {
+              perm[i] = m[MSG_PERMUTATION[i]];
+            }
+            for (std::size_t i = 0; i < 16; ++i) {
+              m[i] = perm[i];
+            }
+          }
+        }
+
+        for (std::size_t i = 0; i < 8; ++i) {
+          cv[i] = _mm512_xor_si512(s[i], s[i + 8]);
+        }
+      }
+
+      alignas(64) std::uint32_t tmp[8][16];
+      for (std::size_t i = 0; i < 8; ++i) {
+        _mm512_store_si512(tmp[i], cv[i]);
+      }
+      for (std::size_t k = 0; k < 16; ++k) {
+        for (std::size_t i = 0; i < 8; ++i) {
+          out_cvs[k][i] = tmp[i][k];
+        }
+      }
+    }
+#endif
+
     struct blake3_output_t {
       std::array<std::uint32_t, 8> input_cv {};
       std::array<std::uint8_t, BLAKE3_BLOCK_LEN> block {};
@@ -772,6 +931,9 @@ namespace sds::lossless {
     class blake3_hasher_t {
     public:
       void update(const std::uint8_t *input, std::size_t input_len) {
+#ifdef SDS_HAVE_X86_AVX512
+        const bool use_avx512 = cpu_has_avx512();
+#endif
 #ifdef SDS_HAVE_X86_AVX2
         const bool use_avx2 = cpu_has_avx2();
 #endif
@@ -793,7 +955,19 @@ namespace sds::lossless {
             input_len -= 4u * BLAKE3_CHUNK_LEN;
             continue;
           }
-#elif defined(SDS_HAVE_X86_AVX2)
+#else
+#ifdef SDS_HAVE_X86_AVX512
+          if (use_avx512 && chunk_state_.len() == 0 && input_len >= 16u * BLAKE3_CHUNK_LEN) {
+            std::array<std::array<std::uint32_t, 8>, 16> cvs {};
+            const std::uint64_t base_counter = chunk_state_.chunk_counter;
+            blake3_compress_16x_avx512(input, base_counter, cvs);
+            commit_simd_batch(cvs, base_counter, input_len > 16u * BLAKE3_CHUNK_LEN);
+            input += 16u * BLAKE3_CHUNK_LEN;
+            input_len -= 16u * BLAKE3_CHUNK_LEN;
+            continue;
+          }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
           if (use_avx2 && chunk_state_.len() == 0 && input_len >= 8u * BLAKE3_CHUNK_LEN) {
             std::array<std::array<std::uint32_t, 8>, 8> cvs {};
             const std::uint64_t base_counter = chunk_state_.chunk_counter;
@@ -803,6 +977,7 @@ namespace sds::lossless {
             input_len -= 8u * BLAKE3_CHUNK_LEN;
             continue;
           }
+#endif
 #endif
 
           const std::size_t want = BLAKE3_CHUNK_LEN - chunk_state_.len();

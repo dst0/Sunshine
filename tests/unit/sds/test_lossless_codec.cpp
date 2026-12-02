@@ -346,8 +346,8 @@ TEST(LosslessHash, Blake3MultiChunkBoundarySizes) {
 }
 
 TEST(LosslessHash, Blake3SimdMultiChunkParity) {
-  const std::array<std::size_t, 9> sizes {
-    0u, 1024u, 4096u, 4097u, 8192u, 8193u, 32768u, 131072u, 1048577u
+  const std::array<std::size_t, 13> sizes {
+    0u, 1024u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 24576u, 32768u, 32769u, 131072u, 1048577u
   };
   std::vector<std::uint8_t> data(sizes.back());
   std::uint32_t rng = 0x13579BDFu;
@@ -885,5 +885,49 @@ TEST(LosslessCodec, CursorPacketRoundtripAndMalformed) {
     bad_shape.bgra.pop_back();
     EXPECT_FALSE(sds::lossless::serialize_cursor_packet(bad_shape, wire));
   }
+}
+
+TEST(LosslessCodec, HybridAdaptiveMode) {
+  // Verify adaptive (-1) hybrid mode across keyframes, medium deltas (>=16 dirty tiles),
+  // full-screen deltas (> base threshold), and reset/resolution transitions.
+  const int w = 640;
+  const int h = 360;
+  const int stride = w * 4;
+  auto f0 = make_pattern_bgra(w, h, 3);
+  auto f_med = f0;
+  for (int y = 0; y < 128; ++y) {
+    std::uint8_t *row = f_med.data() + static_cast<std::size_t>(y) * stride;
+    for (int x = 0; x < 160; ++x) {
+      row[x * 4 + 0] ^= 0x5Au;
+      row[x * 4 + 1] ^= 0x3Cu;
+      row[x * 4 + 2] ^= 0x1Eu;
+    }
+  }
+  auto f_full = make_pattern_bgra(w, h, 99);
+
+  auto adaptive = sds::lossless::make_hybrid_encoder_backend(
+    sds::lossless::make_cpu_encoder_backend(2), -1);
+  sds::lossless::cpu_decoder_t dec(2);
+  std::vector<std::uint8_t> pkt;
+
+  const std::array<const std::vector<std::uint8_t> *, 9> seq {
+    &f0, &f_full, &f_med, &f_full, &f_med, &f_full, &f_med, &f_full, &f_med
+  };
+  for (std::size_t i = 0; i < seq.size(); ++i) {
+    ASSERT_TRUE(adaptive->encode_frame(
+      seq[i]->data(), stride, w, h, i + 1, (i + 1) * 16666,
+      sds::lossless::hash_algo_e::crc32c, i == 0, pkt, nullptr)) << "frame " << i;
+    sds::lossless::decode_stats_t dstats {};
+    ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats)) << "frame " << i;
+    EXPECT_TRUE(dstats.hash_verified);
+    EXPECT_TRUE(dstats.hash_matched) << "frame " << i;
+  }
+  adaptive->reset();
+  ASSERT_TRUE(adaptive->encode_frame(
+    f0.data(), stride, w, h, 20, 20 * 16666,
+    sds::lossless::hash_algo_e::blake3, true, pkt, nullptr));
+  sds::lossless::decode_stats_t dstats {};
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
 }
 #endif

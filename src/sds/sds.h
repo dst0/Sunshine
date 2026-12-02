@@ -44,6 +44,7 @@ namespace sds {
     bool tile_refinement = true;  ///< Adaptive dirty-tile lossless refinement switch.
     bool lossless_video = true;  ///< Bit-exact SDLL v1 lossless video mode switch.
     std::string lossless_encoder = "auto";  ///< Default host lossless encoder ("auto", "gpu", "cpu").
+    int lossless_hybrid_max_cpu_tiles = -1;  ///< Hybrid dirty-tile cutoff (-1=adaptive auto, 0=always GPU, >0=CPU cap).
     std::size_t clipboard_text_max = 1024 * 1024;  ///< `clipboard_text_max`.
     std::size_t clipboard_image_max = 16 * 1024 * 1024;  ///< `clipboard_image_max`.
     double clipboard_rate = 10;  ///< `clipboard_rate` per second.

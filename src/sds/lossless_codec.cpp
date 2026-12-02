@@ -15,6 +15,7 @@
   #include <cpuid.h>
   #include <immintrin.h>
   #define SDS_HAVE_X86_AVX2 1
+  #define SDS_HAVE_X86_AVX512 1
 #endif
 
 namespace sds::lossless {
@@ -44,6 +45,32 @@ namespace sds::lossless {
       }();
       return supported;
     }
+
+#ifdef SDS_HAVE_X86_AVX512
+    bool cpu_has_avx512() {
+      static const bool supported = []() {
+        if (__get_cpuid_max(0, nullptr) < 7) {
+          return false;
+        }
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) {
+          return false;
+        }
+        if ((read_xcr0_xsave() & 0xE6u) != 0xE6u) {
+          return false;
+        }
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        constexpr unsigned int kAvx512Mask = (1u << 16) | (1u << 30) | (1u << 31);  // AVX512F + BW + VL
+        return (ebx & kAvx512Mask) == kAvx512Mask;
+      }();
+      return supported;
+    }
+#endif
 #endif
     inline std::uint16_t read_u16_le(const std::uint8_t *p) {
       return static_cast<std::uint16_t>(p[0]) |
@@ -384,6 +411,69 @@ namespace sds::lossless {
     }
 #endif
 
+#ifdef SDS_HAVE_X86_AVX512
+    template <int K>
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    inline int measure_rice_k_avx512(
+      __m512i v,
+      __m512i v_esc_m1,
+      __m512i v_esc_cost,
+      __m512i v_ones
+    ) {
+      const __m512i q = (K == 0) ? v : _mm512_srli_epi16(v, K);
+      const __mmask32 is_esc = _mm512_cmpgt_epi16_mask(q, v_esc_m1);
+      const __m512i v_kp1 = _mm512_set1_epi16(static_cast<short>(K + 1));
+      const __m512i cost16 = _mm512_mask_add_epi16(v_esc_cost, static_cast<__mmask32>(~is_esc), q, v_kp1);
+      const __m512i psum = _mm512_madd_epi16(cost16, v_ones);
+      const __m256i sum256 = _mm256_add_epi32(
+        _mm512_castsi512_si256(psum),
+        _mm512_extracti64x4_epi64(psum, 1)
+      );
+      __m128i s = _mm_add_epi32(_mm256_castsi256_si128(sum256), _mm256_extracti128_si256(sum256, 1));
+      s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+      s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+      return 4 + _mm_cvtsi128_si32(s);
+    }
+
+    /**
+     * @brief AVX-512-accelerated Rice row zero-check and k (0..7) bit-cost search.
+     */
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool measure_rice_row_avx512(const std::uint16_t *row, int tile_w, int raw_bits, int &out_best_k) {
+      if (tile_w != TILE_SIZE) {
+        return measure_rice_row_scalar(row, tile_w, raw_bits, out_best_k);
+      }
+      const __m512i v = _mm512_loadu_si512(row);
+      if (_mm512_cmpneq_epi16_mask(v, _mm512_setzero_si512()) == 0u) {
+        return true;
+      }
+
+      const __m512i v_esc_m1 = _mm512_set1_epi16(static_cast<short>(RICE_ESCAPE_Q - 1));
+      const __m512i v_esc_cost = _mm512_set1_epi16(static_cast<short>(RICE_ESCAPE_Q + raw_bits));
+      const __m512i v_ones = _mm512_set1_epi16(1);
+      const int costs[8] {
+        measure_rice_k_avx512<0>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<1>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<2>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<3>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<4>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<5>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<6>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<7>(v, v_esc_m1, v_esc_cost, v_ones),
+      };
+      int best_k = 0;
+      int best_bits = costs[0];
+      for (int k = 1; k < 8; ++k) {
+        if (costs[k] < best_bits) {
+          best_bits = costs[k];
+          best_k = k;
+        }
+      }
+      out_best_k = best_k;
+      return false;
+    }
+#endif
+
     void encode_rice_channel(
       const std::uint16_t *symbols,
       int tile_w,
@@ -393,6 +483,9 @@ namespace sds::lossless {
     ) {
       out.clear();
       bit_writer_t bw(out);
+#ifdef SDS_HAVE_X86_AVX512
+      const bool use_avx512 = cpu_has_avx512();
+#endif
 #ifdef SDS_HAVE_X86_AVX2
       const bool use_avx2 = cpu_has_avx2();
 #endif
@@ -401,12 +494,20 @@ namespace sds::lossless {
         int best_k = 0;
 #ifdef SDS_HAVE_NEON
         const bool all_zero = measure_rice_row_neon(row, tile_w, raw_bits, best_k);
+#else
+#if defined(SDS_HAVE_X86_AVX512) && defined(SDS_HAVE_X86_AVX2)
+        const bool all_zero = use_avx512
+          ? measure_rice_row_avx512(row, tile_w, raw_bits, best_k)
+          : (use_avx2
+              ? measure_rice_row_avx2(row, tile_w, raw_bits, best_k)
+              : measure_rice_row_scalar(row, tile_w, raw_bits, best_k));
 #elif defined(SDS_HAVE_X86_AVX2)
         const bool all_zero = use_avx2
           ? measure_rice_row_avx2(row, tile_w, raw_bits, best_k)
           : measure_rice_row_scalar(row, tile_w, raw_bits, best_k);
 #else
         const bool all_zero = measure_rice_row_scalar(row, tile_w, raw_bits, best_k);
+#endif
 #endif
         if (all_zero) {
           bw.write_bit(0);
@@ -547,18 +648,49 @@ namespace sds::lossless {
     }
 #endif
 
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool rows_equal_rgb24_avx512(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
+      const __m512i mask = _mm512_set1_epi32(0x00FFFFFF);
+      int x = 0;
+      for (; x + 16 <= width; x += 16) {
+        const __m512i va = _mm512_and_si512(
+          _mm512_loadu_si512(row_a + static_cast<std::size_t>(x) * 4u),
+          mask
+        );
+        const __m512i vb = _mm512_and_si512(
+          _mm512_loadu_si512(row_b + static_cast<std::size_t>(x) * 4u),
+          mask
+        );
+        if (_mm512_cmpneq_epi32_mask(va, vb) != 0) {
+          return false;
+        }
+      }
+      return rows_equal_rgb24_scalar(
+        row_a + static_cast<std::size_t>(x) * 4u,
+        row_b + static_cast<std::size_t>(x) * 4u,
+        width - x
+      );
+    }
+#endif
+
     /**
      * @brief Compare two BGRA pixel rows ignoring the alpha channel.
      */
     bool rows_equal_rgb24(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
 #ifdef SDS_HAVE_NEON
       return rows_equal_rgb24_neon(row_a, row_b, width);
-#elif defined(SDS_HAVE_X86_AVX2)
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        return rows_equal_rgb24_avx512(row_a, row_b, width);
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
       if (cpu_has_avx2()) {
         return rows_equal_rgb24_avx2(row_a, row_b, width);
       }
-      return rows_equal_rgb24_scalar(row_a, row_b, width);
-#else
+#endif
       return rows_equal_rgb24_scalar(row_a, row_b, width);
 #endif
     }
@@ -574,6 +706,9 @@ namespace sds::lossless {
       int tile_h
     ) {
       const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+#ifdef SDS_HAVE_X86_AVX512
+      const bool use_avx512 = cpu_has_avx512();
+#endif
 #ifdef SDS_HAVE_X86_AVX2
       const bool use_avx2 = cpu_has_avx2();
 #endif
@@ -584,15 +719,19 @@ namespace sds::lossless {
         if (!rows_equal_rgb24_neon(pa, pb, tile_w)) {
           return false;
         }
+#else
+#if defined(SDS_HAVE_X86_AVX512) && defined(SDS_HAVE_X86_AVX2)
+        const bool eq = use_avx512
+          ? rows_equal_rgb24_avx512(pa, pb, tile_w)
+          : (use_avx2 ? rows_equal_rgb24_avx2(pa, pb, tile_w) : rows_equal_rgb24_scalar(pa, pb, tile_w));
 #elif defined(SDS_HAVE_X86_AVX2)
         const bool eq = use_avx2
           ? rows_equal_rgb24_avx2(pa, pb, tile_w)
           : rows_equal_rgb24_scalar(pa, pb, tile_w);
-        if (!eq) {
-          return false;
-        }
 #else
-        if (!rows_equal_rgb24_scalar(pa, pb, tile_w)) {
+        const bool eq = rows_equal_rgb24_scalar(pa, pb, tile_w);
+#endif
+        if (!eq) {
           return false;
         }
 #endif
@@ -1313,6 +1452,42 @@ namespace sds::lossless {
     }
 #endif
 
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool is_tile_solid_rgb24_avx512(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::uint32_t ref_bgr
+    ) {
+      const __m512i mask = _mm512_set1_epi32(0x00FFFFFF);
+      const __m512i ref = _mm512_set1_epi32(static_cast<int>(ref_bgr));
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        int x = 0;
+        for (; x + 16 <= tile_w; x += 16) {
+          const __m512i v = _mm512_and_si512(
+            _mm512_loadu_si512(src + static_cast<std::size_t>(x) * 4u),
+            mask
+          );
+          if (_mm512_cmpneq_epi32_mask(v, ref) != 0) {
+            return false;
+          }
+        }
+        for (; x < tile_w; ++x) {
+          if ((read_u32_le(src + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu) != ref_bgr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+#endif
+
     /**
      * @brief Check whether every pixel in a tile has identical RGB24 channels.
      */
@@ -1328,12 +1503,17 @@ namespace sds::lossless {
       const std::uint32_t ref_bgr = read_u32_le(p0) & 0x00FFFFFFu;
 #ifdef SDS_HAVE_NEON
       return is_tile_solid_rgb24_neon(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
-#elif defined(SDS_HAVE_X86_AVX2)
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        return is_tile_solid_rgb24_avx512(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
       if (cpu_has_avx2()) {
         return is_tile_solid_rgb24_avx2(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
       }
-      return is_tile_solid_rgb24_scalar(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
-#else
+#endif
       return is_tile_solid_rgb24_scalar(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
 #endif
     }
@@ -1445,6 +1625,48 @@ namespace sds::lossless {
     }
 #endif
 
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    void bgra_tile_to_ycocgr_avx512(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::int32_t *out_y,
+      std::int32_t *out_co,
+      std::int32_t *out_cg
+    ) {
+      const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 16 <= tile_w; x += 16) {
+          const __m512i px = _mm512_loadu_si512(src + static_cast<std::size_t>(x) * 4u);
+          const __m512i b = _mm512_and_si512(px, mask_ff);
+          const __m512i g = _mm512_and_si512(_mm512_srli_epi32(px, 8), mask_ff);
+          const __m512i r = _mm512_and_si512(_mm512_srli_epi32(px, 16), mask_ff);
+          const __m512i co = _mm512_sub_epi32(r, b);
+          const __m512i t = _mm512_add_epi32(b, _mm512_srai_epi32(co, 1));
+          const __m512i cg = _mm512_sub_epi32(g, t);
+          const __m512i yv = _mm512_add_epi32(t, _mm512_srai_epi32(cg, 1));
+          _mm512_storeu_si512(out_y + row_off + x, yv);
+          _mm512_storeu_si512(out_co + row_off + x, co);
+          _mm512_storeu_si512(out_cg + row_off + x, cg);
+        }
+        for (; x < tile_w; ++x) {
+          rgb8_to_ycocgr(
+            src[x * 4 + 2], src[x * 4 + 1], src[x * 4 + 0],
+            out_y[row_off + x], out_co[row_off + x], out_cg[row_off + x]
+          );
+        }
+      }
+    }
+#endif
+
     /**
      * @brief Batch-convert a BGRA tile region into reversible YCoCg-R planes.
      */
@@ -1461,13 +1683,19 @@ namespace sds::lossless {
     ) {
 #ifdef SDS_HAVE_NEON
       bgra_tile_to_ycocgr_neon(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
-#elif defined(SDS_HAVE_X86_AVX2)
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        bgra_tile_to_ycocgr_avx512(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
+        return;
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
       if (cpu_has_avx2()) {
         bgra_tile_to_ycocgr_avx2(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
         return;
       }
-      bgra_tile_to_ycocgr_scalar(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
-#else
+#endif
       bgra_tile_to_ycocgr_scalar(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
 #endif
     }
@@ -1636,6 +1864,70 @@ namespace sds::lossless {
     }
 #endif
 
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    inline __m256i zigzag_s32_to_u16_avx512(__m512i v) {
+      const __m512i zz = _mm512_xor_si512(_mm512_slli_epi32(v, 1), _mm512_srai_epi32(v, 31));
+      return _mm512_cvtepi32_epi16(zz);
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    void compute_temporal_residuals_avx512(
+      const std::uint8_t *pred_bgra,
+      int pred_stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      const std::int32_t *curr_y,
+      const std::int32_t *curr_co,
+      const std::int32_t *curr_cg,
+      std::uint16_t *sym_y,
+      std::uint16_t *sym_co,
+      std::uint16_t *sym_cg
+    ) {
+      const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *psrc = pred_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(pred_stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 16 <= tile_w; x += 16) {
+          const int i = row_off + x;
+          const __m512i px = _mm512_loadu_si512(psrc + static_cast<std::size_t>(x) * 4u);
+          const __m512i pb = _mm512_and_si512(px, mask_ff);
+          const __m512i pg = _mm512_and_si512(_mm512_srli_epi32(px, 8), mask_ff);
+          const __m512i pr = _mm512_and_si512(_mm512_srli_epi32(px, 16), mask_ff);
+          const __m512i pco = _mm512_sub_epi32(pr, pb);
+          const __m512i pt = _mm512_add_epi32(pb, _mm512_srai_epi32(pco, 1));
+          const __m512i pcg = _mm512_sub_epi32(pg, pt);
+          const __m512i py = _mm512_add_epi32(pt, _mm512_srai_epi32(pcg, 1));
+
+          const __m512i cy = _mm512_loadu_si512(curr_y + i);
+          const __m512i cco = _mm512_loadu_si512(curr_co + i);
+          const __m512i ccg = _mm512_loadu_si512(curr_cg + i);
+
+          const __m512i dy = _mm512_srai_epi32(_mm512_slli_epi32(_mm512_sub_epi32(cy, py), 24), 24);
+          const __m512i dco = _mm512_sub_epi32(cco, pco);
+          const __m512i dcg = _mm512_sub_epi32(ccg, pcg);
+
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(sym_y + i), zigzag_s32_to_u16_avx512(dy));
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(sym_co + i), zigzag_s32_to_u16_avx512(dco));
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(sym_cg + i), zigzag_s32_to_u16_avx512(dcg));
+        }
+        for (; x < tile_w; ++x) {
+          const int i = row_off + x;
+          std::int32_t py = 0, pco = 0, pcg = 0;
+          rgb8_to_ycocgr(psrc[x * 4 + 2], psrc[x * 4 + 1], psrc[x * 4 + 0], py, pco, pcg);
+          const std::int8_t dy = static_cast<std::int8_t>(static_cast<std::uint8_t>(curr_y[i]) - static_cast<std::uint8_t>(py));
+          sym_y[i] = static_cast<std::uint16_t>(zigzag_encode(dy));
+          sym_co[i] = static_cast<std::uint16_t>(zigzag_encode(curr_co[i] - pco));
+          sym_cg[i] = static_cast<std::uint16_t>(zigzag_encode(curr_cg[i] - pcg));
+        }
+      }
+    }
+#endif
+
     /**
      * @brief Compute temporal YCoCg-R predictor conversion, residual deltas, and zigzag symbols.
      */
@@ -1658,7 +1950,17 @@ namespace sds::lossless {
         pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
         curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
       );
-#elif defined(SDS_HAVE_X86_AVX2)
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        compute_temporal_residuals_avx512(
+          pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
+          curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
+        );
+        return;
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
       if (cpu_has_avx2()) {
         compute_temporal_residuals_avx2(
           pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
@@ -1666,11 +1968,7 @@ namespace sds::lossless {
         );
         return;
       }
-      compute_temporal_residuals_scalar(
-        pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
-        curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
-      );
-#else
+#endif
       compute_temporal_residuals_scalar(
         pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
         curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
