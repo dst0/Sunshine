@@ -2900,7 +2900,8 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
       ASSERT_TRUE(held.back()->ok) << source << target;
     }
   }
-  std::jthread loop {[this](const std::stop_token &token) {
+  std::atomic_size_t connects {0};
+  std::jthread loop {[this, &connects](const std::stop_token &token) {
     boost::asio::io_context io;
     while (!token.stop_requested()) {
       boost::asio::ip::tcp::socket socket {io};
@@ -2908,6 +2909,9 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
       socket.open(boost::asio::ip::tcp::v4(), ec);
       socket.bind({boost::asio::ip::make_address("127.0.0.6"), 0}, ec);
       socket.connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+      connects += !ec;
+      // Reset instead of a normal close, so the loop never runs out of ports in TIME_WAIT.
+      socket.set_option(boost::asio::socket_base::linger(true, 0), ec);
       socket.close(ec);
     }
   }};
@@ -2926,6 +2930,7 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
     }
     EXPECT_EQ(status, "200 OK") << "round " << round;
   }
+  EXPECT_GT(connects.load(), 200u) << "the connect loop kept running";
 }
 
 // Test: Web UI bind address is strictly loopback in pc mode and uses configured bind in lan/wan mode

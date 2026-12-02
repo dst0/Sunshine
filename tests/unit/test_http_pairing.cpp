@@ -1411,7 +1411,8 @@ TEST_F(PairingProtectedFloodTest, ProtectedFloodAndAConnectLoopNeverLockOutAPair
     std::this_thread::sleep_for(std::chrono::milliseconds {10});
   }
   ASSERT_EQ(entered.load(), 16);
-  std::jthread loop {[this](const std::stop_token &token) {
+  std::atomic_size_t connects {0};
+  std::jthread loop {[this, &connects](const std::stop_token &token) {
     boost::asio::io_context loop_io;
     while (!token.stop_requested()) {
       boost::asio::ip::tcp::socket socket {loop_io};
@@ -1419,6 +1420,9 @@ TEST_F(PairingProtectedFloodTest, ProtectedFloodAndAConnectLoopNeverLockOutAPair
       socket.open(boost::asio::ip::tcp::v4(), ec);
       socket.bind({boost::asio::ip::make_address("127.0.0.6"), 0}, ec);
       socket.connect({boost::asio::ip::make_address("127.0.0.1"), port_.load()}, ec);
+      connects += !ec;
+      // Reset instead of a normal close, so the loop never runs out of ports in TIME_WAIT.
+      socket.set_option(boost::asio::socket_base::linger(true, 0), ec);
       socket.close(ec);
     }
   }};
@@ -1435,6 +1439,7 @@ TEST_F(PairingProtectedFloodTest, ProtectedFloodAndAConnectLoopNeverLockOutAPair
   EXPECT_EQ(response.wait_for(std::chrono::milliseconds {0}), std::future_status::timeout) << "the waiting pairing request must not be evicted";
   loop.request_stop();
   loop.join();
+  EXPECT_GT(connects.load(), 1000u) << "the connect loop kept running";
   cancel_all_pairings();
   ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
