@@ -3420,7 +3420,7 @@ namespace video {
       }
       touch_port_event->raise(make_port(disp.get(), port_config));
 
-      constexpr std::size_t kPoolSize = 4;
+      constexpr std::size_t kPoolSize = 6;
       std::array<std::shared_ptr<platf::img_t>, kPoolSize> pool;
 
       auto pull_cb = [&](std::shared_ptr<platf::img_t> &img_out) -> bool {
@@ -3456,7 +3456,8 @@ namespace video {
               img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {
             const auto tp = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
             const auto ts = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count();
-            sds::submit_lossless_bgra_frame(
+            sds::submit_lossless_bgra_frame_shared(
+              std::shared_ptr<const void>(img),
               img->data,
               img->row_pitch,
               img->width,

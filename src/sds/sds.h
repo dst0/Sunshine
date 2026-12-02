@@ -248,6 +248,18 @@ namespace sds {
   );
 
   /**
+   * @brief Zero-copy non-blocking BGRA submission for SDLL v1 lossless video streaming.
+   */
+  void submit_lossless_bgra_frame_shared(
+    std::shared_ptr<const void> owner,
+    const std::uint8_t *bgra,
+    int stride,
+    int width,
+    int height,
+    std::uint64_t capture_ts_us
+  );
+
+  /**
    * @brief Block until both worker threads have run every job queued so far (tests).
    */
   void drain_for_test();

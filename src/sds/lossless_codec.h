@@ -106,6 +106,15 @@ namespace sds::lossless {
     std::uint32_t raw_tiles = 0;
   };
 
+  struct frame_analysis_t {
+    bool valid = false;
+    bool is_keyframe = false;
+    int width = 0;
+    int height = 0;
+    std::vector<copy_rect_t> copy_rects;
+    std::vector<std::uint32_t> dirty_tiles;  // tile indices, ascending
+  };
+
   struct decode_stats_t {
     bool hash_verified = false;
     bool hash_matched = false;
@@ -242,6 +251,44 @@ namespace sds::lossless {
 
     void reset();
 
+    bool analyze_frame(
+      const std::uint8_t *bgra,
+      int stride,
+      int width,
+      int height,
+      bool force_keyframe,
+      frame_analysis_t &out
+    );
+
+    bool encode_analyzed(
+      const std::uint8_t *bgra,
+      int stride,
+      const frame_analysis_t &a,
+      std::uint64_t frame_id,
+      std::uint64_t capture_ts_us,
+      hash_algo_e hash_algo,
+      std::vector<std::uint8_t> &out_packet,
+      encode_stats_t *out_stats = nullptr
+    );
+
+    void commit_analyzed(
+      const std::uint8_t *bgra,
+      int stride,
+      const frame_analysis_t &a,
+      hash_algo_e hash_algo
+    );
+
+    bool load_reference(
+      const std::uint8_t *bgra,
+      int stride,
+      int width,
+      int height
+    );
+
+    const std::uint8_t *reference_bgra() const {
+      return has_prev_ ? prev_bgra_.data() : nullptr;
+    }
+
     bool encode_frame(
       const std::uint8_t *bgra,
       int stride,
@@ -259,14 +306,27 @@ namespace sds::lossless {
     void ensure_workers(int count);
     void stop_workers();
     void run_parallel_rows(int rows, const std::function<void(int row_begin, int row_end)> &fn);
+    void commit_reference(const std::uint8_t *bgra, int stride, const frame_analysis_t &a);
+    void update_row_crcs_and_hash(
+      const std::uint8_t *bgra,
+      int stride,
+      const frame_analysis_t &a,
+      hash_algo_e hash_algo,
+      std::array<std::uint8_t, 32> &out_hash
+    );
 
     int requested_threads_ = 0;
     int width_ = 0;
     int height_ = 0;
     bool has_prev_ = false;
+    bool row_crc_valid_ = false;
+    std::uint32_t last_combined_crc_ = 0;
     std::vector<std::uint8_t> prev_bgra_;
     std::vector<std::uint8_t> pred_bgra_;
     std::vector<std::uint32_t> row_crcs_;
+    std::vector<std::uint32_t> row_crcs_tmp_;
+    std::vector<std::vector<std::uint32_t>> per_row_dirty_;
+    frame_analysis_t reusable_analysis_;
 
     struct tile_slot_t {
       bool dirty = false;

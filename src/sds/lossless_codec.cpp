@@ -75,39 +75,55 @@ namespace sds::lossless {
       explicit bit_writer_t(std::vector<std::uint8_t> &buf): buf_(buf) {}
 
       void write_bit(std::uint32_t bit) {
-        cur_ = (cur_ << 1) | (bit & 1u);
+        acc_ = (acc_ << 1) | (bit & 1u);
         ++bits_;
-        if (bits_ == 8) {
-          buf_.push_back(static_cast<std::uint8_t>(cur_));
-          cur_ = 0;
-          bits_ = 0;
+        if (bits_ >= 8) {
+          flush_bytes();
         }
       }
 
       void write_bits(std::uint32_t val, int count) {
-        for (int i = count - 1; i >= 0; --i) {
-          write_bit((val >> i) & 1u);
+        if (count <= 0) {
+          return;
+        }
+        const std::uint64_t mask = (count == 32) ? 0xFFFFFFFFULL : ((1ULL << count) - 1ULL);
+        acc_ = (acc_ << count) | (static_cast<std::uint64_t>(val) & mask);
+        bits_ += count;
+        if (bits_ >= 8) {
+          flush_bytes();
         }
       }
 
       void write_zeros(int count) {
-        for (int i = 0; i < count; ++i) {
-          write_bit(0);
+        if (count > 0) {
+          write_bits(0u, count);
         }
       }
 
       void align() {
+        flush_bytes();
         if (bits_ > 0) {
-          cur_ <<= (8 - bits_);
-          buf_.push_back(static_cast<std::uint8_t>(cur_));
-          cur_ = 0;
+          buf_.push_back(static_cast<std::uint8_t>((acc_ << (8 - bits_)) & 0xFFu));
+          acc_ = 0;
           bits_ = 0;
         }
       }
 
     private:
+      void flush_bytes() {
+        while (bits_ >= 8) {
+          bits_ -= 8;
+          buf_.push_back(static_cast<std::uint8_t>((acc_ >> bits_) & 0xFFu));
+        }
+        if (bits_ == 0) {
+          acc_ = 0;
+        } else {
+          acc_ &= (1ULL << bits_) - 1ULL;
+        }
+      }
+
       std::vector<std::uint8_t> &buf_;
-      std::uint32_t cur_ = 0;
+      std::uint64_t acc_ = 0;
       int bits_ = 0;
     };
 
@@ -533,24 +549,43 @@ namespace sds::lossless {
     }
 
     const int step = std::max(4, height / 96);
-    int changed_sampled_rows = 0;
+    bool in_run = false;
+    int cur_first = 0;
+    int cur_last = 0;
+    bool has_run = false;
+    int best_first = 0;
+    int best_last = 0;
     for (int y = 32; y < height - 32; y += step) {
-      if (!rows_exact_equal_rgb24(
-            curr_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(curr_stride),
-            prev_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(prev_stride),
-            width)) {
-        if (++changed_sampled_rows >= 3) {
-          break;
+      const bool changed = !rows_exact_equal_rgb24(
+        curr_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(curr_stride),
+        prev_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(prev_stride),
+        width);
+      if (changed) {
+        if (!in_run) {
+          in_run = true;
+          cur_first = y;
         }
+        cur_last = y;
+        if (!has_run || (cur_last - cur_first) > (best_last - best_first)) {
+          has_run = true;
+          best_first = cur_first;
+          best_last = cur_last;
+        }
+      } else {
+        in_run = false;
       }
     }
-    if (changed_sampled_rows < 3) {
+    if (!has_run || (best_last - best_first) < 64) {
       return rects;
     }
 
+    constexpr int MAX_SHIFT = 512;
+    const int win_begin = std::max(0, best_first - MAX_SHIFT - step);
+    const int win_end = std::min(height, best_last + MAX_SHIFT + step);
+
     std::vector<std::uint64_t> prev_h(static_cast<std::size_t>(height));
     std::vector<std::uint64_t> curr_h(static_cast<std::size_t>(height));
-    for (int y = 0; y < height; ++y) {
+    for (int y = win_begin; y < win_end; ++y) {
       prev_h[static_cast<std::size_t>(y)] = hash_bgra_row_rgb24(
         prev_bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(prev_stride), width);
       curr_h[static_cast<std::size_t>(y)] = hash_bgra_row_rgb24(
@@ -558,20 +593,21 @@ namespace sds::lossless {
     }
 
     // Sample a stride of rows in curr and vote for dominant non-zero vertical shift dy = dst_y - src_y
-    constexpr int MAX_SHIFT = 512;
     std::vector<std::pair<int, int>> candidates;
-    for (int y = 32; y < height - 32; y += step) {
+    const int vote_begin = std::max(32, win_begin);
+    const int vote_end = std::min(height - 32, win_end);
+    for (int y = vote_begin; y < vote_end; y += step) {
       if (curr_h[y] == prev_h[y]) {
         continue;  // unchanged stationary row
       }
       for (int delta = 1; delta <= MAX_SHIFT; ++delta) {
         const int up_src = y + delta;
-        if (up_src < height && curr_h[y] == prev_h[up_src]) {
+        if (up_src < win_end && curr_h[y] == prev_h[up_src]) {
           candidates.emplace_back(-delta, y);
           break;
         }
         const int dn_src = y - delta;
-        if (dn_src >= 0 && curr_h[y] == prev_h[dn_src]) {
+        if (dn_src >= win_begin && curr_h[y] == prev_h[dn_src]) {
           candidates.emplace_back(+delta, y);
           break;
         }
@@ -606,10 +642,10 @@ namespace sds::lossless {
     }
 
     // Extract contiguous matching vertical bands at shift best_dy (verify exact row match)
-    int y = 0;
-    while (y < height && static_cast<int>(rects.size()) < MAX_COPY_RECTS) {
+    int y = win_begin;
+    while (y < win_end && static_cast<int>(rects.size()) < MAX_COPY_RECTS) {
       const int sy = y - best_dy;
-      if (sy < 0 || sy >= height || curr_h[y] != prev_h[sy] ||
+      if (sy < win_begin || sy >= win_end || curr_h[y] != prev_h[sy] ||
           !rows_exact_equal_rgb24(curr_bgra + static_cast<std::size_t>(y) * curr_stride,
                                   prev_bgra + static_cast<std::size_t>(sy) * prev_stride,
                                   width)) {
@@ -617,9 +653,9 @@ namespace sds::lossless {
         continue;
       }
       int band_end = y + 1;
-      while (band_end < height) {
+      while (band_end < win_end) {
         const int sy2 = band_end - best_dy;
-        if (sy2 < 0 || sy2 >= height || curr_h[band_end] != prev_h[sy2] ||
+        if (sy2 < win_begin || sy2 >= win_end || curr_h[band_end] != prev_h[sy2] ||
             !rows_exact_equal_rgb24(curr_bgra + static_cast<std::size_t>(band_end) * curr_stride,
                                     prev_bgra + static_cast<std::size_t>(sy2) * prev_stride,
                                     width)) {
@@ -681,6 +717,22 @@ namespace sds::lossless {
     }
   }
 
+  namespace {
+    struct tile_encode_scratch_t {
+      std::array<std::uint8_t, MAX_TILE_PIXELS> indices;
+      std::array<std::int32_t, MAX_TILE_PIXELS> curr_y;
+      std::array<std::int32_t, MAX_TILE_PIXELS> curr_co;
+      std::array<std::int32_t, MAX_TILE_PIXELS> curr_cg;
+      std::array<std::uint16_t, MAX_TILE_PIXELS> sym_y;
+      std::array<std::uint16_t, MAX_TILE_PIXELS> sym_co;
+      std::array<std::uint16_t, MAX_TILE_PIXELS> sym_cg;
+      std::vector<std::uint8_t> best_buf;
+      std::vector<std::uint8_t> s_y;
+      std::vector<std::uint8_t> s_co;
+      std::vector<std::uint8_t> s_cg;
+    };
+  }  // namespace
+
   tile_mode_e encode_tile_best(
     const std::uint8_t *curr_bgra,
     int curr_stride,
@@ -697,15 +749,16 @@ namespace sds::lossless {
     const int pixels = tile_w * tile_h;
     const std::size_t raw_size = static_cast<std::size_t>(pixels) * 3u;
 
+    thread_local tile_encode_scratch_t sc;
+
     // 1) Check SOLID + collect up to 16 palette colors in one pass
     std::array<std::uint32_t, 16> palette {};
     int palette_count = 0;
     bool palette_overflow = false;
-    std::array<std::uint8_t, MAX_TILE_PIXELS> indices {};
-
-    std::array<std::int32_t, MAX_TILE_PIXELS> curr_y {};
-    std::array<std::int32_t, MAX_TILE_PIXELS> curr_co {};
-    std::array<std::int32_t, MAX_TILE_PIXELS> curr_cg {};
+    auto &indices = sc.indices;
+    auto &curr_y = sc.curr_y;
+    auto &curr_co = sc.curr_co;
+    auto &curr_cg = sc.curr_cg;
 
     for (int y = 0; y < tile_h; ++y) {
       const std::uint8_t *src = curr_bgra + static_cast<std::size_t>(tile_y + y) * curr_stride + static_cast<std::size_t>(tile_x) * 4u;
@@ -751,7 +804,8 @@ namespace sds::lossless {
 
     tile_mode_e best_mode = tile_mode_e::raw_rgb24;
     std::size_t best_size = raw_size;
-    std::vector<std::uint8_t> best_buf;
+    auto &best_buf = sc.best_buf;
+    best_buf.clear();
 
     // 2) Candidate: PALETTE (2..16 colors)
     if (!palette_overflow && palette_count >= 2) {
@@ -778,9 +832,9 @@ namespace sds::lossless {
     }
 
     // 3) Candidate: YCOCGR_MED_RICE
-    std::array<std::uint16_t, MAX_TILE_PIXELS> sym_y {};
-    std::array<std::uint16_t, MAX_TILE_PIXELS> sym_co {};
-    std::array<std::uint16_t, MAX_TILE_PIXELS> sym_cg {};
+    auto &sym_y = sc.sym_y;
+    auto &sym_co = sc.sym_co;
+    auto &sym_cg = sc.sym_cg;
 
     for (int y = 0; y < tile_h; ++y) {
       for (int x = 0; x < tile_w; ++x) {
@@ -806,7 +860,9 @@ namespace sds::lossless {
       }
     }
 
-    std::vector<std::uint8_t> s_y, s_co, s_cg;
+    auto &s_y = sc.s_y;
+    auto &s_co = sc.s_co;
+    auto &s_cg = sc.s_cg;
     encode_rice_channel(sym_y.data(), tile_w, tile_h, 8, s_y);
     encode_rice_channel(sym_co.data(), tile_w, tile_h, 10, s_co);
     encode_rice_channel(sym_cg.data(), tile_w, tile_h, 10, s_cg);
@@ -858,7 +914,7 @@ namespace sds::lossless {
     }
 
     if (best_mode != tile_mode_e::raw_rgb24) {
-      out_payload = std::move(best_buf);
+      out_payload.swap(best_buf);
       return best_mode;
     }
 
@@ -1065,6 +1121,8 @@ namespace sds::lossless {
 
   void cpu_encoder_t::reset() {
     has_prev_ = false;
+    row_crc_valid_ = false;
+    last_combined_crc_ = 0;
     width_ = 0;
     height_ = 0;
     prev_bgra_.clear();
@@ -1152,18 +1210,206 @@ namespace sds::lossless {
     }
   }
 
-  bool cpu_encoder_t::encode_frame(
+  bool cpu_encoder_t::load_reference(
+    const std::uint8_t *bgra,
+    int stride,
+    int width,
+    int height
+  ) {
+    if (!bgra || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM || stride < width * 4) {
+      return false;
+    }
+    const int dst_stride = width * 4;
+    const std::size_t frame_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(height);
+    if (width != width_ || height != height_) {
+      width_ = width;
+      height_ = height;
+      prev_bgra_.resize(frame_bytes);
+      pred_bgra_.resize(frame_bytes);
+      row_crcs_.resize(static_cast<std::size_t>(height));
+    }
+    if (stride == dst_stride) {
+      std::memcpy(prev_bgra_.data(), bgra, frame_bytes);
+    } else {
+      for (int y = 0; y < height; ++y) {
+        std::memcpy(
+          prev_bgra_.data() + static_cast<std::size_t>(y) * dst_stride,
+          bgra + static_cast<std::size_t>(y) * stride,
+          static_cast<std::size_t>(dst_stride)
+        );
+      }
+    }
+    has_prev_ = true;
+    row_crc_valid_ = false;
+    last_combined_crc_ = 0;
+    return true;
+  }
+
+  void cpu_encoder_t::commit_reference(
+    const std::uint8_t *bgra,
+    int stride,
+    const frame_analysis_t &a
+  ) {
+    const int dst_stride = width_ * 4;
+    const std::size_t frame_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(height_);
+    const int tiles_x = (width_ + TILE_SIZE - 1) / TILE_SIZE;
+    const int tiles_y = (height_ + TILE_SIZE - 1) / TILE_SIZE;
+    const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
+
+    if (a.is_keyframe || a.dirty_tiles.size() == total_tiles) {
+      if (stride == dst_stride) {
+        std::memcpy(prev_bgra_.data(), bgra, frame_bytes);
+      } else {
+        for (int y = 0; y < height_; ++y) {
+          std::memcpy(
+            prev_bgra_.data() + static_cast<std::size_t>(y) * dst_stride,
+            bgra + static_cast<std::size_t>(y) * stride,
+            static_cast<std::size_t>(dst_stride)
+          );
+        }
+      }
+      has_prev_ = true;
+      return;
+    }
+
+    if (!a.copy_rects.empty()) {
+      prev_bgra_.swap(pred_bgra_);
+    }
+
+    for (const std::uint32_t idx : a.dirty_tiles) {
+      const int tx = static_cast<int>(idx % static_cast<std::uint32_t>(tiles_x));
+      const int ty = static_cast<int>(idx / static_cast<std::uint32_t>(tiles_x));
+      const int tile_x = tx * TILE_SIZE;
+      const int tile_y = ty * TILE_SIZE;
+      const int tile_w = std::min(TILE_SIZE, width_ - tile_x);
+      const int tile_h = std::min(TILE_SIZE, height_ - tile_y);
+      const std::size_t copy_bytes = static_cast<std::size_t>(tile_w) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        std::memcpy(
+          prev_bgra_.data() + static_cast<std::size_t>(tile_y + y) * dst_stride + static_cast<std::size_t>(tile_x) * 4u,
+          bgra + static_cast<std::size_t>(tile_y + y) * stride + static_cast<std::size_t>(tile_x) * 4u,
+          copy_bytes
+        );
+      }
+    }
+    has_prev_ = true;
+  }
+
+  void cpu_encoder_t::update_row_crcs_and_hash(
+    const std::uint8_t *bgra,
+    int stride,
+    const frame_analysis_t &a,
+    hash_algo_e hash_algo,
+    std::array<std::uint8_t, 32> &out_hash
+  ) {
+    out_hash.fill(0);
+    if (hash_algo != hash_algo_e::crc32c) {
+      row_crc_valid_ = false;
+      if (hash_algo == hash_algo_e::blake3) {
+        out_hash = blake3_rgb24_from_bgra(bgra, stride, width_, height_);
+      }
+      return;
+    }
+
+    bool can_incremental =
+      !a.is_keyframe &&
+      row_crc_valid_ &&
+      row_crcs_.size() == static_cast<std::size_t>(height_);
+
+    if (can_incremental && !a.copy_rects.empty()) {
+      for (const auto &r : a.copy_rects) {
+        if (r.src_x != 0 || r.dst_x != 0 || r.w != static_cast<std::uint16_t>(width_)) {
+          can_incremental = false;
+          break;
+        }
+      }
+    }
+
+    if (!can_incremental) {
+      std::function<void(int, int)> hash_job = [&](int y_begin, int y_end) {
+        for (int y = y_begin; y < y_end; ++y) {
+          row_crcs_[static_cast<std::size_t>(y)] = crc32c_rgb24_from_bgra_row(
+            bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride), width_);
+        }
+      };
+      run_parallel_rows(height_, hash_job);
+      last_combined_crc_ = crc32c_combine_rows(
+        row_crcs_.data(), static_cast<std::size_t>(height_), static_cast<std::uint64_t>(width_) * 3ULL);
+      row_crc_valid_ = true;
+      write_u32_le(out_hash.data(), last_combined_crc_);
+      return;
+    }
+
+    if (a.copy_rects.empty() && a.dirty_tiles.empty()) {
+      write_u32_le(out_hash.data(), last_combined_crc_);
+      return;
+    }
+
+    if (!a.copy_rects.empty()) {
+      row_crcs_tmp_ = row_crcs_;
+      for (const auto &r : a.copy_rects) {
+        for (int i = 0; i < r.h; ++i) {
+          row_crcs_[static_cast<std::size_t>(r.dst_y + i)] = row_crcs_tmp_[static_cast<std::size_t>(r.src_y + i)];
+        }
+      }
+    }
+
+    if (!a.dirty_tiles.empty()) {
+      const int tiles_x = (width_ + TILE_SIZE - 1) / TILE_SIZE;
+      std::vector<int> dirty_tile_rows;
+      dirty_tile_rows.reserve(64);
+      int last_ty = -1;
+      for (const std::uint32_t idx : a.dirty_tiles) {
+        const int ty = static_cast<int>(idx / static_cast<std::uint32_t>(tiles_x));
+        if (ty != last_ty) {
+          dirty_tile_rows.push_back(ty);
+          last_ty = ty;
+        }
+      }
+
+      if (dirty_tile_rows.size() <= 4 || requested_threads_ <= 1) {
+        for (const int ty : dirty_tile_rows) {
+          const int y0 = ty * TILE_SIZE;
+          const int y1 = std::min(height_, y0 + TILE_SIZE);
+          for (int y = y0; y < y1; ++y) {
+            row_crcs_[static_cast<std::size_t>(y)] = crc32c_rgb24_from_bgra_row(
+              bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride), width_);
+          }
+        }
+      } else {
+        std::function<void(int, int)> dirty_hash_job = [&](int b, int e) {
+          for (int k = b; k < e; ++k) {
+            const int ty = dirty_tile_rows[static_cast<std::size_t>(k)];
+            const int y0 = ty * TILE_SIZE;
+            const int y1 = std::min(height_, y0 + TILE_SIZE);
+            for (int y = y0; y < y1; ++y) {
+              row_crcs_[static_cast<std::size_t>(y)] = crc32c_rgb24_from_bgra_row(
+                bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride), width_);
+            }
+          }
+        };
+        run_parallel_rows(static_cast<int>(dirty_tile_rows.size()), dirty_hash_job);
+      }
+    }
+
+    last_combined_crc_ = crc32c_combine_rows(
+      row_crcs_.data(), static_cast<std::size_t>(height_), static_cast<std::uint64_t>(width_) * 3ULL);
+    row_crc_valid_ = true;
+    write_u32_le(out_hash.data(), last_combined_crc_);
+  }
+
+  bool cpu_encoder_t::analyze_frame(
     const std::uint8_t *bgra,
     int stride,
     int width,
     int height,
-    std::uint64_t frame_id,
-    std::uint64_t capture_ts_us,
-    hash_algo_e hash_algo,
     bool force_keyframe,
-    std::vector<std::uint8_t> &out_packet,
-    encode_stats_t *out_stats
+    frame_analysis_t &out
   ) {
+    out.valid = false;
+    out.copy_rects.clear();
+    out.dirty_tiles.clear();
+
     if (!bgra || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM || stride < width * 4) {
       return false;
     }
@@ -1179,12 +1425,8 @@ namespace sds::lossless {
       prev_bgra_.resize(frame_bytes);
       pred_bgra_.resize(frame_bytes);
       row_crcs_.resize(static_cast<std::size_t>(height));
-    }
-
-    std::vector<copy_rect_t> copy_rects;
-    if (!is_keyframe) {
-      copy_rects = detect_scroll_copy_rects(prev_bgra_.data(), dst_stride, bgra, stride, width, height);
-      apply_copy_rects_bgra(prev_bgra_.data(), dst_stride, pred_bgra_.data(), dst_stride, width, height, copy_rects);
+      row_crc_valid_ = false;
+      last_combined_crc_ = 0;
     }
 
     const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
@@ -1192,80 +1434,140 @@ namespace sds::lossless {
     const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
     tile_slots_.resize(total_tiles);
 
-    const std::uint8_t *pred_ptr = is_keyframe ? nullptr : pred_bgra_.data();
-    std::function<void(int, int)> tile_job = [&](int ty_begin, int ty_end) {
+    out.valid = true;
+    out.is_keyframe = is_keyframe;
+    out.width = width;
+    out.height = height;
+
+    if (is_keyframe) {
+      out.dirty_tiles.resize(total_tiles);
+      for (std::size_t i = 0; i < total_tiles; ++i) {
+        out.dirty_tiles[i] = static_cast<std::uint32_t>(i);
+      }
+      return true;
+    }
+
+    out.copy_rects = detect_scroll_copy_rects(prev_bgra_.data(), dst_stride, bgra, stride, width, height);
+    const std::uint8_t *pred_ptr = prev_bgra_.data();
+    if (!out.copy_rects.empty()) {
+      apply_copy_rects_bgra(prev_bgra_.data(), dst_stride, pred_bgra_.data(), dst_stride, width, height, out.copy_rects);
+      pred_ptr = pred_bgra_.data();
+    }
+
+    per_row_dirty_.resize(static_cast<std::size_t>(tiles_y));
+    std::function<void(int, int)> compare_job = [&](int ty_begin, int ty_end) {
       for (int ty = ty_begin; ty < ty_end; ++ty) {
+        auto &row_list = per_row_dirty_[static_cast<std::size_t>(ty)];
+        row_list.clear();
         const int tile_y = ty * TILE_SIZE;
         const int tile_h = std::min(TILE_SIZE, height - tile_y);
         for (int tx = 0; tx < tiles_x; ++tx) {
           const int tile_x = tx * TILE_SIZE;
           const int tile_w = std::min(TILE_SIZE, width - tile_x);
-          auto &slot = tile_slots_[static_cast<std::size_t>(ty) * tiles_x + tx];
-          if (!is_keyframe && tiles_equal_rgb24(bgra, stride, pred_ptr, dst_stride, tile_x, tile_y, tile_w, tile_h)) {
-            slot.dirty = false;
-            slot.payload.clear();
-            continue;
+          if (!tiles_equal_rgb24(bgra, stride, pred_ptr, dst_stride, tile_x, tile_y, tile_w, tile_h)) {
+            row_list.push_back(static_cast<std::uint32_t>(ty) * static_cast<std::uint32_t>(tiles_x) + static_cast<std::uint32_t>(tx));
           }
-          slot.dirty = true;
-          slot.mode = encode_tile_best(
-            bgra, stride, pred_ptr, dst_stride, tile_x, tile_y, tile_w, tile_h, !is_keyframe, slot.payload);
         }
       }
     };
-    run_parallel_rows(tiles_y, tile_job);
+    run_parallel_rows(tiles_y, compare_job);
 
-    // Compute canonical RGB24 frame hash (parallelize CRC32C by row!)
-    std::array<std::uint8_t, 32> frame_hash {};
-    if (hash_algo == hash_algo_e::crc32c) {
-      std::function<void(int, int)> hash_job = [&](int y_begin, int y_end) {
-        for (int y = y_begin; y < y_end; ++y) {
-          row_crcs_[static_cast<std::size_t>(y)] = crc32c_rgb24_from_bgra_row(
-            bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride), width);
+    std::size_t dirty_total = 0;
+    for (int ty = 0; ty < tiles_y; ++ty) {
+      dirty_total += per_row_dirty_[static_cast<std::size_t>(ty)].size();
+    }
+    out.dirty_tiles.reserve(dirty_total);
+    for (int ty = 0; ty < tiles_y; ++ty) {
+      const auto &row_list = per_row_dirty_[static_cast<std::size_t>(ty)];
+      out.dirty_tiles.insert(out.dirty_tiles.end(), row_list.begin(), row_list.end());
+    }
+    return true;
+  }
+
+  bool cpu_encoder_t::encode_analyzed(
+    const std::uint8_t *bgra,
+    int stride,
+    const frame_analysis_t &a,
+    std::uint64_t frame_id,
+    std::uint64_t capture_ts_us,
+    hash_algo_e hash_algo,
+    std::vector<std::uint8_t> &out_packet,
+    encode_stats_t *out_stats
+  ) {
+    if (!bgra || !a.valid || a.width != width_ || a.height != height_ || stride < width_ * 4) {
+      return false;
+    }
+
+    const int dst_stride = width_ * 4;
+    const int tiles_x = (width_ + TILE_SIZE - 1) / TILE_SIZE;
+    const int tiles_y = (height_ + TILE_SIZE - 1) / TILE_SIZE;
+    const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
+    tile_slots_.resize(total_tiles);
+
+    const std::uint8_t *pred_ptr = a.is_keyframe
+      ? nullptr
+      : (a.copy_rects.empty() ? prev_bgra_.data() : pred_bgra_.data());
+
+    const std::size_t ndirty = a.dirty_tiles.size();
+    auto encode_one = [&](std::uint32_t idx) {
+      const int tx = static_cast<int>(idx % static_cast<std::uint32_t>(tiles_x));
+      const int ty = static_cast<int>(idx / static_cast<std::uint32_t>(tiles_x));
+      const int tile_x = tx * TILE_SIZE;
+      const int tile_y = ty * TILE_SIZE;
+      const int tile_w = std::min(TILE_SIZE, width_ - tile_x);
+      const int tile_h = std::min(TILE_SIZE, height_ - tile_y);
+      auto &slot = tile_slots_[idx];
+      slot.dirty = true;
+      slot.mode = encode_tile_best(
+        bgra, stride, pred_ptr, dst_stride, tile_x, tile_y, tile_w, tile_h, !a.is_keyframe, slot.payload);
+    };
+
+    if (ndirty <= 2 || requested_threads_ <= 1) {
+      for (const std::uint32_t idx : a.dirty_tiles) {
+        encode_one(idx);
+      }
+    } else {
+      std::atomic<std::size_t> next_idx {0};
+      const int workers_needed = std::min<int>(requested_threads_, static_cast<int>(ndirty));
+      std::function<void(int, int)> encode_job = [&](int, int) {
+        while (true) {
+          const std::size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (k >= ndirty) {
+            break;
+          }
+          encode_one(a.dirty_tiles[k]);
         }
       };
-      run_parallel_rows(height, hash_job);
-      const std::uint32_t combined = crc32c_combine_rows(
-        row_crcs_.data(), static_cast<std::size_t>(height), static_cast<std::uint64_t>(width) * 3ULL);
-      write_u32_le(frame_hash.data(), combined);
-    } else if (hash_algo == hash_algo_e::blake3) {
-      frame_hash = blake3_rgb24_from_bgra(bgra, stride, width, height);
+      run_parallel_rows(workers_needed, encode_job);
     }
 
-    // Update prev_bgra_ from curr bgra (canonical stride = width * 4)
-    if (stride == dst_stride) {
-      std::memcpy(prev_bgra_.data(), bgra, frame_bytes);
-    } else {
-      for (int y = 0; y < height; ++y) {
-        std::memcpy(prev_bgra_.data() + static_cast<std::size_t>(y) * dst_stride,
-                    bgra + static_cast<std::size_t>(y) * stride,
-                    static_cast<std::size_t>(dst_stride));
-      }
-    }
-    has_prev_ = true;
+    // Compute canonical RGB24 frame hash (incremental CRC32C when applicable)
+    std::array<std::uint8_t, 32> frame_hash {};
+    update_row_crcs_and_hash(bgra, stride, a, hash_algo, frame_hash);
 
-    // Pack output packet
-    const std::size_t copy_bytes = copy_rects.size() * COPY_RECT_WIRE_SIZE;
+    // Commit reference buffer
+    commit_reference(bgra, stride, a);
+
+    // Pack output packet iterating only dirty_tiles
+    const std::size_t copy_bytes = a.copy_rects.size() * COPY_RECT_WIRE_SIZE;
     const std::size_t bitmap_bytes = (total_tiles + 7u) / 8u;
-    std::uint32_t dirty_count = 0;
     std::size_t dirty_bytes = 0;
     encode_stats_t stats {};
     stats.total_tiles = static_cast<std::uint32_t>(total_tiles);
-    stats.copy_rects = static_cast<std::uint32_t>(copy_rects.size());
+    stats.copy_rects = static_cast<std::uint32_t>(a.copy_rects.size());
+    stats.dirty_tiles = static_cast<std::uint32_t>(ndirty);
 
-    for (std::size_t i = 0; i < total_tiles; ++i) {
-      if (tile_slots_[i].dirty) {
-        ++dirty_count;
-        dirty_bytes += TILE_HEADER_SIZE + tile_slots_[i].payload.size();
-        switch (tile_slots_[i].mode) {
-          case tile_mode_e::solid: ++stats.solid_tiles; break;
-          case tile_mode_e::palette: ++stats.palette_tiles; break;
-          case tile_mode_e::ycocgr_med_rice: ++stats.med_rice_tiles; break;
-          case tile_mode_e::ycocgr_temporal_rice: ++stats.temporal_rice_tiles; break;
-          case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
-        }
+    for (const std::uint32_t idx : a.dirty_tiles) {
+      const auto &slot = tile_slots_[idx];
+      dirty_bytes += TILE_HEADER_SIZE + slot.payload.size();
+      switch (slot.mode) {
+        case tile_mode_e::solid: ++stats.solid_tiles; break;
+        case tile_mode_e::palette: ++stats.palette_tiles; break;
+        case tile_mode_e::ycocgr_med_rice: ++stats.med_rice_tiles; break;
+        case tile_mode_e::ycocgr_temporal_rice: ++stats.temporal_rice_tiles; break;
+        case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
       }
     }
-    stats.dirty_tiles = dirty_count;
 
     const std::size_t payload_len = copy_bytes + bitmap_bytes + dirty_bytes;
     if (payload_len > MAX_PAYLOAD_BYTES) {
@@ -1275,21 +1577,21 @@ namespace sds::lossless {
     out_packet.resize(HEADER_SIZE + payload_len);
     frame_header_t hdr;
     hdr.version = PROTOCOL_VERSION;
-    hdr.flags = is_keyframe ? FLAG_KEYFRAME : 0;
+    hdr.flags = a.is_keyframe ? FLAG_KEYFRAME : 0;
     hdr.frame_id = frame_id;
     hdr.capture_ts_us = capture_ts_us;
-    hdr.width = static_cast<std::uint16_t>(width);
-    hdr.height = static_cast<std::uint16_t>(height);
+    hdr.width = static_cast<std::uint16_t>(width_);
+    hdr.height = static_cast<std::uint16_t>(height_);
     hdr.tile_size = TILE_SIZE;
     hdr.hash_algo = hash_algo;
-    hdr.copy_rect_count = static_cast<std::uint8_t>(copy_rects.size());
-    hdr.dirty_tile_count = dirty_count;
+    hdr.copy_rect_count = static_cast<std::uint8_t>(a.copy_rects.size());
+    hdr.dirty_tile_count = stats.dirty_tiles;
     hdr.payload_len = static_cast<std::uint32_t>(payload_len);
     hdr.frame_hash = frame_hash;
     write_frame_header(out_packet.data(), hdr);
 
     std::uint8_t *p = out_packet.data() + HEADER_SIZE;
-    for (const auto &r : copy_rects) {
+    for (const auto &r : a.copy_rects) {
       write_u16_le(p + 0, r.src_x);
       write_u16_le(p + 2, r.src_y);
       write_u16_le(p + 4, r.dst_x);
@@ -1300,18 +1602,13 @@ namespace sds::lossless {
     }
 
     std::memset(p, 0, bitmap_bytes);
-    for (std::size_t i = 0; i < total_tiles; ++i) {
-      if (tile_slots_[i].dirty) {
-        p[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7u));
-      }
+    for (const std::uint32_t idx : a.dirty_tiles) {
+      p[idx >> 3] |= static_cast<std::uint8_t>(1u << (idx & 7u));
     }
     p += bitmap_bytes;
 
-    for (std::size_t i = 0; i < total_tiles; ++i) {
-      const auto &slot = tile_slots_[i];
-      if (!slot.dirty) {
-        continue;
-      }
+    for (const std::uint32_t idx : a.dirty_tiles) {
+      const auto &slot = tile_slots_[idx];
       p[0] = static_cast<std::uint8_t>(slot.mode);
       write_u16_le(p + 1, static_cast<std::uint16_t>(slot.payload.size()));
       std::memcpy(p + TILE_HEADER_SIZE, slot.payload.data(), slot.payload.size());
@@ -1322,6 +1619,38 @@ namespace sds::lossless {
       *out_stats = stats;
     }
     return true;
+  }
+
+  void cpu_encoder_t::commit_analyzed(
+    const std::uint8_t *bgra,
+    int stride,
+    const frame_analysis_t &a,
+    hash_algo_e hash_algo
+  ) {
+    if (!bgra || !a.valid || a.width != width_ || a.height != height_ || stride < width_ * 4) {
+      return;
+    }
+    std::array<std::uint8_t, 32> dummy_hash {};
+    update_row_crcs_and_hash(bgra, stride, a, hash_algo, dummy_hash);
+    commit_reference(bgra, stride, a);
+  }
+
+  bool cpu_encoder_t::encode_frame(
+    const std::uint8_t *bgra,
+    int stride,
+    int width,
+    int height,
+    std::uint64_t frame_id,
+    std::uint64_t capture_ts_us,
+    hash_algo_e hash_algo,
+    bool force_keyframe,
+    std::vector<std::uint8_t> &out_packet,
+    encode_stats_t *out_stats
+  ) {
+    if (!analyze_frame(bgra, stride, width, height, force_keyframe, reusable_analysis_)) {
+      return false;
+    }
+    return encode_analyzed(bgra, stride, reusable_analysis_, frame_id, capture_ts_us, hash_algo, out_packet, out_stats);
   }
 
   // ---------------------------------------------------------------------------

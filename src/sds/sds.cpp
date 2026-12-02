@@ -2748,6 +2748,19 @@ namespace sds {
           lossless_stream_->submit_bgra_frame(bgra, stride, width, height, capture_ts_us);
         }
       }
+
+      void submit_lossless_bgra_shared(
+        std::shared_ptr<const void> owner,
+        const std::uint8_t *bgra,
+        int stride,
+        int width,
+        int height,
+        std::uint64_t capture_ts_us
+      ) {
+        if (!shut_down_.load(std::memory_order_acquire) && lossless_stream_) {
+          lossless_stream_->submit_bgra_frame_shared(std::move(owner), bgra, stride, width, height, capture_ts_us);
+        }
+      }
     };
 
     std::mutex runtime_mutex;  ///< Protects current_runtime.
@@ -2935,6 +2948,22 @@ namespace sds {
     }
     if (const auto runtime = current(); runtime) {
       runtime->submit_lossless_bgra(bgra, stride, width, height, capture_ts_us);
+    }
+  }
+
+  void submit_lossless_bgra_frame_shared(
+    std::shared_ptr<const void> owner,
+    const std::uint8_t *bgra,
+    int stride,
+    int width,
+    int height,
+    std::uint64_t capture_ts_us
+  ) {
+    if (!lossless_enabled_atomic.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (const auto runtime = current(); runtime) {
+      runtime->submit_lossless_bgra_shared(std::move(owner), bgra, stride, width, height, capture_ts_us);
     }
   }
 

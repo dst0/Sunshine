@@ -5,11 +5,28 @@
 
 #include "lossless_stream.h"
 
+#include "src/logging.h"
+
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace sds::lossless {
   namespace {
+    int resolve_hybrid_cpu_threshold(int explicit_threshold) {
+      if (explicit_threshold >= 0) {
+        return explicit_threshold;
+      }
+      if (const char *env = std::getenv("SDS_LOSSLESS_HYBRID_MAX_CPU_TILES")) {
+        char *end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end != env && v >= 0 && v <= 1000000L) {
+          return static_cast<int>(v);
+        }
+      }
+      return -1;
+    }
+
     class cpu_backend_adapter_t final: public encoder_backend_t {
     public:
       explicit cpu_backend_adapter_t(int thread_count = 0):
@@ -25,6 +42,15 @@ namespace sds::lossless {
 
       void reset() override {
         enc_.reset();
+      }
+
+      bool load_reference(
+        const std::uint8_t *bgra,
+        int stride,
+        int width,
+        int height
+      ) override {
+        return enc_.load_reference(bgra, stride, width, height);
       }
 
       bool encode_frame(
@@ -56,19 +82,138 @@ namespace sds::lossless {
     private:
       cpu_encoder_t enc_;
     };
+
+    class hybrid_encoder_backend_t final: public encoder_backend_t {
+    public:
+      hybrid_encoder_backend_t(
+        std::unique_ptr<encoder_backend_t> large_backend,
+        int cpu_max_dirty_tiles
+      ):
+          large_(std::move(large_backend)),
+          cpu_max_dirty_tiles_(resolve_hybrid_cpu_threshold(cpu_max_dirty_tiles)) {}
+
+      std::string name() const override {
+        if (large_) {
+          return std::string {"hybrid(cpu+"} + large_->name() + ")";
+        }
+        return "cpu-simd";
+      }
+
+      bool is_gpu() const override {
+        return large_ != nullptr && large_->is_gpu();
+      }
+
+      void reset() override {
+        cpu_.reset();
+        if (large_) {
+          large_->reset();
+        }
+        large_ref_valid_ = false;
+      }
+
+      bool load_reference(
+        const std::uint8_t *bgra,
+        int stride,
+        int width,
+        int height
+      ) override {
+        large_ref_valid_ = false;
+        if (large_) {
+          large_->reset();
+        }
+        return cpu_.load_reference(bgra, stride, width, height);
+      }
+
+      bool encode_frame(
+        const std::uint8_t *bgra,
+        int stride,
+        int width,
+        int height,
+        std::uint64_t frame_id,
+        std::uint64_t capture_ts_us,
+        hash_algo_e hash_algo,
+        bool force_keyframe,
+        std::vector<std::uint8_t> &out_packet,
+        encode_stats_t *out_stats
+      ) override {
+        if (!cpu_.analyze_frame(bgra, stride, width, height, force_keyframe, analysis_)) {
+          return false;
+        }
+        const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
+        const int tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
+        const int total_tiles = tiles_x * tiles_y;
+        const int threshold = (cpu_max_dirty_tiles_ >= 0) ? cpu_max_dirty_tiles_ : std::max(96, total_tiles / 6);
+
+        const bool use_large =
+          large_ &&
+          (analysis_.is_keyframe || static_cast<int>(analysis_.dirty_tiles.size()) > threshold);
+
+        if (use_large) {
+          bool can_run_large = true;
+          if (!large_ref_valid_ && !analysis_.is_keyframe) {
+            const std::uint8_t *ref = cpu_.reference_bgra();
+            if (!ref || !large_->load_reference(ref, width * 4, width, height)) {
+              can_run_large = false;
+            } else {
+              large_ref_valid_ = true;
+            }
+          }
+          if (can_run_large) {
+            if (!large_->encode_frame(
+                  bgra, stride, width, height, frame_id, capture_ts_us, hash_algo, analysis_.is_keyframe, out_packet, out_stats)) {
+              large_ref_valid_ = false;
+              cpu_.reset();
+              return false;
+            }
+            cpu_.commit_analyzed(bgra, stride, analysis_, hash_algo);
+            large_ref_valid_ = true;
+            return true;
+          }
+        }
+
+        const bool ok = cpu_.encode_analyzed(
+          bgra, stride, analysis_, frame_id, capture_ts_us, hash_algo, out_packet, out_stats);
+        large_ref_valid_ = false;
+        return ok;
+      }
+
+    private:
+      cpu_encoder_t cpu_;
+      frame_analysis_t analysis_;
+      std::unique_ptr<encoder_backend_t> large_;
+      int cpu_max_dirty_tiles_ = -1;
+      bool large_ref_valid_ = false;
+    };
   }  // namespace
 
   std::unique_ptr<encoder_backend_t> make_cpu_encoder_backend(int thread_count) {
     return std::make_unique<cpu_backend_adapter_t>(thread_count);
   }
 
+  std::unique_ptr<encoder_backend_t> make_hybrid_encoder_backend(
+    std::unique_ptr<encoder_backend_t> large_backend,
+    int cpu_max_dirty_tiles
+  ) {
+    return std::make_unique<hybrid_encoder_backend_t>(std::move(large_backend), cpu_max_dirty_tiles);
+  }
+
   std::unique_ptr<encoder_backend_t> select_encoder_backend(std::string_view preference) {
-    if (preference != "cpu") {
+    std::unique_ptr<encoder_backend_t> chosen;
+    if (preference == "cpu") {
+      chosen = make_cpu_encoder_backend();
+    } else if (preference == "gpu") {
       if (auto gpu = make_gpu_encoder_backend()) {
-        return gpu;
+        chosen = std::move(gpu);
+      } else {
+        chosen = make_cpu_encoder_backend();
       }
+    } else {
+      chosen = make_hybrid_encoder_backend(make_gpu_encoder_backend());
     }
-    return make_cpu_encoder_backend();
+    BOOST_LOG(info) << "SDLL lossless encoder backend selected: "
+                    << (chosen ? chosen->name() : "none")
+                    << " (pref=" << preference << ")";
+    return chosen;
   }
 
   // Fallback stub when no platform GPU file is linked (macOS/Linux/Windows each provide real implementation)
@@ -100,11 +245,16 @@ namespace sds::lossless {
     std::string encoder_pref
   ) {
     session_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    const std::string normalized_pref = encoder_pref.empty() ? std::string {"auto"} : std::move(encoder_pref);
     {
       std::lock_guard lock {config_mutex_};
       session_cert_ = std::move(client_cert);
-      encoder_pref_ = encoder_pref.empty() ? std::string {"auto"} : std::move(encoder_pref);
-      encoder_.reset();
+      if (encoder_ && encoder_pref_ == normalized_pref) {
+        encoder_->reset();
+      } else {
+        encoder_pref_ = normalized_pref;
+        encoder_.reset();
+      }
     }
     hash_algo_.store(static_cast<std::uint8_t>(hash_algo), std::memory_order_release);
     force_keyframe_.store(true, std::memory_order_release);
@@ -114,13 +264,16 @@ namespace sds::lossless {
     const bool prev = active_.exchange(active, std::memory_order_acq_rel);
     if (prev && !active) {
       session_epoch_.fetch_add(1, std::memory_order_acq_rel);
+      frame_ref_t old_pending;
+      frame_ref_t old_last;
       {
         std::lock_guard lock {slot_mutex_};
         has_pending_ = false;
         resend_last_ = false;
-        has_last_frame_ = false;
         ack_pacing_enabled_ = false;
         unacked_frame_ids_.clear();
+        std::swap(old_pending, pending_frame_);
+        std::swap(old_last, last_frame_);
       }
       slot_cv_.notify_all();
       {
@@ -225,7 +378,7 @@ namespace sds::lossless {
       std::lock_guard lock {slot_mutex_};
       ack_pacing_enabled_ = false;
       unacked_frame_ids_.clear();
-      if (has_last_frame_ && !last_frame_.empty() && last_w_ > 0 && last_h_ > 0) {
+      if (last_frame_.valid()) {
         resend_last_ = true;
       }
     }
@@ -250,30 +403,55 @@ namespace sds::lossless {
     const std::size_t row_bytes = static_cast<std::size_t>(width) * 4u;
     const std::size_t total_bytes = row_bytes * static_cast<std::size_t>(height);
 
-    std::unique_lock lock {slot_mutex_, std::try_to_lock};
-    if (!lock.owns_lock() || stopping_) {
-      return;
-    }
-
-    pending_frame_.resize(total_bytes);
+    auto owned = std::make_shared<std::vector<std::uint8_t>>(total_bytes);
     if (static_cast<std::size_t>(stride) == row_bytes) {
-      std::memcpy(pending_frame_.data(), bgra, total_bytes);
+      std::memcpy(owned->data(), bgra, total_bytes);
     } else {
       for (int y = 0; y < height; ++y) {
         std::memcpy(
-          pending_frame_.data() + static_cast<std::size_t>(y) * row_bytes,
+          owned->data() + static_cast<std::size_t>(y) * row_bytes,
           bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride),
           row_bytes
         );
       }
     }
+    const std::uint8_t *ptr = owned->data();
+    submit_bgra_frame_shared(std::move(owned), ptr, static_cast<int>(row_bytes), width, height, capture_ts_us);
+  }
 
-    pending_w_ = width;
-    pending_h_ = height;
-    pending_stride_ = static_cast<int>(row_bytes);
-    pending_ts_us_ = capture_ts_us;
-    has_pending_ = true;
-    lock.unlock();
+  void lossless_stream_t::submit_bgra_frame_shared(
+    std::shared_ptr<const void> owner,
+    const std::uint8_t *bgra,
+    int stride,
+    int width,
+    int height,
+    std::uint64_t capture_ts_us
+  ) {
+    if (!active_.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (!owner || !bgra || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM || stride < width * 4) {
+      return;
+    }
+
+    frame_ref_t next;
+    next.owner = std::move(owner);
+    next.bgra = bgra;
+    next.stride = stride;
+    next.w = width;
+    next.h = height;
+    next.ts_us = capture_ts_us;
+
+    frame_ref_t displaced;
+    {
+      std::lock_guard lock {slot_mutex_};
+      if (stopping_) {
+        return;
+      }
+      std::swap(displaced, pending_frame_);
+      pending_frame_ = std::move(next);
+      has_pending_ = true;
+    }
     slot_cv_.notify_one();
   }
 
@@ -295,7 +473,7 @@ namespace sds::lossless {
           force_keyframe_.store(true, std::memory_order_release);
           {
             std::lock_guard slock {slot_mutex_};
-            if (has_last_frame_ && !last_frame_.empty() && last_w_ > 0 && last_h_ > 0) {
+            if (last_frame_.valid()) {
               resend_last_ = true;
             }
           }
@@ -377,6 +555,8 @@ namespace sds::lossless {
       resend_last_ = false;
       ack_pacing_enabled_ = false;
       unacked_frame_ids_.clear();
+      pending_frame_.reset();
+      last_frame_.reset();
     }
     slot_cv_.notify_all();
     {
@@ -395,10 +575,7 @@ namespace sds::lossless {
 
   void lossless_stream_t::worker_loop() {
     while (true) {
-      int w = 0;
-      int h = 0;
-      int stride = 0;
-      std::uint64_t ts_us = 0;
+      work_frame_.reset();
       {
         std::unique_lock lock {slot_mutex_};
         slot_cv_.wait(lock, [this]() {
@@ -421,9 +598,13 @@ namespace sds::lossless {
           }
         }
         if (!raw) {
-          std::unique_lock relock {slot_mutex_};
-          has_pending_ = false;
-          resend_last_ = false;
+          frame_ref_t dropped;
+          {
+            std::lock_guard relock {slot_mutex_};
+            has_pending_ = false;
+            resend_last_ = false;
+            std::swap(dropped, pending_frame_);
+          }
           continue;
         }
         if (!sds_http_raw_stream_can_send(raw->raw)) {
@@ -442,21 +623,12 @@ namespace sds::lossless {
           continue;
         }
         if (has_pending_) {
-          work_frame_.swap(pending_frame_);
-          w = pending_w_;
-          h = pending_h_;
-          stride = pending_stride_;
-          ts_us = pending_ts_us_;
+          std::swap(work_frame_, pending_frame_);
           has_pending_ = false;
           resend_last_ = false;
-        } else if (resend_last_ && has_last_frame_ && !last_frame_.empty() && last_w_ > 0 && last_h_ > 0) {
-          work_frame_.swap(last_frame_);
-          w = last_w_;
-          h = last_h_;
-          stride = last_stride_;
-          ts_us = last_ts_us_;
+        } else if (resend_last_ && last_frame_.valid()) {
+          std::swap(work_frame_, last_frame_);
           resend_last_ = false;
-          has_last_frame_ = false;
         } else {
           resend_last_ = false;
           continue;
@@ -484,44 +656,46 @@ namespace sds::lossless {
         session_epoch_.load(std::memory_order_acquire) != epoch;
 
       bool encoded = false;
-      std::uint64_t fid = 0;
+      bool keyframe = false;
+      encode_stats_t encode_stats {};
+      const std::uint64_t next_fid = frame_id_counter_ + 1;
       if (local_enc && !stale_before_encode && has_live_raw) {
-        const bool keyframe = force_keyframe_.exchange(false, std::memory_order_acq_rel);
+        keyframe = force_keyframe_.exchange(false, std::memory_order_acq_rel);
         const auto algo = static_cast<hash_algo_e>(hash_algo_.load(std::memory_order_acquire));
-        fid = ++frame_id_counter_;
         encoded = local_enc->encode_frame(
-          work_frame_.data(),
-          stride,
-          w,
-          h,
-          fid,
-          ts_us,
+          work_frame_.bgra,
+          work_frame_.stride,
+          work_frame_.w,
+          work_frame_.h,
+          next_fid,
+          work_frame_.ts_us,
           algo,
           keyframe,
           packet_buf_,
-          nullptr
+          &encode_stats
         );
       }
 
       const bool stale_epoch = (session_epoch_.load(std::memory_order_acquire) != epoch) ||
                                !active_.load(std::memory_order_acquire);
       if (stale_epoch) {
+        work_frame_.reset();
         local_enc.reset();
         force_keyframe_.store(true, std::memory_order_release);
         continue;
       }
 
       {
-        std::lock_guard lock {slot_mutex_};
-        if (!stopping_ && active_.load(std::memory_order_acquire) &&
-            session_epoch_.load(std::memory_order_acquire) == epoch) {
-          last_frame_.swap(work_frame_);
-          last_w_ = w;
-          last_h_ = h;
-          last_stride_ = stride;
-          last_ts_us_ = ts_us;
-          has_last_frame_ = !last_frame_.empty();
+        frame_ref_t displaced;
+        {
+          std::lock_guard lock {slot_mutex_};
+          if (!stopping_ && active_.load(std::memory_order_acquire) &&
+              session_epoch_.load(std::memory_order_acquire) == epoch) {
+            std::swap(displaced, last_frame_);
+            std::swap(last_frame_, work_frame_);
+          }
         }
+        work_frame_.reset();
       }
 
       {
@@ -541,7 +715,12 @@ namespace sds::lossless {
         continue;
       }
 
-      const std::uint32_t wire_fid = static_cast<std::uint32_t>(fid);
+      if (!keyframe && encode_stats.dirty_tiles == 0 && encode_stats.copy_rects == 0) {
+        // Static screen: nothing changed in RGB24; skip sending & conserve ACK window.
+        continue;
+      }
+
+      const std::uint32_t wire_fid = static_cast<std::uint32_t>(next_fid);
       {
         std::lock_guard lock {slot_mutex_};
         if (!ack_pacing_enabled_ && unacked_frame_ids_.size() >= 16) {
@@ -564,7 +743,9 @@ namespace sds::lossless {
           sent_ok = (rc > 0);
         }
       }
-      if (!sent_ok) {
+      if (sent_ok) {
+        frame_id_counter_ = next_fid;
+      } else {
         force_keyframe_.store(true, std::memory_order_release);
         {
           std::lock_guard lock {slot_mutex_};

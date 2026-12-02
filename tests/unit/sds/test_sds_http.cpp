@@ -1095,6 +1095,26 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
   EXPECT_TRUE(dstats.hash_matched);
   verify_rgb24(dec.current_bgra(), f2);
 
+  // Verify static-frame skip: repeating identical RGB (even with altered alpha) sends no packet
+  // and keeps frame_id contiguous on the next changed frame.
+  const std::uint64_t last_sent_fid = hdr.frame_id;
+  control(control_msg_e::ack_frame, static_cast<std::uint32_t>(last_sent_fid));
+  auto f2_alpha = f2;
+  for (std::size_t idx = 3; idx < f2_alpha.size(); idx += 4u) {
+    f2_alpha[idx] ^= 0x5Au;
+  }
+  sds::submit_lossless_bgra_frame(f2_alpha.data(), stride, w, h, 6000);
+  std::this_thread::sleep_for(150ms);
+  EXPECT_FALSE(peer.frame_bytes_waiting());
+
+  sds::submit_lossless_bgra_frame(f1.data(), stride, w, h, 7000);
+  ASSERT_TRUE(peer.read_sdll_frame(pkt, hdr));
+  EXPECT_EQ(hdr.frame_id, last_sent_fid + 1);
+  EXPECT_EQ(hdr.capture_ts_us, 7000u);
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
+  verify_rgb24(dec.current_bgra(), f1);
+
   // Stop the lossless session and verify the upgraded TLS stream closes cleanly.
   set_lossless_session(client_a.cert_pem, false);
   EXPECT_TRUE(peer.wait_closed());

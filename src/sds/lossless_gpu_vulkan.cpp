@@ -66,12 +66,14 @@ namespace sds::lossless {
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
         if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateInstance failed";
           return;
         }
 
         std::uint32_t phys_count = 0;
         vkEnumeratePhysicalDevices(instance_, &phys_count, nullptr);
         if (phys_count == 0) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: no physical Vulkan devices found";
           return;
         }
         std::vector<VkPhysicalDevice> phys(phys_count);
@@ -103,6 +105,7 @@ namespace sds::lossless {
           }
         }
         if (phys_ == VK_NULL_HANDLE) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: no non-CPU Vulkan compute device found";
           return;
         }
 
@@ -120,6 +123,7 @@ namespace sds::lossless {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         if (vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateDevice failed";
           return;
         }
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
@@ -136,6 +140,7 @@ namespace sds::lossless {
         dsl_ci.bindingCount = 6;
         dsl_ci.pBindings = bindings;
         if (vkCreateDescriptorSetLayout(device_, &dsl_ci, nullptr, &dsl_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateDescriptorSetLayout failed";
           return;
         }
 
@@ -151,6 +156,7 @@ namespace sds::lossless {
         pl_ci.pushConstantRangeCount = 1;
         pl_ci.pPushConstantRanges = &pcr;
         if (vkCreatePipelineLayout(device_, &pl_ci, nullptr, &pipeline_layout_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreatePipelineLayout failed";
           return;
         }
 
@@ -160,6 +166,7 @@ namespace sds::lossless {
         sm_ci.pCode = kLosslessSpirv;
         VkShaderModule shader_mod = VK_NULL_HANDLE;
         if (vkCreateShaderModule(device_, &sm_ci, nullptr, &shader_mod) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateShaderModule failed";
           return;
         }
 
@@ -173,6 +180,7 @@ namespace sds::lossless {
         VkResult pres = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipeline_);
         vkDestroyShaderModule(device_, shader_mod, nullptr);
         if (pres != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateComputePipelines failed";
           return;
         }
 
@@ -183,6 +191,7 @@ namespace sds::lossless {
         dp_ci.poolSizeCount = 1;
         dp_ci.pPoolSizes = &psz;
         if (vkCreateDescriptorPool(device_, &dp_ci, nullptr, &desc_pool_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateDescriptorPool failed";
           return;
         }
 
@@ -192,6 +201,7 @@ namespace sds::lossless {
         ds_ai.descriptorSetCount = 1;
         ds_ai.pSetLayouts = &dsl_;
         if (vkAllocateDescriptorSets(device_, &ds_ai, &desc_set_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkAllocateDescriptorSets failed";
           return;
         }
 
@@ -200,6 +210,7 @@ namespace sds::lossless {
         cmdp_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         cmdp_ci.queueFamilyIndex = queue_family_;
         if (vkCreateCommandPool(device_, &cmdp_ci, nullptr, &cmd_pool_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateCommandPool failed";
           return;
         }
 
@@ -209,16 +220,19 @@ namespace sds::lossless {
         cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cb_ai.commandBufferCount = 1;
         if (vkAllocateCommandBuffers(device_, &cb_ai, &cmd_buf_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkAllocateCommandBuffers failed";
           return;
         }
 
         VkFenceCreateInfo f_ci {};
         f_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         if (vkCreateFence(device_, &f_ci, nullptr, &fence_) != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateFence failed";
           return;
         }
 
         if (!create_host_buf(256 * sizeof(std::uint32_t), crc_table_)) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: CRC table buffer allocation failed";
           return;
         }
         auto *tbl = static_cast<std::uint32_t *>(crc_table_.mapped);
@@ -272,6 +286,57 @@ namespace sds::lossless {
         height_ = 0;
       }
 
+      bool load_reference(
+        const std::uint8_t *bgra,
+        int stride,
+        int width,
+        int height
+      ) override {
+        if (!ready_ || !bgra || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM || stride < width * 4) {
+          return false;
+        }
+        const int dst_stride = width * 4;
+        const std::size_t frame_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(height);
+        const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
+        const int tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
+        const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
+        const int segs_x = (width + 255) / 256;
+
+        if (!ensure_buffers(height, segs_x, frame_bytes, total_tiles)) {
+          has_prev_ = false;
+          return false;
+        }
+
+        auto *prev_mapped = static_cast<std::uint8_t *>(prev_.mapped);
+        if (stride == dst_stride) {
+          std::memcpy(prev_mapped, bgra, frame_bytes);
+        } else {
+          for (int y = 0; y < height; ++y) {
+            std::memcpy(prev_mapped + static_cast<std::size_t>(y) * dst_stride,
+                        bgra + static_cast<std::size_t>(y) * stride,
+                        dst_stride);
+          }
+        }
+
+        if (!(curr_.cached && prev_.cached)) {
+          prev_cpu_.resize(frame_bytes);
+          if (stride == dst_stride) {
+            std::memcpy(prev_cpu_.data(), bgra, frame_bytes);
+          } else {
+            for (int y = 0; y < height; ++y) {
+              std::memcpy(prev_cpu_.data() + static_cast<std::size_t>(y) * dst_stride,
+                          bgra + static_cast<std::size_t>(y) * stride,
+                          dst_stride);
+            }
+          }
+        }
+
+        width_ = width;
+        height_ = height;
+        has_prev_ = true;
+        return true;
+      }
+
       bool encode_frame(
         const std::uint8_t *bgra,
         int stride,
@@ -313,7 +378,15 @@ namespace sds::lossless {
         const bool use_cpu_shadow = !(curr_.cached && prev_.cached);
         if (use_cpu_shadow) {
           curr_cpu_.resize(frame_bytes);
-          std::memcpy(curr_cpu_.data(), curr_mapped, frame_bytes);
+          if (stride == dst_stride) {
+            std::memcpy(curr_cpu_.data(), bgra, frame_bytes);
+          } else {
+            for (int y = 0; y < height; ++y) {
+              std::memcpy(curr_cpu_.data() + static_cast<std::size_t>(y) * dst_stride,
+                          bgra + static_cast<std::size_t>(y) * stride,
+                          dst_stride);
+            }
+          }
         }
         const std::uint8_t *curr_host_ptr = use_cpu_shadow ? curr_cpu_.data() : curr_mapped;
         const std::uint8_t *prev_host_ptr = use_cpu_shadow ? prev_cpu_.data() : static_cast<const std::uint8_t *>(prev_.mapped);

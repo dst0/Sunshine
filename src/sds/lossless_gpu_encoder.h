@@ -22,6 +22,19 @@ namespace sds::lossless {
 
     virtual void reset() = 0;
 
+    virtual bool load_reference(
+      const std::uint8_t *bgra,
+      int stride,
+      int width,
+      int height
+    ) {
+      (void) bgra;
+      (void) stride;
+      (void) width;
+      (void) height;
+      return false;
+    }
+
     virtual bool encode_frame(
       const std::uint8_t *bgra,
       int stride,
@@ -52,6 +65,15 @@ namespace sds::lossless {
    * @brief Comma-separated list of supported lossless encoder backends on this host (e.g. "metal,cpu").
    */
   std::string available_encoder_backends();
+
+  /**
+   * @brief Create a hybrid encoder backend that encodes small dirty areas on CPU
+   *        and delegates keyframes / large damage to `large_backend` (if non-null).
+   */
+  std::unique_ptr<encoder_backend_t> make_hybrid_encoder_backend(
+    std::unique_ptr<encoder_backend_t> large_backend,
+    int cpu_max_dirty_tiles = -1
+  );
 
   /**
    * @brief Select encoder backend according to preference ("auto", "gpu", "cpu").

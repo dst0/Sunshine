@@ -64,6 +64,18 @@ namespace sds::lossless {
       std::uint64_t capture_ts_us
     );
 
+    /**
+     * @brief Zero-copy latest-frame-wins BGRA submission holding a shared frame owner.
+     */
+    void submit_bgra_frame_shared(
+      std::shared_ptr<const void> owner,
+      const std::uint8_t *bgra,
+      int stride,
+      int width,
+      int height,
+      std::uint64_t capture_ts_us
+    );
+
     void on_client_bytes(const std::uint8_t *data, std::size_t len);
     void on_raw_stream_closed(SdsHttpRawStream *stream);
 
@@ -120,25 +132,38 @@ namespace sds::lossless {
 
     // Pre-encode latest-frame-wins staging slot & end-to-end ACK pacing
     static constexpr std::size_t kMaxInFlightFrames = 2;
+    struct frame_ref_t {
+      std::shared_ptr<const void> owner;
+      const std::uint8_t *bgra = nullptr;
+      int stride = 0;
+      int w = 0;
+      int h = 0;
+      std::uint64_t ts_us = 0;
+
+      [[nodiscard]] bool valid() const {
+        return bgra != nullptr && w > 0 && h > 0 && stride >= w * 4;
+      }
+
+      void reset() {
+        owner.reset();
+        bgra = nullptr;
+        stride = 0;
+        w = 0;
+        h = 0;
+        ts_us = 0;
+      }
+    };
+
     mutable std::mutex slot_mutex_;
     std::condition_variable slot_cv_;
     bool stopping_ = false;
     bool has_pending_ = false;
     bool resend_last_ = false;
-    bool has_last_frame_ = false;
     bool ack_pacing_enabled_ = false;
     std::deque<std::uint32_t> unacked_frame_ids_;
-    int pending_w_ = 0;
-    int pending_h_ = 0;
-    int pending_stride_ = 0;
-    std::uint64_t pending_ts_us_ = 0;
-    int last_w_ = 0;
-    int last_h_ = 0;
-    int last_stride_ = 0;
-    std::uint64_t last_ts_us_ = 0;
-    std::vector<std::uint8_t> pending_frame_;
-    std::vector<std::uint8_t> work_frame_;
-    std::vector<std::uint8_t> last_frame_;
+    frame_ref_t pending_frame_;
+    frame_ref_t work_frame_;
+    frame_ref_t last_frame_;
 
     // Upgraded raw stream ownership
     mutable std::mutex stream_mutex_;
