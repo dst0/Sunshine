@@ -7,7 +7,9 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <thread>
 #include <utility>
@@ -37,6 +39,8 @@
 #include "utility.h"
 
 #ifdef _WIN32
+  #include <boost/winapi/process.hpp>
+
   // from_utf8() string conversion function
   #include "platform/windows/utf_utils.h"
 
@@ -181,17 +185,25 @@ namespace proc {
   bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, const std::chrono::milliseconds timeout, std::error_code &ec) {
     // Prep and undo commands run while /launch or /cancel hold the host-state lock, which also
     // serializes the other nvhttp server and Web UI writers: a hung command must not keep it.
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (child.running(ec)) {
-      if (std::chrono::steady_clock::now() >= deadline) {
-        BOOST_LOG(error) << '[' << command << "] did not finish within "sv << std::chrono::duration_cast<std::chrono::seconds>(timeout).count() << "s; terminating it"sv;
-        std::error_code ignored;
-        child.terminate(ignored);
-        ec = std::make_error_code(std::errc::timed_out);
-        return false;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    // The child is only waited on by one thread; on timeout it is killed by pid, which ends
+    // that wait.
+    std::error_code wait_ec;
+    auto waiter = std::async(std::launch::async, [&child, &wait_ec]() {
+      child.wait(wait_ec);
+    });
+    if (waiter.wait_for(timeout) == std::future_status::timeout) {
+      BOOST_LOG(error) << '[' << command << "] did not finish within "sv << std::chrono::duration_cast<std::chrono::seconds>(timeout).count() << "s; terminating it"sv;
+#ifdef _WIN32
+      boost::winapi::TerminateProcess(child.native_handle(), 1);
+#else
+      ::kill(child.id(), SIGKILL);
+#endif
+      waiter.wait();
+      ec = std::make_error_code(std::errc::timed_out);
+      return false;
     }
+    waiter.get();
+    ec = wait_ec;
     return !ec;
   }
 
