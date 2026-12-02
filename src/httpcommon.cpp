@@ -305,7 +305,11 @@ namespace http {
         return {.key = v6.to_string(), .group = prefix64(v6).to_string() + "/64 on-link", .shared_prefix = true};
       }
     }
-    return single(prefix64(v6).to_string() + "/64");
+    // Off-link: one source per /64, and a /56 (256 /64s are typical for one site) is one group
+    // capped like an on-link prefix.
+    auto bytes56 = v6.to_bytes();
+    std::fill(bytes56.begin() + 7, bytes56.end(), 0);
+    return {.key = prefix64(v6).to_string() + "/64", .group = boost::asio::ip::address_v6 {bytes56}.to_string() + "/56", .shared_prefix = true};
   }
 
   std::string connection_source_key(const std::string_view remote_address, const bool loopback_is_one_source, const std::string_view local_address) {
@@ -383,12 +387,14 @@ namespace http {
     /**
      * @brief Make room in a full pool for a newcomer from `group` (mutex held).
      * @details The fair share is max(1, pool size / active groups), the newcomer's group
-     *          included. A newcomer whose group already holds at least the fair share displaces
-     *          a socket of its own group. Otherwise the group holding the most sockets above the
-     *          fair share loses one (ties: the group with the oldest socket), protected sockets
-     *          last; with no group above the fair share, the heaviest group's oldest unprotected
-     *          socket goes (nothing when it has none). A group at or below the fair share never
-     *          loses a socket while another is above it, and never a protected one.
+     *          included. A newcomer whose group is above the fair share displaces a socket of its
+     *          own group (unprotected first); at the share, only an unprotected one of its own.
+     *          Otherwise the group holding the most sockets above the fair share loses one (ties:
+     *          the group with the oldest socket), protected sockets last; with no group above the
+     *          fair share, the heaviest group's oldest unprotected socket goes (nothing when it
+     *          has none). A group at or below the fair share never loses a protected socket, and
+     *          never any socket while another group is above it, except an unprotected one of
+     *          the newcomer's own group.
      *
      * @param group Newcomer's group.
      * @param closes Receives the victim's close callback, run after unlocking.
@@ -397,15 +403,17 @@ namespace http {
     bool make_room_locked(const std::string &group, std::vector<std::function<void()>> &closes) {
       const std::size_t active = groups.size() + (groups.contains(group) ? 0 : 1);
       const std::size_t fair = std::max<std::size_t>(1, limits.pre_auth / active);
-      const auto own = groups.find(group);
-      if (own != groups.end() && own->second >= fair) {
-        return evict_locked(
-          [&group](const connection_slot_t &slot) {
-            return slot.group_ == group;
-          },
-          true,
-          closes
-        );
+      // A newcomer's own group above the fair share may lose a protected socket; at the share
+      // only an unprotected one (a group at the share keeps its running handlers).
+      if (const auto own = groups.find(group); own != groups.end() && own->second >= fair &&
+                                               evict_locked(
+                                                 [&group](const connection_slot_t &slot) {
+                                                   return slot.group_ == group;
+                                                 },
+                                                 own->second > fair,
+                                                 closes
+                                               )) {
+        return true;
       }
       std::map<std::string, std::uint64_t, std::less<>> oldest;
       for (const auto *slot : pending) {
@@ -532,8 +540,10 @@ namespace http {
                closes
              )) {
       }
-      // The server's own on-link /64 and each fe80::/64 (per scope) are one group capped at half
-      // the pool: addresses are free there, so one LAN host cannot take more than half.
+      // Prefixes whose addresses are free to one host (the server's own on-link /64, each
+      // fe80::/64 per scope, each off-link /56) are groups capped at half the pool each; the
+      // newcomer's group at its cap loses its oldest unprotected socket (heaviest source
+      // first), else its oldest protected one.
       if (source.shared_prefix) {
         const std::size_t cap = std::max<std::size_t>(1, limits.pre_auth / 2);
         while (load(state_->groups, source.group) >= cap &&

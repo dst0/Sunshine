@@ -134,19 +134,21 @@ namespace http {
    */
   struct connection_source_t {
     std::string key;  ///< Source: IPv4 address, off-link IPv6 /64, on-link IPv6 address with scope, or "loopback".
-    std::string group;  ///< Group: the source itself, or for on-link IPv6 the server's own /64 or fe80::/64 of one scope.
-    bool shared_prefix = false;  ///< On-link IPv6 group whose addresses are free to a LAN host (capped at half the pool or store).
+    std::string group;  ///< Group: the source itself (IPv4, loopback), the server's own on-link /64, fe80::/64 of one scope, or an off-link /56.
+    bool shared_prefix = false;  ///< IPv6 group whose sources are free to one host (capped at half the pool or store).
   };
 
   /**
    * @brief Source and group used to share unauthenticated connections and pairing sessions fairly.
-   * @details IPv4-mapped IPv6 is folded to IPv4. An off-link IPv6 peer is grouped by its /64
-   *          prefix (one remote host can use any address in it). An on-link peer (link-local, or
-   *          in the /64 of the server's own address for the connection) keeps its own address and
-   *          scope (`fe80::1%2`) as its source, inside one group per prefix (per scope for
-   *          link-local) that is capped at half the pool: a LAN host gets addresses there for
-   *          free. With `loopback_is_one_source` all of 127.0.0.0/8 and `::1` count as one source
-   *          (any local user can bind every loopback address).
+   * @details IPv4-mapped IPv6 is folded to IPv4. An off-link IPv6 peer's source is its /64
+   *          prefix (one remote host can use any address in it), inside a group per /56 (one
+   *          site typically gets 256 /64s). An on-link peer (link-local, or in the /64 of the
+   *          server's own address for the connection) keeps its own address and scope
+   *          (`fe80::1%2`) as its source, inside one group per prefix (per scope for link-local).
+   *          These IPv6 groups are capped at half the pool (and half the pairing store), since
+   *          their sources are free to one host. With `loopback_is_one_source` all of
+   *          127.0.0.0/8 and `::1` count as one source (any local user can bind every loopback
+   *          address).
    *
    * @param remote_address Peer address as reported by the server.
    * @param loopback_is_one_source Group every loopback address together.
@@ -239,14 +241,17 @@ namespace http {
    * @details A newcomer is never refused:
    *          1. When its source (address) already holds `pre_auth_per_source` slots, that
    *             source's oldest unprotected socket is closed, else its oldest protected one.
-   *          2. An on-link IPv6 group (the server's own /64, or fe80::/64 per scope) holds at most
-   *             half the pool; at that cap the group's heaviest address loses its oldest socket.
+   *          2. A capped IPv6 group (the server's own on-link /64, fe80::/64 per scope, or an
+   *             off-link /56) holds at most half the pool; at that cap it loses its oldest
+   *             unprotected socket (heaviest source first), else its oldest protected one.
    *          3. When the pool is full, the fair share is max(1, pool / active groups). A newcomer
-   *             whose group holds at least the fair share displaces a socket of its own group.
-   *             Otherwise the group holding the most sockets above the fair share loses one
-   *             (unprotected first, oldest first); with no group above it, the heaviest group's
-   *             oldest unprotected socket goes. A group at or below the fair share never loses a
-   *             socket while another is above it, and never a protected one.
+   *             whose group is above the fair share displaces a socket of its own group
+   *             (unprotected first); at the share, only an unprotected one of its own. Otherwise
+   *             the group holding the most sockets above the fair share loses one (unprotected
+   *             first, oldest first); with no group above it, the heaviest group's oldest
+   *             unprotected socket goes. A group at or below the fair share never loses a
+   *             protected socket, and never any socket while another group is above it, except
+   *             an unprotected one of the newcomer's own group.
    *          4. If nothing may be displaced, the pool grows, up to twice its size, where the
    *             heaviest group loses its oldest socket regardless.
    *          Protected means a handler running or a response parked (a pairing request waiting

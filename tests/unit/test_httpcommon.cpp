@@ -256,8 +256,17 @@ TEST_F(BaseTest, OnLinkIpv6SourcesShareOneCappedGroupPerPrefix) {
   EXPECT_EQ(l2.group, http::connection_source("fe80::9%2").group);
   EXPECT_NE(l2.group, http::connection_source("fe80::1%3").group);
   EXPECT_NE(l2.group, a.group);
-  // Everything else is a group of its own.
-  for (const auto &other : {http::connection_source("2001:db8:9::1", true, "2001:db8:1:2::ff"), http::connection_source("192.0.2.1"), http::connection_source("127.0.0.5")}) {
+  // Off-link IPv6: one source per /64, one capped group per /56 (one site gets 256 /64s).
+  const auto s1 = http::connection_source("2001:db8:9:1::1", true, "2001:db8:1:2::ff");
+  const auto s2 = http::connection_source("2001:db8:9:2::1", true, "2001:db8:1:2::ff");
+  EXPECT_EQ(s1.key, "2001:db8:9:1::/64");
+  EXPECT_NE(s1.key, s2.key);
+  EXPECT_EQ(s1.group, s2.group);
+  EXPECT_EQ(s1.group, "2001:db8:9::/56");
+  EXPECT_TRUE(s1.shared_prefix);
+  EXPECT_NE(s1.group, http::connection_source("2001:db8:9:100::1", true, "2001:db8:1:2::ff").group);
+  // IPv4 and loopback are groups of their own.
+  for (const auto &other : {http::connection_source("192.0.2.1"), http::connection_source("::ffff:192.0.2.1"), http::connection_source("127.0.0.5")}) {
     EXPECT_EQ(other.group, other.key);
     EXPECT_FALSE(other.shared_prefix);
   }
@@ -344,6 +353,26 @@ TEST_F(BaseTest, ConnectionAdmissionEvictsByTheDynamicFairShare) {
     EXPECT_LE(pool.admission.usage().pre_auth, 16u);
   }
 
+  // With many groups (fair share 1), a second connection from a group at the share never
+  // kills that group's running handler: the group above the share pays. A group above the
+  // share loses its unprotected socket first.
+  {
+    named_admission_t pool {{.pre_auth = 8, .pre_auth_per_source = 8}};
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin1", true));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(pool.admit("198.51.100.9", std::format("x{}", i), true));
+    }
+    for (int host = 1; host <= 4; ++host) {
+      ASSERT_TRUE(pool.admit(std::format("203.0.113.{}", host), std::format("o{}", host), true));
+    }
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin2"));
+    EXPECT_FALSE(pool.was_closed("admin1")) << "a group at the fair share keeps its protected socket";
+    EXPECT_EQ(pool.closed, (std::vector<std::string> {"x0"})) << "the group above the share loses one";
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin3"));
+    EXPECT_EQ(pool.closed.back(), "admin2") << "above the share, its own unprotected socket goes first";
+    EXPECT_FALSE(pool.was_closed("admin1"));
+  }
+
   // A group at or below the fair share loses nothing while another is above it, not even an
   // unprotected socket.
   {
@@ -385,6 +414,21 @@ TEST_F(BaseTest, ConnectionAdmissionEvictsByTheDynamicFairShare) {
     EXPECT_EQ(pool.usage().pre_auth, 4u);
     EXPECT_NE(pool.try_admit("192.0.2.200"), nullptr);
   }
+}
+
+TEST_F(BaseTest, ConnectionAdmissionCapsOffLinkIpv6SitesAtHalfThePool) {
+  named_admission_t pool {{.pre_auth = 8, .pre_auth_per_source = 4}};
+  ASSERT_TRUE(pool.admit("192.0.2.1", "user"));
+  // One remote site uses 40 of the 256 /64s of its /56: the /56 never holds more than half the pool.
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_TRUE(pool.admit(std::format("2001:db8:9:{:x}::1", i), std::format("site{}", i)));
+  }
+  int alive = 0;
+  for (int i = 0; i < 40; ++i) {
+    alive += !pool.was_closed(std::format("site{}", i));
+  }
+  EXPECT_LE(alive, 4);
+  EXPECT_FALSE(pool.was_closed("user"));
 }
 
 TEST_F(BaseTest, ConnectionAdmissionCapsOnLinkIpv6GroupsAtHalfThePool) {

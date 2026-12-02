@@ -859,7 +859,7 @@ namespace nvhttp {
     /**
      * @brief Source and group a pairing session is charged to, grouped like connection admission
      *        (on-link IPv6 peers by address and scope inside a capped group, off-link ones by
-     *        /64, loopback as one source).
+     *        /64 inside a capped /56, loopback as one source).
      *
      * @param sess Pairing session.
      * @return Source and group.
@@ -997,9 +997,10 @@ namespace nvhttp {
       }
       replace_pair_session_unlocked(existing);
     }
-    // One source holds at most MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE sessions; an on-link IPv6
-    // group (addresses are free there) at most half the store; and a full store makes room by
-    // the dynamic fair share, so a host with many addresses cannot push out others' sessions.
+    // One source holds at most MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE sessions; a capped IPv6
+    // group (on-link /64, fe80::/64, off-link /56: their sources are free to one host) at most
+    // half the store; and a full store makes room by the dynamic fair share, so a host with
+    // many addresses cannot push out others' sessions.
     const auto source = pairing_source(sess);
     while (count_pair_sessions_unlocked(false)[source.key] >= MAX_PENDING_PAIRING_SESSIONS_PER_SOURCE && replace_pair_session_in_unlocked([&source](const http::connection_source_t &candidate) {
              return candidate.key == source.key;

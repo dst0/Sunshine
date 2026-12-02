@@ -855,6 +855,26 @@ TEST_F(PairingSessionRegistryTest, ManyOnLinkAddressesCannotPushOutAWaitingPairi
   EXPECT_LE(pending.size(), MAX_PENDING_PAIRING_SESSIONS);
 }
 
+TEST_F(PairingSessionRegistryTest, ManyOffLinkPrefixesOfOneSiteCannotPushOutAWaitingPairing) {
+  std::string pairing_id;
+  ASSERT_EQ(insert_pair_session(pending_session("waiting-user", "user", "192.0.2.7"), pairing_id), pair_session_insert_e::ADDED);
+  // One remote site sends getservercert from 64 of the 256 /64s of its /56.
+  for (int index = 0; index < 64; ++index) {
+    ASSERT_EQ(insert_pair_session(pending_session(std::format("site-{}", index), "site", std::format("2001:db8:9:{:x}::1", index), "2001:db8:1:2::ff"), pairing_id), pair_session_insert_e::ADDED);
+  }
+  const auto pending = get_pending_pairings();
+  EXPECT_EQ(std::ranges::count_if(pending, [](const auto &entry) {
+              return entry.name == "user";
+            }),
+            1)
+    << "the waiting user's session must survive";
+  EXPECT_LE(std::ranges::count_if(pending, [](const auto &entry) {
+              return entry.name == "site";
+            }),
+            static_cast<std::ptrdiff_t>(MAX_PENDING_PAIRING_SESSIONS / 2))
+    << "an off-link /56 holds at most half the store";
+}
+
 TEST_F(PairingSessionRegistryTest, AFullStoreReplacesTheOldestSessionOfTheHeaviestSource) {
   constexpr std::size_t light_hosts = 2;
   constexpr std::size_t light_sessions = 2;
