@@ -657,6 +657,30 @@ pub unsafe extern "C" fn sds_http_connection_control_close(control: *const SdsHt
 /// # Safety
 /// `control` must be null or a handle passed to `attach_connection_control` not yet released.
 #[no_mangle]
+pub unsafe extern "C" fn sds_http_connection_control_is_busy(control: *const SdsHttpConnectionControl) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if control.is_null() {
+            return false;
+        }
+        unsafe { (&*control).0.is_busy() }
+    }))
+    .unwrap_or(false)
+}
+
+/// # Safety
+/// `sender` must be a live sender passed to `dispatch_request`, before the handler returns.
+#[no_mangle]
+pub unsafe extern "C" fn sds_http_response_set_wait_limit(sender: *const ResponseSenderHandle, wait_ms: u64) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !sender.is_null() {
+            unsafe { (&*sender).set_wait_limit_ms(wait_ms) };
+        }
+    }));
+}
+
+/// # Safety
+/// `control` must be null or a handle passed to `attach_connection_control` not yet released.
+#[no_mangle]
 pub unsafe extern "C" fn sds_http_connection_control_mark_authenticated(
     control: *const SdsHttpConnectionControl,
 ) {

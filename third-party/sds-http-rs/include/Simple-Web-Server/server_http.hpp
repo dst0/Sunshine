@@ -5,6 +5,7 @@
 #include "utility.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -220,6 +221,11 @@ namespace SimpleWeb {
     void mark_authenticated() const noexcept {
       sds_http_connection_control_mark_authenticated(raw_);
     }
+
+    /// A started TLS handshake or a request in flight (parked responses included).
+    bool busy() const noexcept {
+      return sds_http_connection_control_is_busy(raw_);
+    }
   };
 
   template <class socket_type>
@@ -298,6 +304,7 @@ namespace SimpleWeb {
       std::mutex mutex_;
       SdsHttpResponseSender *sender_ {nullptr};
       bool aborted_ {false};
+      CaseInsensitiveMultimap extra_headers_;
 
       static bool is_tchar(unsigned char ch) noexcept {
         return (ch >= '0' && ch <= '9') ||
@@ -335,12 +342,31 @@ namespace SimpleWeb {
           }
         }
 
+        CaseInsensitiveMultimap extra;
+        {
+          std::lock_guard lock(mutex_);
+          extra = extra_headers_;
+        }
+        for (const auto &field : extra) {
+          if (!is_valid_header_name(field.first) || !is_valid_header_value(field.second)) {
+            std::lock_guard lock(mutex_);
+            aborted_ = true;
+            return;
+          }
+        }
+
         std::string head = "HTTP/1.1 " + status_str + "\r\n";
         bool has_content_length = header.find("Content-Length") != header.end();
         if (!has_content_length) {
           head += "Content-Length: " + std::to_string(content.size()) + "\r\n";
         }
         for (const auto &field : header) {
+          head += field.first;
+          head += ": ";
+          head += field.second;
+          head += "\r\n";
+        }
+        for (const auto &field : extra) {
           head += field.first;
           head += ": ";
           head += field.second;
@@ -407,6 +433,21 @@ namespace SimpleWeb {
             wire.size(),
             close_conn
           );
+        }
+      }
+
+      /// Add a header to whatever response is written later (e.g. a cookie set during authentication).
+      void add_header(std::string name, std::string value) {
+        std::lock_guard lock(mutex_);
+        extra_headers_.emplace(std::move(name), std::move(value));
+      }
+
+      /// Let the transport wait up to `wait` for this response instead of the server's
+      /// `timeout_content` (for a response the handler parks). Call before the handler returns.
+      void set_wait_limit(std::chrono::milliseconds wait) noexcept {
+        std::lock_guard lock(mutex_);
+        if (sender_ && wait.count() > 0) {
+          sds_http_response_set_wait_limit(sender_, static_cast<std::uint64_t>(wait.count()));
         }
       }
 

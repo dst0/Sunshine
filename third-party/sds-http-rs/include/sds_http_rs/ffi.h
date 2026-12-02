@@ -198,6 +198,8 @@ void sds_http_raw_stream_close(const SdsHttpRawStream *stream);
 void sds_http_raw_stream_release(SdsHttpRawStream *stream);
 
 void sds_http_connection_control_close(const SdsHttpConnectionControl *control);
+bool sds_http_connection_control_is_busy(const SdsHttpConnectionControl *control);
+void sds_http_response_set_wait_limit(const SdsHttpResponseSender *sender, uint64_t wait_ms);
 void sds_http_connection_control_mark_authenticated(const SdsHttpConnectionControl *control);
 void sds_http_connection_control_release(SdsHttpConnectionControl *control);
 

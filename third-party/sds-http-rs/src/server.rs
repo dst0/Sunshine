@@ -173,6 +173,7 @@ impl Drop for UpgradeClosedGuard {
 pub struct ConnectionControl {
     close_tx: watch::Sender<bool>,
     authenticated: AtomicBool,
+    busy: AtomicBool,
 }
 
 impl ConnectionControl {
@@ -181,7 +182,19 @@ impl ConnectionControl {
         Arc::new(Self {
             close_tx,
             authenticated: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         })
+    }
+
+    /// A TLS handshake whose first bytes arrived, or a request received in full, is being
+    /// processed (until its response is written). Admission control does not evict busy
+    /// connections, e.g. a pairing request waiting for the PIN or a password check.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::Release);
     }
 
     /// Ask the connection task to drop the connection at its next await point.
@@ -237,11 +250,27 @@ pub enum ResponseAction {
 
 pub struct ResponseSenderHandle {
     tx: Option<oneshot::Sender<ResponseAction>>,
+    wait_limit_ms: Arc<AtomicU64>,
 }
 
 impl ResponseSenderHandle {
     pub fn new(tx: oneshot::Sender<ResponseAction>) -> Self {
-        Self { tx: Some(tx) }
+        Self::with_wait_limit(tx, Arc::new(AtomicU64::new(0)))
+    }
+
+    /// `wait_limit_ms` is read by the connection after the handler returns.
+    pub fn with_wait_limit(tx: oneshot::Sender<ResponseAction>, wait_limit_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            tx: Some(tx),
+            wait_limit_ms,
+        }
+    }
+
+    /// Let the connection wait up to `ms` for this response instead of `timeout_content_secs`
+    /// (a handler parks it, e.g. a pairing request waiting for the operator's PIN). Must be
+    /// called before the handler returns.
+    pub fn set_wait_limit_ms(&self, ms: u64) {
+        self.wait_limit_ms.store(ms, Ordering::Release);
     }
 
     pub fn send(mut self, bytes: Vec<u8>, close_connection: bool) {
@@ -752,6 +781,17 @@ async fn handle_connection(
     }
 }
 
+/// Text form of a peer address. A link-local IPv6 peer keeps its scope (`fe80::1%2`): the same
+/// link-local address on two interfaces is two different hosts.
+pub fn peer_address_string(addr: &SocketAddr) -> String {
+    match addr {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 && (v6.ip().segments()[0] & 0xffc0) == 0xfe80 => {
+            format!("{}%{}", v6.ip(), v6.scope_id())
+        }
+        _ => addr.ip().to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection(
     stream: tokio::net::TcpStream,
@@ -766,7 +806,7 @@ async fn serve_connection(
     let accepted_at = tokio::time::Instant::now();
     let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let local_str = local_addr.ip().to_string();
-    let remote_str = remote_addr.ip().to_string();
+    let remote_str = peer_address_string(&remote_addr);
     let local_port = local_addr.port();
     let remote_port = remote_addr.port();
 
@@ -829,11 +869,45 @@ async fn serve_connection(
     let hs_timeout = handshake_duration(&settings);
 
     if let Some(acceptor) = tls_acceptor {
+        let hs_deadline = hs_timeout.map(|d| tokio::time::Instant::now() + d);
+        // A socket that never sends a byte stays evictable; once the ClientHello starts
+        // arriving, the handshake counts as in progress.
+        let mut probe = [0u8; 1];
+        let peeked = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => return,
+            res = run_until_deadline(hs_deadline, stream.peek(&mut probe)) => res,
+        };
+        match peeked {
+            Ok(Ok(n)) if n > 0 => {}
+            Ok(Ok(_)) => {
+                emit_error(&callbacks, Some(&conn_guard), None, ErrorKind::Eof, "eof").await;
+                return;
+            }
+            Ok(Err(err)) => {
+                let kind = classify_io_error(&err);
+                emit_error(&callbacks, Some(&conn_guard), None, kind, &err.to_string()).await;
+                return;
+            }
+            Err(()) => {
+                emit_error(
+                    &callbacks,
+                    Some(&conn_guard),
+                    None,
+                    ErrorKind::TimedOut,
+                    "TLS handshake timed out",
+                )
+                .await;
+                return;
+            }
+        }
+        control.set_busy(true);
         let hs_res = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown_rx) => return,
-            res = run_with_timeout(hs_timeout, acceptor.accept(stream)) => res,
+            res = run_until_deadline(hs_deadline, acceptor.accept(stream)) => res,
         };
+        control.set_busy(false);
 
         let mut tls_stream = match hs_res {
             Ok(Ok(s)) => s,
@@ -1235,9 +1309,14 @@ async fn run_http_loop<S>(
             .await;
         }
 
-        // 5. Dispatch C++ handler and await oneshot response.
-        let (tx, rx) = oneshot::channel();
-        let sender_addr = Box::into_raw(Box::new(ResponseSenderHandle::new(tx))) as usize;
+        // 5. Dispatch C++ handler and await oneshot response. From here until the response is
+        // written the request is in flight (a client still sending its request is not: it could
+        // otherwise stall its body to stay unevictable).
+        control.set_busy(true);
+        let (tx, mut rx) = oneshot::channel();
+        let wait_limit_ms = Arc::new(AtomicU64::new(0));
+        let sender_addr =
+            Box::into_raw(Box::new(ResponseSenderHandle::with_wait_limit(tx, wait_limit_ms.clone()))) as usize;
         {
             let cb = callbacks.clone();
             let rg = req_guard.clone();
@@ -1251,25 +1330,62 @@ async fn run_http_loop<S>(
             .await;
         }
 
-        let action = tokio::select! {
-            biased;
-            _ = wait_shutdown(shutdown_rx) => return,
-            res = run_with_timeout(content_timeout, rx) => {
-                match res {
-                    Ok(Ok(act)) => act,
-                    Ok(Err(_)) => return,
-                    Err(()) => {
+        // A handler that parks its response may extend the wait; meanwhile the socket is watched
+        // so that a client that went away releases its connection (and parked state) at once.
+        let waiting_since = tokio::time::Instant::now();
+        let deadline_for = |limit_ms: u64| {
+            match limit_ms {
+                0 => content_timeout,
+                ms => Some(Duration::from_millis(ms)),
+            }
+            .map(|d| waiting_since + d)
+        };
+        let mut response_deadline = deadline_for(wait_limit_ms.load(Ordering::Acquire));
+        let action = loop {
+            let watch_peer = read_buf.len() < max_header;
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => return,
+                res = run_until_deadline(response_deadline, &mut rx) => {
+                    match res {
+                        Ok(Ok(act)) => break act,
+                        Ok(Err(_)) => return,
+                        Err(()) => {
+                            // A handler that parked its response from another thread may have
+                            // extended the wait after it began.
+                            let extended = deadline_for(wait_limit_ms.load(Ordering::Acquire));
+                            if let (Some(new_deadline), Some(old_deadline)) = (extended, response_deadline) {
+                                if new_deadline > old_deadline && new_deadline > tokio::time::Instant::now() {
+                                    response_deadline = extended;
+                                    continue;
+                                }
+                            }
+                            emit_error(
+                                callbacks,
+                                Some(conn_guard),
+                                Some(&req_guard),
+                                ErrorKind::TimedOut,
+                                "response timeout",
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                read = stream.read(&mut tmp), if watch_peer => match read {
+                    Ok(n) if n > 0 => read_buf.extend_from_slice(&tmp[..n]),
+                    _ => {
                         emit_error(
                             callbacks,
                             Some(conn_guard),
                             Some(&req_guard),
-                            ErrorKind::TimedOut,
-                            "response timeout",
+                            ErrorKind::Eof,
+                            "peer closed while waiting for the response",
                         )
                         .await;
                         return;
                     }
-                }
+                },
             }
         };
 
@@ -1387,6 +1503,7 @@ async fn run_http_loop<S>(
         // before awaiting the next keep-alive request.
         drop(req_guard);
         served_any = true;
+        control.set_busy(false);
 
         if close_after {
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;

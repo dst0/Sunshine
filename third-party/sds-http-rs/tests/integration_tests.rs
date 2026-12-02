@@ -8,8 +8,8 @@ use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sds_http_rs::client::{ClientSettings, HttpClientInstance};
 use sds_http_rs::ffi::{sds_http_connection_control_release, SdsHttpConnectionControl};
 use sds_http_rs::server::{
-    ConnectionControl, ErrorKind, HttpServerInstance, ResponseSenderHandle, ServerCallbacks,
-    ServerRequestHeadFfi, ServerSettings,
+    peer_address_string, ConnectionControl, ErrorKind, HttpServerInstance, ResponseSenderHandle,
+    ServerCallbacks, ServerRequestHeadFfi, ServerSettings,
 };
 use std::ffi::c_void;
 use std::io::Write;
@@ -115,6 +115,7 @@ struct TestServerState {
     expected_client_der: Mutex<Option<Vec<u8>>>,
     controls: Mutex<Vec<Arc<ConnectionControl>>>,
     authenticate_on_attach: AtomicBool,
+    parked: Mutex<Vec<Box<ResponseSenderHandle>>>,
 }
 
 impl TestServerState {
@@ -136,6 +137,7 @@ impl TestServerState {
             expected_client_der: Mutex::new(None),
             controls: Mutex::new(Vec::new()),
             authenticate_on_attach: AtomicBool::new(false),
+            parked: Mutex::new(Vec::new()),
         })
     }
 }
@@ -306,6 +308,12 @@ extern "C" fn dispatch_cb(
     let emit_ka = cloned.emit_keep_alive_header.load(Ordering::SeqCst);
 
     let handle = unsafe { Box::from_raw(sender) };
+    if req.path == "/park" {
+        // Park the response like a pairing request waiting for the operator's PIN.
+        handle.set_wait_limit_ms(3000);
+        cloned.parked.lock().unwrap().push(handle);
+        return;
+    }
     let build_reply = move || {
         let extra = if emit_ka {
             "Connection: keep-alive\r\n"
@@ -1064,6 +1072,80 @@ fn unauthenticated_connections_hit_the_lifetime_cap_and_can_be_evicted() {
 }
 
 #[test]
+fn parked_responses_outlive_the_content_timeout_and_die_with_their_client() {
+    let srv_creds = generate_cert("park_srv", "localhost");
+    let settings = |is_https: bool| ServerSettings {
+        port: 0,
+        thread_pool_size: 2,
+        timeout_request_secs: 5,
+        timeout_content_secs: 1,
+        max_request_streambuf_size: 4096,
+        max_request_header_size: 4096,
+        address: "127.0.0.1".into(),
+        reuse_address: true,
+        is_https,
+        cert_file: is_https.then(|| srv_creds.cert_path.to_string_lossy().into_owned()),
+        key_file: is_https.then(|| srv_creds.key_path.to_string_lossy().into_owned()),
+        verify_file: None,
+        require_client_cert: false,
+        timeout_handshake_ms: 0,
+        pre_auth_lifetime_ms: 0,
+    };
+    let mut srv = RunningTestServer::start(settings(false), false);
+
+    // A parked response may take longer than timeout_content, and its connection counts as busy.
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    client.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    assert!(wait_until(|| srv.state.parked.lock().unwrap().len() == 1));
+    let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
+    assert!(control.is_busy(), "a request waiting for its response is in flight");
+    thread::sleep(Duration::from_millis(1600));
+    let parked = srv.state.parked.lock().unwrap().pop().unwrap();
+    parked.send(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(), false);
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0u8; 256];
+    let n = std::io::Read::read(&mut client, &mut buf).unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&buf[..n]));
+    assert!(wait_until(|| !control.is_busy()), "an idle keep-alive connection is not busy");
+    drop(client);
+    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+
+    // A client that goes away while its response is parked releases the connection at once.
+    let mut gone = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    gone.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    assert!(wait_until(|| srv.state.parked.lock().unwrap().len() == 1));
+    let start = std::time::Instant::now();
+    drop(gone);
+    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(start.elapsed() < Duration::from_millis(900), "released after {:?}", start.elapsed());
+    assert!(srv.state.errors.lock().unwrap().contains(&ErrorKind::Eof));
+    srv.state.parked.lock().unwrap().clear();
+
+    // A client still sending its request is not busy: stalling the body keeps it evictable.
+    let before = srv.state.controls.lock().unwrap().len();
+    let mut slow = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    slow.write_all(b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nab").unwrap();
+    assert!(wait_until(|| srv.state.controls.lock().unwrap().len() > before));
+    let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
+    thread::sleep(Duration::from_millis(150));
+    assert!(!control.is_busy(), "a request still being received is not in flight");
+    drop(slow);
+    srv.stop();
+
+    // A TLS socket is busy only once its handshake bytes start arriving.
+    let mut tls = RunningTestServer::start(settings(true), false);
+    let mut silent = std::net::TcpStream::connect(("127.0.0.1", tls.port)).unwrap();
+    assert!(wait_until(|| !tls.state.controls.lock().unwrap().is_empty()));
+    let control = tls.state.controls.lock().unwrap().last().unwrap().clone();
+    thread::sleep(Duration::from_millis(100));
+    assert!(!control.is_busy(), "a silent socket can be evicted");
+    silent.write_all(&[0x16]).unwrap();
+    assert!(wait_until(|| control.is_busy()), "a started handshake is protected");
+    drop(silent);
+    tls.stop();
+}
+
+#[test]
 fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
     let mut srv = RunningTestServer::start(
         ServerSettings {
@@ -1668,4 +1750,20 @@ fn upgrade_stream_closes_cleanly_on_server_shutdown_and_fires_on_closed_once() {
         assert!(h.is_closed());
     }
     unsafe { drop(Box::from_raw(ctx_ptr)) };
+}
+
+#[test]
+fn link_local_peers_keep_their_scope() {
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+    let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+    let on_two = SocketAddr::V6(SocketAddrV6::new(link_local, 4000, 0, 2));
+    let on_three = SocketAddr::V6(SocketAddrV6::new(link_local, 4000, 0, 3));
+    assert_eq!(peer_address_string(&on_two), "fe80::1%2");
+    assert_ne!(peer_address_string(&on_two), peer_address_string(&on_three));
+    // Global and unscoped addresses are unchanged.
+    let global = SocketAddr::V6(SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4000, 0, 2));
+    assert_eq!(peer_address_string(&global), "2001:db8::1");
+    let unscoped = SocketAddr::V6(SocketAddrV6::new(link_local, 4000, 0, 0));
+    assert_eq!(peer_address_string(&unscoped), "fe80::1");
+    assert_eq!(peer_address_string(&"192.0.2.1:4000".parse().unwrap()), "192.0.2.1");
 }
