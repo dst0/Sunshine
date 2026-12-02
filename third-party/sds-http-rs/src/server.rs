@@ -186,10 +186,11 @@ impl ConnectionControl {
         })
     }
 
-    /// A request received in full is being processed (until its response is written), e.g. a
-    /// pairing request waiting for the PIN or a password check. Admission control protects busy
-    /// connections within their source's share. A TLS handshake or a request still being
-    /// received is never busy: a peer could stall either cheaply.
+    /// A handler is running for a request received in full, or its response is parked (e.g. a
+    /// pairing request waiting for the PIN, a password check). Cleared as soon as the response
+    /// is ready. Admission control evicts busy connections only from sources above their fair
+    /// share. A TLS handshake, a request still being received or a response being written is
+    /// never busy: a peer could stall any of them cheaply.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
@@ -1277,9 +1278,9 @@ async fn run_http_loop<S>(
             .await;
         }
 
-        // 5. Dispatch C++ handler and await oneshot response. From here until the response is
-        // written the request is in flight (a client still sending its request is not: it could
-        // otherwise stall its body to stay unevictable).
+        // 5. Dispatch C++ handler and await oneshot response. While the handler runs or its
+        // response is parked the connection is protected; reading the request before and
+        // writing the response after are not (a peer could stall either cheaply).
         control.set_busy(true);
         let (tx, mut rx) = oneshot::channel();
         let wait_limit_ms = Arc::new(AtomicU64::new(0));
@@ -1357,6 +1358,8 @@ async fn run_http_loop<S>(
             }
         };
 
+        // The response is ready: writing it is not protected.
+        control.set_busy(false);
         let (bytes, close_after) = match action {
             ResponseAction::Abort => return,
             ResponseAction::Upgrade {
@@ -1471,7 +1474,6 @@ async fn run_http_loop<S>(
         // before awaiting the next keep-alive request.
         drop(req_guard);
         served_any = true;
-        control.set_busy(false);
 
         if close_after {
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;

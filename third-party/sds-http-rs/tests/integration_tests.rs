@@ -1121,6 +1121,19 @@ fn parked_responses_outlive_the_content_timeout_and_die_with_their_client() {
     assert!(srv.state.errors.lock().unwrap().contains(&ErrorKind::Eof));
     srv.state.parked.lock().unwrap().clear();
 
+    // Writing the response is not protected either: a client that stops reading stays evictable.
+    let mut slow_reader = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    slow_reader.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    assert!(wait_until(|| srv.state.parked.lock().unwrap().len() == 1));
+    let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
+    assert!(control.is_busy(), "a parked response is protected");
+    let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n".to_vec();
+    big.resize(big.len() + 16 * 1024 * 1024, b'x');
+    srv.state.parked.lock().unwrap().pop().unwrap().send(big, false);
+    thread::sleep(Duration::from_millis(300));
+    assert!(!control.is_busy(), "a response being written (to a peer that does not read) is not protected");
+    drop(slow_reader);
+
     // A client still sending its request is not busy: stalling the body keeps it evictable.
     let before = srv.state.controls.lock().unwrap().len();
     let mut slow = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
