@@ -199,6 +199,29 @@ namespace SimpleWeb {
     }
   };
 
+  /// Owning reference to a live connection's transport control (eviction, authentication mark).
+  class ConnectionControl {
+    SdsHttpConnectionControl *raw_ {nullptr};
+
+  public:
+    explicit ConnectionControl(SdsHttpConnectionControl *raw) noexcept : raw_(raw) {}
+    ConnectionControl(const ConnectionControl &) = delete;
+    ConnectionControl &operator=(const ConnectionControl &) = delete;
+    ~ConnectionControl() {
+      sds_http_connection_control_release(raw_);
+    }
+
+    /// Close the connection at the transport's next await point (used to evict it).
+    void close() const noexcept {
+      sds_http_connection_control_close(raw_);
+    }
+
+    /// The connection authenticated: lift the server's pre-authentication lifetime cap.
+    void mark_authenticated() const noexcept {
+      sds_http_connection_control_mark_authenticated(raw_);
+    }
+  };
+
   template <class socket_type>
   class ServerBase {
   protected:
@@ -208,6 +231,7 @@ namespace SimpleWeb {
       Endpoint remote_ep;
       std::mutex ctx_mutex;
       std::shared_ptr<void> ctx;
+      std::shared_ptr<ConnectionControl> control;
 
       CxxConnection(std::uint64_t conn_id, Endpoint local, Endpoint remote)
           : id(conn_id), local_ep(std::move(local)), remote_ep(std::move(remote)) {}
@@ -220,6 +244,16 @@ namespace SimpleWeb {
       void set_context(std::shared_ptr<void> next) noexcept {
         std::lock_guard lock(ctx_mutex);
         ctx = std::move(next);
+      }
+
+      std::shared_ptr<ConnectionControl> get_control() noexcept {
+        std::lock_guard lock(ctx_mutex);
+        return control;
+      }
+
+      void set_control(std::shared_ptr<ConnectionControl> next) noexcept {
+        std::lock_guard lock(ctx_mutex);
+        control = std::move(next);
       }
     };
 
@@ -532,6 +566,14 @@ namespace SimpleWeb {
         }
       }
 
+      /// Transport control of the connection, or null when it is gone or the transport gave none.
+      std::shared_ptr<ConnectionControl> connection_control() const noexcept {
+        if (auto c = conn_.lock()) {
+          return c->get_control();
+        }
+        return nullptr;
+      }
+
       CaseInsensitiveMultimap parse_query_string() const noexcept {
         return QueryString::parse(query_string);
       }
@@ -560,6 +602,9 @@ namespace SimpleWeb {
       /// TLS handshake and first-byte deadline in milliseconds, so silent unauthenticated sockets
       /// release their admission slot quickly; 0 falls back to timeout_request.
       long timeout_handshake_ms {2000};
+      /// Lifetime in milliseconds of a connection whose ConnectionControl was not marked
+      /// authenticated (keep-alive does not extend it); 0 disables the cap.
+      long pre_auth_lifetime_ms {0};
       std::size_t max_request_streambuf_size {std::numeric_limits<std::size_t>::max()};
       std::size_t max_request_header_size {64 * 1024};
       std::string address;
@@ -661,6 +706,19 @@ namespace SimpleWeb {
         }
       }
       delete holder;
+    }
+
+    static void cb_attach_connection_control(void * /*user_data*/, void *cxx_conn, SdsHttpConnectionControl *control) {
+      auto *holder = static_cast<CxxConnectionHolder *>(cxx_conn);
+      if (!holder || !holder->conn) {
+        sds_http_connection_control_release(control);
+        return;
+      }
+      try {
+        holder->conn->set_control(std::make_shared<ConnectionControl>(control));
+      } catch (...) {
+        sds_http_connection_control_release(control);
+      }
     }
 
     static bool cb_on_connection_accepted(void *user_data, void *cxx_conn) {
@@ -923,6 +981,7 @@ namespace SimpleWeb {
         cfg.verify_file = config.verify_file.empty() ? nullptr : config.verify_file.c_str();
         cfg.require_client_cert = config.require_client_cert || static_cast<bool>(on_verify_client);
         cfg.timeout_handshake_ms = config.timeout_handshake_ms > 0 ? static_cast<std::uint64_t>(config.timeout_handshake_ms) : 0;
+        cfg.pre_auth_lifetime_ms = config.pre_auth_lifetime_ms > 0 ? static_cast<std::uint64_t>(config.pre_auth_lifetime_ms) : 0;
 
         SdsHttpServerCallbacks cbs {};
         cbs.user_data = this;
@@ -939,6 +998,7 @@ namespace SimpleWeb {
         cbs.attach_request_body = &cb_attach_request_body;
         cbs.dispatch_request = &cb_dispatch_request;
         cbs.on_error = &cb_on_error;
+        cbs.attach_connection_control = &cb_attach_connection_control;
 
         SdsHttpBytes create_err {};
         created = sds_http_server_create(&cfg, &cbs, &create_err);

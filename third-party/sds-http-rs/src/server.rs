@@ -168,6 +168,45 @@ impl Drop for UpgradeClosedGuard {
     }
 }
 
+/// Per-connection handle shared with the embedder: lets admission control close a connection it
+/// evicts and mark it authenticated, which lifts the pre-authentication lifetime cap.
+pub struct ConnectionControl {
+    close_tx: watch::Sender<bool>,
+    authenticated: AtomicBool,
+}
+
+impl ConnectionControl {
+    pub fn new() -> Arc<Self> {
+        let (close_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            close_tx,
+            authenticated: AtomicBool::new(false),
+        })
+    }
+
+    /// Ask the connection task to drop the connection at its next await point.
+    pub fn close(&self) {
+        self.close_tx.send_replace(true);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.close_tx.borrow()
+    }
+
+    /// The connection authenticated: it is no longer subject to `pre_auth_lifetime_ms`.
+    pub fn mark_authenticated(&self) {
+        self.authenticated.store(true, Ordering::Release);
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.close_tx.subscribe()
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -285,6 +324,10 @@ pub struct ServerCallbacks {
     pub attach_request_body: extern "C" fn(*mut c_void, *mut c_void, *const u8, usize),
     pub dispatch_request: extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle),
     pub on_error: Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize)>,
+    /// Hands the embedder its own reference to the connection's control (released through the
+    /// FFI), before `on_connection_accepted`.
+    pub attach_connection_control:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut crate::ffi::SdsHttpConnectionControl)>,
 }
 
 // Safety: C++ ServerBase lifetime outlives the Rust runtime and all callbacks guard with ScopeRunner
@@ -341,6 +384,10 @@ pub struct ServerSettings {
     /// milliseconds, so silent unauthenticated sockets release their admission slot quickly.
     /// Zero falls back to `timeout_request_secs`.
     pub timeout_handshake_ms: u64,
+    /// Longest time a connection may stay open before the embedder marks it authenticated
+    /// (handshake, request reads, response writes and keep-alive idle time all count; time spent
+    /// waiting for the embedder's own response does not). Zero disables the cap.
+    pub pre_auth_lifetime_ms: u64,
 }
 
 struct CxxConnectionGuard {
@@ -692,8 +739,31 @@ async fn handle_connection(
     tls_acceptor: Option<TlsAcceptor>,
     settings: ServerSettings,
     callbacks: Arc<ServerCallbacks>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
+    let control = ConnectionControl::new();
+    let mut close_rx = control.subscribe();
+    // An eviction drops the whole connection future: the socket closes and the embedder's
+    // connection object goes away once in-flight callbacks return.
+    tokio::select! {
+        biased;
+        _ = wait_close(&mut close_rx) => {}
+        _ = serve_connection(stream, local_addr, remote_addr, tls_acceptor, settings, callbacks, shutdown_rx, control.clone()) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    tls_acceptor: Option<TlsAcceptor>,
+    settings: ServerSettings,
+    callbacks: Arc<ServerCallbacks>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    control: Arc<ConnectionControl>,
+) {
+    let accepted_at = tokio::time::Instant::now();
     let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let local_str = local_addr.ip().to_string();
     let remote_str = remote_addr.ip().to_string();
@@ -727,6 +797,22 @@ async fn handle_connection(
             Ok(g) => g,
             Err(_) => return,
         }
+    };
+
+    if let Some(attach) = callbacks.attach_connection_control {
+        let ud = callbacks.user_data;
+        let g = conn_guard.clone();
+        let handle = Box::into_raw(Box::new(crate::ffi::SdsHttpConnectionControl(control.clone()))) as usize;
+        let _ = tokio::task::spawn_blocking(move || {
+            attach(ud as *mut c_void, g.ptr, handle as *mut crate::ffi::SdsHttpConnectionControl)
+        })
+        .await;
+    }
+
+    let pre_auth_deadline = if settings.pre_auth_lifetime_ms > 0 {
+        Some(accepted_at + Duration::from_millis(settings.pre_auth_lifetime_ms))
+    } else {
+        None
     };
 
     if let Some(on_accepted) = callbacks.on_connection_accepted {
@@ -846,6 +932,8 @@ async fn handle_connection(
             &settings,
             &callbacks,
             &mut shutdown_rx,
+            &control,
+            pre_auth_deadline,
         )
         .await;
     } else {
@@ -870,6 +958,8 @@ async fn handle_connection(
             &settings,
             &callbacks,
             &mut shutdown_rx,
+            &control,
+            pre_auth_deadline,
         )
         .await;
     }
@@ -886,9 +976,19 @@ async fn run_http_loop<S>(
     settings: &ServerSettings,
     callbacks: &Arc<ServerCallbacks>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    control: &Arc<ConnectionControl>,
+    pre_auth_deadline: Option<tokio::time::Instant>,
 ) where
     S: AsyncRead + AsyncWrite + StreamSockOpt + Unpin,
 {
+    // The lifetime cap only binds until the embedder marks the connection authenticated.
+    let unauthenticated_deadline = || {
+        if control.is_authenticated() {
+            None
+        } else {
+            pre_auth_deadline
+        }
+    };
     let req_timeout = timeout_duration(settings.timeout_request_secs);
     let first_byte_timeout = handshake_duration(settings);
     let content_timeout = timeout_duration(settings.timeout_content_secs);
@@ -937,11 +1037,14 @@ async fn run_http_loop<S>(
                 }
             }
 
-            let read_deadline = if read_buf.is_empty() {
-                earliest(head_deadline, first_byte_deadline)
-            } else {
-                head_deadline
-            };
+            let read_deadline = earliest(
+                if read_buf.is_empty() {
+                    earliest(head_deadline, first_byte_deadline)
+                } else {
+                    head_deadline
+                },
+                unauthenticated_deadline(),
+            );
             let read_res = tokio::select! {
                 biased;
                 _ = wait_shutdown(shutdown_rx) => return,
@@ -1072,10 +1175,14 @@ async fn run_http_loop<S>(
             }
             if body_buf.len() < body_len {
                 body_buf.reserve(body_len - body_buf.len());
+                let body_deadline = earliest(
+                    content_timeout.map(|d| tokio::time::Instant::now() + d),
+                    unauthenticated_deadline(),
+                );
                 let read_body_res = tokio::select! {
                     biased;
                     _ = wait_shutdown(shutdown_rx) => return,
-                    res = run_with_timeout(content_timeout, async {
+                    res = run_until_deadline(body_deadline, async {
                         while body_buf.len() < body_len {
                             let needed = (body_len - body_buf.len()).min(tmp.len());
                             let n = stream.read(&mut tmp[..needed]).await?;
@@ -1282,6 +1389,18 @@ async fn run_http_loop<S>(
         served_any = true;
 
         if close_after {
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
+            return;
+        }
+        if unauthenticated_deadline().is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            emit_error(
+                callbacks,
+                Some(conn_guard),
+                None,
+                ErrorKind::TimedOut,
+                "pre-authentication lifetime exceeded",
+            )
+            .await;
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
             return;
         }

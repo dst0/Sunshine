@@ -93,7 +93,13 @@ namespace sds::http {
     /** @brief Create the connection pools for the given limits. @param transport Limits. */
     explicit state_t(const transport_limits_t &transport):
         limits(transport),
-        admission(::http::admission_limits_t {transport.pre_auth_connections, transport.pre_auth_per_source, transport.connections}) {}
+        admission(::http::admission_limits_t {
+          .pre_auth = transport.pre_auth_connections,
+          .pre_auth_per_source = transport.pre_auth_per_source,
+          .authenticated = transport.connections,
+          .pre_auth_lifetime = transport.pre_auth_lifetime,
+          .loopback_is_one_source = transport.pre_auth_loopback_is_one_source,
+        }) {}
     transport_limits_t limits;  ///< Immutable server limits.
     ::http::connection_admission_t admission;  ///< Pre-auth pool (per-source cap) and authenticated connection budget.
     mutable std::mutex mutex;  ///< Serializes worker/network accounting updates.
@@ -110,6 +116,7 @@ namespace sds::http {
     auto usage = state->current;
     usage.connections = connections.authenticated;
     usage.pre_auth_connections = connections.pre_auth;
+    usage.pre_auth_evicted = connections.evicted;
     return usage;
   }
 
@@ -413,9 +420,9 @@ namespace sds::http {
     auto budget = std::make_shared<transport_budget_t>(limits);
     auto state = budget->state;
     server.on_connection_accepted = [state](auto request) {
-      // Unverified sockets only get a per-source share of the small pre-auth pool, so an
-      // unpaired peer holding idle sockets cannot use up the budget of paired clients.
-      auto slot = state->admission.try_admit(request->remote_endpoint().address().to_string());
+      // Unverified sockets only use the pre-auth pool, where newcomers displace the oldest
+      // socket of the heaviest source, so an unpaired peer cannot lock paired clients out.
+      auto slot = state->admission.admit(*request);
       if (!slot) {
         return false;
       }
@@ -490,6 +497,7 @@ namespace sds::http {
     server.config.max_request_streambuf_size = max_request_body_size();
     server.config.max_request_header_size = 64 * 1024;
     server.config.timeout_content = std::max(1L, limits.content_timeout);
+    server.config.pre_auth_lifetime_ms = static_cast<long>(limits.pre_auth_lifetime.count());
     return budget;
   }
 

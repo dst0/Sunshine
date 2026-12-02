@@ -6,9 +6,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sds_http_rs::client::{ClientSettings, HttpClientInstance};
+use sds_http_rs::ffi::{sds_http_connection_control_release, SdsHttpConnectionControl};
 use sds_http_rs::server::{
-    ErrorKind, HttpServerInstance, ResponseSenderHandle, ServerCallbacks, ServerRequestHeadFfi,
-    ServerSettings,
+    ConnectionControl, ErrorKind, HttpServerInstance, ResponseSenderHandle, ServerCallbacks,
+    ServerRequestHeadFfi, ServerSettings,
 };
 use std::ffi::c_void;
 use std::io::Write;
@@ -112,6 +113,8 @@ struct TestServerState {
     close_after_response: AtomicBool,
     emit_keep_alive_header: AtomicBool,
     expected_client_der: Mutex<Option<Vec<u8>>>,
+    controls: Mutex<Vec<Arc<ConnectionControl>>>,
+    authenticate_on_attach: AtomicBool,
 }
 
 impl TestServerState {
@@ -131,6 +134,8 @@ impl TestServerState {
             close_after_response: AtomicBool::new(false),
             emit_keep_alive_header: AtomicBool::new(false),
             expected_client_der: Mutex::new(None),
+            controls: Mutex::new(Vec::new()),
+            authenticate_on_attach: AtomicBool::new(false),
         })
     }
 }
@@ -156,6 +161,16 @@ impl Drop for ReqCtx {
     fn drop(&mut self) {
         self.state.live_requests.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+extern "C" fn attach_control_cb(ud: *mut c_void, _conn: *mut c_void, control: *mut SdsHttpConnectionControl) {
+    let state = unsafe { &*(ud as *const TestServerState) };
+    let shared = unsafe { (&*control).0.clone() };
+    if state.authenticate_on_attach.load(Ordering::SeqCst) {
+        shared.mark_authenticated();
+    }
+    state.controls.lock().unwrap().push(shared);
+    unsafe { sds_http_connection_control_release(control) };
 }
 
 extern "C" fn on_bound_cb(ud: *mut c_void, port: u16) {
@@ -370,6 +385,7 @@ impl RunningTestServer {
             attach_request_body: attach_body_cb,
             dispatch_request: dispatch_cb,
             on_error: Some(on_error_cb),
+            attach_connection_control: Some(attach_control_cb),
         };
 
         let srv = Arc::new(HttpServerInstance::create(settings, callbacks).unwrap());
@@ -444,6 +460,7 @@ fn pq_tls13_only_rejects_tls12_and_classical_kx() {
             verify_file: None,
             require_client_cert: false,
             timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
         },
         false,
     );
@@ -612,6 +629,7 @@ fn mtls_rejects_missing_cert_mismatched_signature_and_calls_verify_failed() {
             verify_file: None,
             require_client_cert: true,
             timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
         },
         true,
     );
@@ -731,6 +749,7 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
             verify_file: None,
             require_client_cert: false,
             timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
         },
         false,
     );
@@ -861,6 +880,7 @@ fn slowloris_header_drip_times_out_within_single_deadline() {
             verify_file: None,
             require_client_cert: false,
             timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
         },
         false,
     );
@@ -936,6 +956,7 @@ fn silent_sockets_are_closed_by_the_handshake_and_first_byte_deadline() {
         verify_file: None,
         require_client_cert: false,
         timeout_handshake_ms: 300,
+        pre_auth_lifetime_ms: 0,
     };
 
     // Plain HTTP: a socket that never sends its first byte is closed after ~300 ms, well
@@ -970,6 +991,78 @@ fn silent_sockets_are_closed_by_the_handshake_and_first_byte_deadline() {
     tls.stop();
 }
 
+/// Sends `GET /a` on a keep-alive connection every `gap` until the server closes it or `limit`
+/// elapses; returns the number of responses and whether the server closed the connection.
+fn keep_alive_until_closed(port: u16, gap: Duration, limit: Duration) -> (usize, bool) {
+    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let start = std::time::Instant::now();
+    let mut answered = 0;
+    let mut buf = [0u8; 512];
+    while start.elapsed() < limit {
+        if sock.write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n").is_err() {
+            return (answered, true);
+        }
+        match std::io::Read::read(&mut sock, &mut buf) {
+            Ok(0) | Err(_) => return (answered, true),
+            Ok(_) => answered += 1,
+        }
+        thread::sleep(gap);
+    }
+    (answered, false)
+}
+
+#[test]
+fn unauthenticated_connections_hit_the_lifetime_cap_and_can_be_evicted() {
+    let mut srv = RunningTestServer::start(
+        ServerSettings {
+            port: 0,
+            thread_pool_size: 2,
+            timeout_request_secs: 5,
+            timeout_content_secs: 5,
+            max_request_streambuf_size: 4096,
+            max_request_header_size: 4096,
+            address: "127.0.0.1".into(),
+            reuse_address: true,
+            is_https: false,
+            cert_file: None,
+            key_file: None,
+            verify_file: None,
+            require_client_cert: false,
+            timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 600,
+        },
+        false,
+    );
+
+    // Keep-alive requests do not extend an unauthenticated connection past its lifetime.
+    let start = std::time::Instant::now();
+    let (answered, closed) = keep_alive_until_closed(srv.port, Duration::from_millis(150), Duration::from_secs(4));
+    assert!(closed, "an unauthenticated keep-alive holder must be closed");
+    assert!(start.elapsed() < Duration::from_secs(2), "closed after {:?}", start.elapsed());
+    assert!(answered >= 1 && answered <= 6, "{answered} responses");
+    assert!(wait_until(|| srv.state.errors.lock().unwrap().contains(&ErrorKind::TimedOut)));
+
+    // Once the embedder marks it authenticated, the cap no longer applies.
+    srv.state.authenticate_on_attach.store(true, Ordering::SeqCst);
+    let (answered, closed) = keep_alive_until_closed(srv.port, Duration::from_millis(150), Duration::from_millis(1500));
+    assert!(!closed, "an authenticated connection keeps its keep-alive");
+    assert!(answered >= 6, "{answered} responses");
+    srv.state.authenticate_on_attach.store(false, Ordering::SeqCst);
+
+    // Admission control can evict a connection at any time through its control handle.
+    let mut victim = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    assert!(wait_until(|| srv.state.controls.lock().unwrap().len() == 3));
+    let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
+    assert!(!control.is_closed());
+    let start = std::time::Instant::now();
+    control.close();
+    let waited = wait_for_peer_close(&mut victim, Duration::from_secs(3)).expect("evicted socket stays open");
+    assert!(waited < Duration::from_secs(1), "closed after {waited:?} (started {:?} ago)", start.elapsed());
+    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    srv.stop();
+}
+
 #[test]
 fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
     let mut srv = RunningTestServer::start(
@@ -988,6 +1081,7 @@ fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
             verify_file: None,
             require_client_cert: false,
             timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
         },
         false,
     );
@@ -1064,6 +1158,7 @@ fn client_default_port_crlf_rejection_and_response_smuggling_rejection() {
             verify_file: None,
             require_client_cert: false,
             timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
         },
         false,
     );
@@ -1271,6 +1366,7 @@ fn pq_tls13_http_upgrade_raw_binary_stream_and_backpressure() {
         attach_request_body: attach_body,
         dispatch_request: dispatch_req,
         on_error: None,
+        attach_connection_control: None,
     };
 
     let srv = Arc::new(
@@ -1290,6 +1386,7 @@ fn pq_tls13_http_upgrade_raw_binary_stream_and_backpressure() {
                 verify_file: None,
                 require_client_cert: true,
                 timeout_handshake_ms: 0,
+                pre_auth_lifetime_ms: 0,
             },
             cbs,
         )
@@ -1486,6 +1583,7 @@ fn upgrade_stream_closes_cleanly_on_server_shutdown_and_fires_on_closed_once() {
         attach_request_body: attach_body,
         dispatch_request: dispatch_req,
         on_error: None,
+        attach_connection_control: None,
     };
 
     let srv = Arc::new(
@@ -1505,6 +1603,7 @@ fn upgrade_stream_closes_cleanly_on_server_shutdown_and_fires_on_closed_once() {
                 verify_file: None,
                 require_client_cert: true,
                 timeout_handshake_ms: 0,
+                pre_auth_lifetime_ms: 0,
             },
             cbs,
         )

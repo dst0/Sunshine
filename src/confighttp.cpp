@@ -2720,9 +2720,9 @@ namespace confighttp {
     server.config.max_request_streambuf_size = MAX_REQUEST_SIZE;
     server.config.max_request_header_size = 64 * 1024;
     server.config.timeout_content = 30;
-    // Connections stay in the small per-source pre-auth pool until a request on them passes
-    // authenticate(), which charges the authenticated budget instead.
-    http::connection_admission_t::install(server, http::admission_limits_t {}, false);
+    // Connections stay in the pre-auth pool until a request on them passes authenticate(), which
+    // charges the authenticated budget instead. Every local browser shares the loopback source.
+    http::connection_admission_t::install(server, http::admission_limits_t {.pre_auth_per_source = 16}, false);
     server.on_request_header = [](const req_https_t &request) {
       return http::validate_request_framing(request->raw_header, request->header, MAX_REQUEST_SIZE);
     };

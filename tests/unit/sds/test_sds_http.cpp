@@ -717,12 +717,57 @@ namespace {
     std::atomic_int probes {0};  ///< `/test-probe` executions.
   };
 
-  /** @brief Short handshake deadline so silent pre-auth sockets expire within the test's wait. */
+  /**
+   * @brief Small pre-auth pool and short deadlines; loopback aliases stand in for separate LAN hosts.
+   */
   class SdsPreAuthHttpTest: public SdsHttpTest {
   protected:
+    void configure_transport_limits() override {
+      transport_limits.pre_auth_connections = 16;
+      transport_limits.pre_auth_per_source = 4;
+      transport_limits.pre_auth_lifetime = 1500ms;
+      transport_limits.pre_auth_loopback_is_one_source = false;
+    }
     void configure_transport_server() override {
       https_server->config.timeout_handshake_ms = 1000;
     }
+  };
+
+  /** @brief Opens silent sockets from rotating loopback aliases until stopped. */
+  class connect_flood_t {
+  public:
+    /**
+     * @brief Start flooding.
+     *
+     * @param port Server port.
+     * @param sources Source addresses used in turn.
+     * @param interval Pause between connections.
+     */
+    connect_flood_t(unsigned short port, std::vector<std::string> sources, std::chrono::milliseconds interval):
+        thread_([this, port, sources = std::move(sources), interval](std::stop_token stop) {
+          boost::asio::io_context io;
+          std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+          for (std::size_t i = 0; !stop.stop_requested(); ++i) {
+            auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+            boost::system::error_code ec;
+            socket->open(boost::asio::ip::tcp::v4(), ec);
+            socket->bind({boost::asio::ip::make_address(sources[i % sources.size()]), 0}, ec);
+            socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+            if (!ec) {
+              held.push_back(std::move(socket));
+              ++opened;
+            }
+            if (held.size() > 400) {
+              held.erase(held.begin(), held.begin() + 200);
+            }
+            std::this_thread::sleep_for(interval);
+          }
+        }) {}
+
+    std::atomic_size_t opened {0};  ///< Connections opened so far.
+
+  private:
+    std::jthread thread_;  ///< Flooding thread.
   };
 
   /** @brief Two large outputs fit globally, only one fits per certificate. */
@@ -833,13 +878,13 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
 TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
   silent_peers_t peers;
   peers.open("127.0.0.2", https_port, 10);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8; })) << "per-source cap";
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 4 && usage.pre_auth_evicted == 6; })) << "per-source cap";
   peers.open("127.0.0.3", https_port, 10);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; }));
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8; }));
   for (const auto *source : {"127.0.0.4", "127.0.0.5", "127.0.0.6"}) {
     peers.open(source, https_port, 10);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 32; })) << "pool cap across sources";
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; })) << "pool cap across sources";
   EXPECT_EQ(transport->usage().connections, 0u) << "unverified sockets never charge the verified budget";
 
   // The handshake deadline releases every admitted silent socket.
@@ -850,6 +895,39 @@ TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
   raw_peer_t verified(https_port, client_a);
   ASSERT_FALSE(verified.error);
   EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 1 && usage.pre_auth_connections == 0; }));
+}
+
+TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
+  // A LAN peer with four addresses keeps its sockets filling the pool and opens new ones all the
+  // time, so freed slots are contested; newcomers displace the heaviest sources' oldest sockets.
+  silent_peers_t peers;
+  for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    peers.open(source, https_port, 6);
+  }
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; }));
+  connect_flood_t flood {https_port, {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}, 5ms};
+
+  for (int round = 0; round < 5; ++round) {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200) << "round " << round;
+    auto b = client(&client_b);
+    EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200) << "round " << round;
+    std::this_thread::sleep_for(300ms);
+  }
+  EXPECT_GT(flood.opened.load(), 100u);
+  EXPECT_GT(transport->usage().pre_auth_evicted, 50u);
+}
+
+TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {
+  // Any local user can bind every 127.0.0.0/8 address: together they get one source's share.
+  silent_peers_t peers;
+  for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    peers.open(source, https_port, 10);
+  }
+  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections > 0; }));
+  EXPECT_LE(transport->usage().pre_auth_connections, 8u);
+  auto a = client(&client_a);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);
 }
 
 TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersRunOneAtATimeWhileSdsStaysConcurrent) {

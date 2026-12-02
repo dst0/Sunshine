@@ -95,6 +95,13 @@ namespace nvhttp {
   constexpr std::size_t HTTP_MAX_REQUEST_SIZE = 64 * 1024;
 
   /**
+   * @brief Requests one connection may send to the plain HTTP GameStream server.
+   * @details Nothing on that port authenticates, and its responses close the connection, so a
+   *          longer keep-alive only serves a peer trying to hold a connection slot.
+   */
+  constexpr std::size_t HTTP_MAX_REQUESTS_PER_CONNECTION = 4;
+
+  /**
    * @brief Largest request body a single HTTPS request is expected to carry (file chunk size).
    */
   constexpr std::size_t HTTPS_MAX_CHUNK_SIZE = 4 * 1024 * 1024;

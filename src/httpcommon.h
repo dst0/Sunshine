@@ -5,7 +5,10 @@
 #pragma once
 
 // standard includes
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -127,20 +130,27 @@ namespace http {
   std::unique_lock<std::mutex> lock_host_state();
 
   /**
-   * @brief Key used to count a peer's unauthenticated connections.
+   * @brief Key used to group a peer's unauthenticated connections.
+   * @details IPv4-mapped IPv6 is folded to IPv4, IPv6 is grouped by its /64 prefix (one host can
+   *          use any address in it), and with `loopback_is_one_source` all of 127.0.0.0/8 and
+   *          `::1` count as one source (any local user can bind every loopback address).
    *
    * @param remote_address Peer address as reported by the server.
-   * @return Normalized address (IPv4-mapped IPv6 folded to IPv4), or the input when unparsable.
+   * @param loopback_is_one_source Group every loopback address together.
+   * @return Source key, or the input when it is not an address.
    */
-  std::string connection_source_key(std::string_view remote_address);
+  std::string connection_source_key(std::string_view remote_address, bool loopback_is_one_source = true);
 
   /**
    * @brief Connection admission limits.
    */
   struct admission_limits_t {
-    std::size_t pre_auth = 32;  ///< Connections that have not authenticated yet (TLS handshake, first request), all peers.
-    std::size_t pre_auth_per_source = 8;  ///< Unauthenticated connections per source address (browsers and Qt open up to six per host at once).
+    std::size_t pre_auth = 64;  ///< Connections that have not authenticated yet, all sources.
+    std::size_t pre_auth_per_source = 8;  ///< Unauthenticated connections per source (browsers and Qt open up to six per host at once).
     std::size_t authenticated = 64;  ///< Connections after authentication (verified client certificate, Web UI login).
+    std::size_t pre_auth_requests = 0;  ///< Requests an unauthenticated connection may send; 0 for no limit.
+    std::chrono::milliseconds pre_auth_lifetime {10000};  ///< Lifetime of an unauthenticated connection, keep-alive included.
+    bool loopback_is_one_source = true;  ///< Count every loopback address as one source (tests turn it off to stand in for separate hosts).
   };
 
   /**
@@ -149,6 +159,7 @@ namespace http {
   struct admission_usage_t {
     std::size_t pre_auth = 0;  ///< Connections in the pre-authentication pool.
     std::size_t authenticated = 0;  ///< Connections charged to the authenticated budget.
+    std::size_t evicted = 0;  ///< Unauthenticated connections closed so far to admit newer ones.
   };
 
   /**
@@ -163,8 +174,10 @@ namespace http {
 
     /**
      * @brief Move the connection from the pre-authentication pool to the authenticated budget.
+     * @details Also tells the transport that the pre-authentication lifetime no longer applies.
      *
-     * @return `true` when the connection now holds an authenticated slot (also when it already did).
+     * @return `true` when the connection now holds an authenticated slot (also when it already
+     *         did); `false` when the budget is full or the connection was evicted.
      */
     bool promote();
 
@@ -175,18 +188,34 @@ namespace http {
      */
     bool authenticated() const;
 
+    /**
+     * @brief Count one request on the connection.
+     *
+     * @return `false` when an unauthenticated connection exceeds `pre_auth_requests`.
+     */
+    bool admit_request();
+
   private:
     friend class connection_admission_t;
     struct state_t;  ///< Counters shared with the owning admission.
     std::shared_ptr<state_t> state_;  ///< Accounting owner.
     std::string source_;  ///< Source key charged while unauthenticated.
+    std::uint64_t order_ = 0;  ///< Admission order (lower is older).
+    std::function<void()> close_;  ///< Closes the connection when it is evicted.
+    std::function<void()> on_authenticated_;  ///< Tells the transport the connection authenticated.
+    std::size_t requests_ = 0;  ///< Requests seen while unauthenticated.
     bool authenticated_ = false;  ///< Holds an authenticated slot instead of a pre-auth one.
+    bool evicted_ = false;  ///< Lost its pre-auth slot to a newer connection.
   };
 
   /**
-   * @brief Two-stage connection admission: a small per-source-capped pool for unauthenticated sockets and a separate authenticated budget.
-   * @details An unpaired peer can only occupy `pre_auth_per_source` slots of the pre-auth pool,
-   *          and authenticated connections never compete with unauthenticated ones.
+   * @brief Two-stage connection admission: a pool for unauthenticated sockets and a separate authenticated budget.
+   * @details A newcomer is never refused for lack of room: when its source already holds
+   *          `pre_auth_per_source` slots, that source's oldest unauthenticated socket is closed;
+   *          when the pool is full, the oldest socket of the source holding the most slots is.
+   *          Together with the lifetime cap this keeps a peer with several addresses from
+   *          locking paired clients and pairing out, and authenticated connections never
+   *          compete with unauthenticated ones.
    */
   class connection_admission_t {
   public:
@@ -201,9 +230,11 @@ namespace http {
      * @brief Admit a freshly accepted connection into the pre-authentication pool.
      *
      * @param remote_address Peer address.
-     * @return Slot (keep it in the connection context), or null when the pool or the source's share is full.
+     * @param close Closes this connection if it is evicted later (may be empty).
+     * @param on_authenticated Called when promote() succeeds (may be empty).
+     * @return Slot (keep it in the connection context), or null when the pool has no room at all.
      */
-    std::shared_ptr<connection_slot_t> try_admit(std::string_view remote_address);
+    std::shared_ptr<connection_slot_t> try_admit(std::string_view remote_address, std::function<void()> close = {}, std::function<void()> on_authenticated = {});
 
     /**
      * @brief Current counts.
@@ -214,10 +245,11 @@ namespace http {
 
     /**
      * @brief Install pre-authentication admission on a server.
-     * @details The slot is stored as the connection context. With `promote_after_verification`,
-     *          `on_connection_authenticated` (which runs after the client certificate was verified)
-     *          promotes it and refuses the connection when the authenticated budget is full;
-     *          otherwise the server promotes it itself after a successful login, or never.
+     * @details The slot is stored as the connection context and the server's
+     *          `pre_auth_lifetime_ms` is set from the limits. With `promote_after_verification`,
+     *          `on_connection_authenticated` (which runs after the client certificate was
+     *          verified) promotes it and refuses the connection when the authenticated budget is
+     *          full; otherwise the server promotes it itself after a successful login, or never.
      *
      * @tparam Server SimpleWeb server type.
      * @param server Server, before start().
@@ -228,8 +260,9 @@ namespace http {
     template<class Server>
     static std::shared_ptr<connection_admission_t> install(Server &server, admission_limits_t limits, bool promote_after_verification) {
       auto admission = std::make_shared<connection_admission_t>(limits);
+      server.config.pre_auth_lifetime_ms = static_cast<long>(limits.pre_auth_lifetime.count());
       server.on_connection_accepted = [admission](const auto &request) {
-        auto slot = admission->try_admit(request->remote_endpoint().address().to_string());
+        auto slot = admission->admit(*request);
         if (!slot) {
           return false;
         }
@@ -243,6 +276,28 @@ namespace http {
         };
       }
       return admission;
+    }
+
+    /**
+     * @brief try_admit() for a server request, wiring eviction and the authentication mark to its transport control.
+     *
+     * @tparam Request SimpleWeb request type.
+     * @param request Connection-level request of the accepted connection.
+     * @return Slot, or null when the pool has no room at all.
+     */
+    template<class Request>
+    std::shared_ptr<connection_slot_t> admit(const Request &request) {
+      std::function<void()> close;
+      std::function<void()> on_authenticated;
+      if (auto control = request.connection_control()) {
+        close = [control]() {
+          control->close();
+        };
+        on_authenticated = [control]() {
+          control->mark_authenticated();
+        };
+      }
+      return try_admit(request.remote_endpoint().address().to_string(), std::move(close), std::move(on_authenticated));
     }
 
   private:

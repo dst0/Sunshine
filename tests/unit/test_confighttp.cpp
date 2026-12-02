@@ -2838,19 +2838,22 @@ TEST_F(ConfigHttpTest, StateChangingHandlersRunUnderTheHostStateLockAfterAuthent
   }
 }
 
-// Test: one peer's silent sockets only fill its share of the pre-auth pool, and a login moves the
-// connection to the authenticated budget.
+// Test: silent sockets from every loopback alias share one source's slots (any local user can bind
+// all of 127.0.0.0/8), so the admin still gets in at once, and a login moves the connection to the
+// authenticated budget.
 TEST_F(ConfigHttpTest, SilentSocketsFromOnePeerDoNotLockOutTheWebUi) {
   boost::asio::io_context io;
   std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> silent;
-  for (int i = 0; i < 70; ++i) {
-    auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
-    boost::system::error_code ec;
-    socket->open(boost::asio::ip::tcp::v4(), ec);
-    socket->bind({boost::asio::ip::make_address("127.0.0.2"), 0}, ec);
-    socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
-    ASSERT_FALSE(ec) << ec.message();
-    silent.push_back(std::move(socket));
+  for (const auto *alias : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    for (int i = 0; i < 20; ++i) {
+      auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+      boost::system::error_code ec;
+      socket->open(boost::asio::ip::tcp::v4(), ec);
+      socket->bind({boost::asio::ip::make_address(alias), 0}, ec);
+      socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+      ASSERT_FALSE(ec) << ec.message();
+      silent.push_back(std::move(socket));
+    }
   }
 
   // The admin gets in at once instead of waiting for the silent sockets to time out.

@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <chrono>
 #include <string_view>
 
 // lib includes
@@ -18,8 +19,10 @@ namespace sds::http {
   struct transport_limits_t {
     std::size_t connections = 64;  ///< Connections with a verified client certificate (charged after TLS verification).
     std::size_t client_connections = 8;  ///< Connections per verified certificate.
-    std::size_t pre_auth_connections = 32;  ///< Sockets still in the TLS handshake or client verification, all peers.
-    std::size_t pre_auth_per_source = 8;  ///< Unverified sockets per source address (a client opens up to six at once).
+    std::size_t pre_auth_connections = 64;  ///< Sockets still in the TLS handshake or client verification, all sources.
+    std::size_t pre_auth_per_source = 8;  ///< Unverified sockets per source (a client opens up to six at once; IPv6 grouped by /64).
+    std::chrono::milliseconds pre_auth_lifetime {10000};  ///< Lifetime of an unverified socket.
+    bool pre_auth_loopback_is_one_source = true;  ///< Count all loopback addresses as one source (tests turn it off).
     std::size_t bytes = 256 * 1024 * 1024;  ///< Aggregate body/output copy reservations.
     std::size_t client_bytes = 128 * 1024 * 1024;  ///< Reservations per certificate.
     long content_timeout = 35;  ///< Finite body/send timeout, above the maximum event poll.
@@ -29,6 +32,7 @@ namespace sds::http {
   struct transport_usage_t {
     std::size_t connections = 0;  ///< Connections with a verified client certificate.
     std::size_t pre_auth_connections = 0;  ///< Accepted sockets that have not been verified yet.
+    std::size_t pre_auth_evicted = 0;  ///< Unverified sockets closed so far to admit newer ones.
     std::size_t requests = 0;  ///< Admitted requests still buffering, executing or sending.
     std::size_t bytes = 0;  ///< Reserved body/output copies.
   };

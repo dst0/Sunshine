@@ -5,6 +5,7 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -266,32 +267,72 @@ namespace http {
     return std::unique_lock<std::mutex> {*host_state_mutex()};
   }
 
-  std::string connection_source_key(const std::string_view remote_address) {
+  std::string connection_source_key(const std::string_view remote_address, const bool loopback_is_one_source) {
     boost::system::error_code ec;
-    const auto address = boost::asio::ip::make_address(std::string {remote_address}, ec);
-    return ec ? std::string {remote_address} : net::addr_to_normalized_string(address);
+    const auto parsed = boost::asio::ip::make_address(std::string {remote_address}, ec);
+    if (ec) {
+      return std::string {remote_address};
+    }
+    const auto address = net::normalize_address(parsed);
+    if (loopback_is_one_source && address.is_loopback()) {
+      return "loopback";
+    }
+    if (address.is_v6()) {
+      auto bytes = address.to_v6().to_bytes();
+      std::fill(bytes.begin() + 8, bytes.end(), 0);
+      return boost::asio::ip::address_v6 {bytes}.to_string() + "/64";
+    }
+    return address.to_string();
   }
 
   /**
    * @brief Counters shared by an admission and its connection slots.
    */
   struct connection_slot_t::state_t {
-    std::mutex mutex;  ///< Protects the counters.
+    std::mutex mutex;  ///< Protects the counters and every slot's accounting fields.
     admission_limits_t limits;  ///< Immutable limits.
-    std::size_t pre_auth = 0;  ///< Unauthenticated connections.
     std::size_t authenticated = 0;  ///< Authenticated connections.
-    std::map<std::string, std::size_t, std::less<>> sources;  ///< Unauthenticated connections per source (entries erased at zero).
+    std::size_t evicted = 0;  ///< Evictions so far.
+    std::uint64_t next_order = 0;  ///< Admission order counter.
+    std::vector<connection_slot_t *> pending;  ///< Slots holding a pre-auth slot (unordered).
+    std::map<std::string, std::size_t, std::less<>> sources;  ///< Pre-auth slots per source (erased at zero).
 
     /**
-     * @brief Return one pre-authentication slot while the mutex is held.
+     * @brief Drop a slot from the pre-auth pool while the mutex is held.
      *
-     * @param source Source key.
+     * @param slot Slot to remove.
      */
-    void release_pre_auth_locked(const std::string &source) {
-      --pre_auth;
-      if (const auto it = sources.find(source); it != sources.end() && --it->second == 0) {
+    void remove_pending_locked(connection_slot_t *slot) {
+      std::erase(pending, slot);
+      if (const auto it = sources.find(slot->source_); it != sources.end() && --it->second == 0) {
         sources.erase(it);
       }
+    }
+
+    /**
+     * @brief Evict the oldest pre-auth slot whose source satisfies a predicate (mutex held).
+     *
+     * @param in_scope Which sources may lose a socket.
+     * @param closes Receives the victim's close callback, run after unlocking.
+     * @return `true` when a socket was evicted.
+     */
+    bool evict_oldest_locked(const std::function<bool(const std::string &)> &in_scope, std::vector<std::function<void()>> &closes) {
+      connection_slot_t *victim = nullptr;
+      for (auto *slot : pending) {
+        if (in_scope(slot->source_) && (!victim || slot->order_ < victim->order_)) {
+          victim = slot;
+        }
+      }
+      if (!victim) {
+        return false;
+      }
+      remove_pending_locked(victim);
+      victim->evicted_ = true;
+      ++evicted;
+      if (victim->close_) {
+        closes.push_back(victim->close_);
+      }
+      return true;
     }
   };
 
@@ -302,8 +343,8 @@ namespace http {
     std::lock_guard lock {state_->mutex};
     if (authenticated_) {
       --state_->authenticated;
-    } else {
-      state_->release_pre_auth_locked(source_);
+    } else if (!evicted_) {
+      state_->remove_pending_locked(this);
     }
   }
 
@@ -311,16 +352,23 @@ namespace http {
     if (!state_) {
       return false;
     }
-    std::lock_guard lock {state_->mutex};
-    if (authenticated_) {
-      return true;
+    std::function<void()> notify;
+    {
+      std::lock_guard lock {state_->mutex};
+      if (authenticated_) {
+        return true;
+      }
+      if (evicted_ || state_->authenticated >= state_->limits.authenticated) {
+        return false;
+      }
+      state_->remove_pending_locked(this);
+      ++state_->authenticated;
+      authenticated_ = true;
+      notify = on_authenticated_;
     }
-    if (state_->authenticated >= state_->limits.authenticated) {
-      return false;
+    if (notify) {
+      notify();
     }
-    ++state_->authenticated;
-    state_->release_pre_auth_locked(source_);
-    authenticated_ = true;
     return true;
   }
 
@@ -332,30 +380,81 @@ namespace http {
     return authenticated_;
   }
 
+  bool connection_slot_t::admit_request() {
+    if (!state_) {
+      return true;
+    }
+    std::lock_guard lock {state_->mutex};
+    if (authenticated_ || state_->limits.pre_auth_requests == 0) {
+      return true;
+    }
+    return ++requests_ <= state_->limits.pre_auth_requests;
+  }
+
   connection_admission_t::connection_admission_t(const admission_limits_t limits):
       state_(std::make_shared<connection_slot_t::state_t>()) {
     state_->limits = limits;
   }
 
-  std::shared_ptr<connection_slot_t> connection_admission_t::try_admit(const std::string_view remote_address) {
-    auto source = connection_source_key(remote_address);
-    std::lock_guard lock {state_->mutex};
-    const auto it = state_->sources.find(source);
-    const auto from_source = it == state_->sources.end() ? 0 : it->second;
-    if (state_->pre_auth >= state_->limits.pre_auth || from_source >= state_->limits.pre_auth_per_source) {
-      return nullptr;
+  std::shared_ptr<connection_slot_t> connection_admission_t::try_admit(const std::string_view remote_address, std::function<void()> close, std::function<void()> on_authenticated) {
+    auto source = connection_source_key(remote_address, state_->limits.loopback_is_one_source);
+    std::vector<std::function<void()>> closes;
+    std::shared_ptr<connection_slot_t> slot;
+    {
+      std::lock_guard lock {state_->mutex};
+      const auto &limits = state_->limits;
+      if (limits.pre_auth == 0 || limits.pre_auth_per_source == 0) {
+        return nullptr;
+      }
+      // A source over its share only ever displaces its own oldest socket.
+      while (true) {
+        const auto it = state_->sources.find(source);
+        if (it == state_->sources.end() || it->second < limits.pre_auth_per_source) {
+          break;
+        }
+        if (!state_->evict_oldest_locked(
+              [&source](const std::string &candidate) {
+                return candidate == source;
+              },
+              closes
+            )) {
+          break;
+        }
+      }
+      // A full pool displaces the oldest socket of the source holding the most slots, so a
+      // newcomer from a light source (a paired client, a pairing request) always gets in.
+      if (state_->pending.size() >= limits.pre_auth) {
+        std::size_t heaviest = 0;
+        for (const auto &[key, count] : state_->sources) {
+          heaviest = std::max(heaviest, count);
+        }
+        const auto &sources = state_->sources;
+        state_->evict_oldest_locked(
+          [&sources, heaviest](const std::string &candidate) {
+            const auto it = sources.find(candidate);
+            return it != sources.end() && it->second == heaviest;
+          },
+          closes
+        );
+      }
+      slot = std::make_shared<connection_slot_t>();
+      slot->state_ = state_;
+      slot->source_ = source;
+      slot->order_ = ++state_->next_order;
+      slot->close_ = std::move(close);
+      slot->on_authenticated_ = std::move(on_authenticated);
+      state_->pending.push_back(slot.get());
+      ++state_->sources[std::move(source)];
     }
-    auto slot = std::make_shared<connection_slot_t>();
-    ++state_->pre_auth;
-    ++state_->sources[source];
-    slot->state_ = state_;
-    slot->source_ = std::move(source);
+    for (const auto &evict : closes) {
+      evict();
+    }
     return slot;
   }
 
   admission_usage_t connection_admission_t::usage() const {
     std::lock_guard lock {state_->mutex};
-    return {state_->pre_auth, state_->authenticated};
+    return {state_->pending.size(), state_->authenticated, state_->evicted};
   }
 
   connection_limiter_t::connection_limiter_t(const std::size_t max_connections):

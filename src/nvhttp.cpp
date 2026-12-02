@@ -180,10 +180,14 @@ namespace nvhttp {
       config.max_request_streambuf_size = HTTP_MAX_REQUEST_SIZE;
       config.max_request_header_size = 64 * 1024;
       config.timeout_content = 30;
-      // Nothing on this port authenticates: every connection stays in the per-source-capped pool.
-      http::connection_admission_t::install(*this, http::admission_limits_t {}, false);
+      // Nothing on this port authenticates: every connection stays in the pre-auth pool, so its
+      // lifetime and its number of requests are capped (pairing needs one request per connection).
+      http::connection_admission_t::install(*this, http::admission_limits_t {.pre_auth_requests = HTTP_MAX_REQUESTS_PER_CONNECTION}, false);
       serialize_gamestream_handlers(*this);
       on_request_header = [](const std::shared_ptr<Request> &request) {
+        if (const auto slot = std::static_pointer_cast<http::connection_slot_t>(request->connection_context()); slot && !slot->admit_request()) {
+          return false;
+        }
         return http::validate_request_framing(request->raw_header, request->header, HTTP_MAX_REQUEST_SIZE);
       };
       on_error = [](const std::shared_ptr<Request> &, const SimpleWeb::error_code &ec) {

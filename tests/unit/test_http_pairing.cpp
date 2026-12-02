@@ -7,6 +7,8 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -14,16 +16,21 @@
 #include <future>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 // lib includes
+#include <boost/asio.hpp>
 #include <Simple-Web-Server/client_http.hpp>
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
 #include <src/config.h>
+#include <src/httpcommon.h>
 #include <src/nvhttp.h>
+#include <src/sds/http.h>
 
 using namespace nvhttp;
 
@@ -838,4 +845,222 @@ TEST_F(PairingSessionRegistryTest, ConcurrentInsertionAndCancellationLeaveConsis
 
   EXPECT_EQ(successful_cancellations, session_count);
   EXPECT_TRUE(get_pending_pairings().empty());
+}
+
+namespace {
+  /**
+   * @brief Keep-alive holders: each repeatedly sends `GET /sds` (a keep-alive 404 on the plain
+   *        server) from a loopback alias and reconnects whenever the server closes it.
+   */
+  class keep_alive_holders_t {
+  public:
+    /**
+     * @brief Start one thread per holder.
+     *
+     * @param port Server port.
+     * @param sources Source address of each holder.
+     * @param reconnect_delay Pause before a holder reconnects after the server closed it.
+     */
+    keep_alive_holders_t(unsigned short port, const std::vector<std::string> &sources, std::chrono::milliseconds reconnect_delay) {
+      for (const auto &source : sources) {
+        threads_.emplace_back([this, port, source, reconnect_delay](std::stop_token stop) {
+          hold(stop, port, source, reconnect_delay);
+        });
+      }
+    }
+
+    std::atomic_size_t connections {0};  ///< Connections opened by all holders.
+    std::atomic_size_t most_responses {0};  ///< Most responses any single holder connection got.
+    std::atomic<std::int64_t> longest_ms {0};  ///< Longest time any holder connection stayed open.
+
+  private:
+    /**
+     * @brief Run one holder until stopped.
+     *
+     * @param stop Stop token.
+     * @param port Server port.
+     * @param source Source address.
+     * @param reconnect_delay Pause before reconnecting.
+     */
+    void hold(const std::stop_token &stop, unsigned short port, const std::string &source, std::chrono::milliseconds reconnect_delay) {
+      boost::asio::io_context io;
+      while (!stop.stop_requested()) {
+        boost::asio::ip::tcp::socket socket {io};
+        boost::system::error_code ec;
+        socket.open(boost::asio::ip::tcp::v4(), ec);
+        socket.bind({boost::asio::ip::make_address(source), 0}, ec);
+        socket.connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+        if (ec) {
+          std::this_thread::sleep_for(std::chrono::milliseconds {20});
+          continue;
+        }
+        ++connections;
+        const auto opened = std::chrono::steady_clock::now();
+        std::size_t responses = 0;
+        std::array<char, 1024> buffer {};
+        while (!stop.stop_requested()) {
+          boost::asio::write(socket, boost::asio::buffer(std::string_view {"GET /sds HTTP/1.1\r\nHost: localhost\r\n\r\n"}), ec);
+          if (ec || socket.read_some(boost::asio::buffer(buffer), ec) == 0 || ec) {
+            break;
+          }
+          ++responses;
+          std::this_thread::sleep_for(std::chrono::milliseconds {100});
+        }
+        const auto open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opened).count();
+        if (!stop.stop_requested()) {
+          most_responses = std::max<std::size_t>(most_responses, responses);
+          longest_ms = std::max<std::int64_t>(longest_ms, open_ms);
+        }
+        std::this_thread::sleep_for(reconnect_delay);
+      }
+    }
+
+    std::vector<std::jthread> threads_;  ///< Holder threads.
+  };
+
+  /**
+   * @brief Production plain HTTP server (port 47989 setup) with the pairing route and the `/sds` guard.
+   */
+  class PairingConnectionAttackTest: public BaseTest {
+  protected:
+    void SetUp() override {
+      BaseTest::SetUp();
+      expire_pair_sessions(std::chrono::steady_clock::time_point::max());
+      saved_pin_stdin_ = config::sunshine.flags[config::flag::PIN_STDIN];
+      config::sunshine.flags[config::flag::PIN_STDIN] = false;
+      server_ = nvhttp::test_support::make_http_server();
+      server_->config.address = "127.0.0.1";
+      server_->config.port = 0;
+      server_->resource["^/pair$"]["GET"] = nvhttp::test_support::pair_http;
+      sds::http::register_plain_http_guard(*server_);
+      configure_server();
+      server_thread_ = std::jthread([this]() {
+        server_->start([this](const unsigned short assigned_port) {
+          port_ = assigned_port;
+        });
+      });
+      for (int attempt = 0; attempt < 200 && port_ == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      }
+      ASSERT_NE(port_, 0);
+    }
+
+    void TearDown() override {
+      expire_pair_sessions(std::chrono::steady_clock::time_point::max());
+      if (server_) {
+        server_->stop();
+      }
+      if (server_thread_.joinable()) {
+        server_thread_.join();
+      }
+      server_.reset();
+      config::sunshine.flags[config::flag::PIN_STDIN] = saved_pin_stdin_;
+      BaseTest::TearDown();
+    }
+
+    /** @brief Adjust the server before it starts. */
+    virtual void configure_server() {}
+
+    /**
+     * @brief Send one request from 127.0.0.1 on a fresh connection.
+     *
+     * @param target Request target.
+     * @return Response body, or empty when the connection failed.
+     */
+    std::string request(const std::string &target) const {
+      try {
+        SimpleWeb::Client<SimpleWeb::HTTP> client {std::format("127.0.0.1:{}", port_.load())};
+        client.config.timeout = 10;
+        return client.request("GET", target)->content.string();
+      } catch (const std::exception &) {
+        return {};
+      }
+    }
+
+    /**
+     * @brief Getservercert target for a pairing request.
+     *
+     * @param unique_id Pairing id of the client.
+     * @return Request target.
+     */
+    static std::string server_certificate_target(const std::string_view unique_id) {
+      return std::format("/pair?uniqueid={}&phrase=getservercert&clientcert={}&salt=ff5dc6eda99339a8a0793e216c4257c4&devicename=TestClient", unique_id, util::hex_vec(PUBLIC_CERT, true));
+    }
+
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> server_;  ///< Production plain HTTP server.
+    std::jthread server_thread_;  ///< Server thread.
+    std::atomic<unsigned short> port_ {0};  ///< Assigned port.
+    bool saved_pin_stdin_ = false;  ///< Restored console-PIN flag.
+  };
+
+  /**
+   * @brief Small pool and short lifetime; loopback aliases stand in for separate LAN hosts.
+   */
+  class PairingMultiAddressAttackTest: public PairingConnectionAttackTest {
+  protected:
+    void configure_server() override {
+      http::connection_admission_t::install(
+        *server_,
+        {.pre_auth = 16, .pre_auth_per_source = 4, .pre_auth_requests = nvhttp::HTTP_MAX_REQUESTS_PER_CONNECTION, .pre_auth_lifetime = std::chrono::milliseconds {1500}, .loopback_is_one_source = false},
+        false
+      );
+    }
+  };
+
+  /**
+   * @brief Holder source addresses: `per_alias` holders on each of 127.0.0.2-.5.
+   *
+   * @param per_alias Holders per alias.
+   * @return Sources.
+   */
+  std::vector<std::string> alias_holders(int per_alias) {
+    std::vector<std::string> sources;
+    for (const auto *alias : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+      for (int i = 0; i < per_alias; ++i) {
+        sources.emplace_back(alias);
+      }
+    }
+    return sources;
+  }
+}  // namespace
+
+TEST_F(PairingConnectionAttackTest, KeepAliveHoldersOnLoopbackAliasesCannotBlockPairing) {
+  // Eight keep-alive holders on each of four loopback aliases used to fill the whole pool.
+  keep_alive_holders_t holders {port_, alias_holders(8), std::chrono::milliseconds {300}};
+  std::this_thread::sleep_for(std::chrono::milliseconds {700});
+
+  for (int round = 0; round < 3; ++round) {
+    EXPECT_NE(request("/pair?uniqueid=challenge&phrase=pairchallenge").find("status_code=\"200\""), std::string::npos) << "round " << round;
+    std::this_thread::sleep_for(std::chrono::milliseconds {200});
+  }
+  EXPECT_LE(holders.most_responses.load(), nvhttp::HTTP_MAX_REQUESTS_PER_CONNECTION) << "unauthenticated keep-alive is capped";
+}
+
+TEST_F(PairingMultiAddressAttackTest, PendingPairingSurvivesAMultiAddressKeepAliveAttack) {
+  keep_alive_holders_t holders {port_, alias_holders(6), std::chrono::milliseconds {20}};
+  std::this_thread::sleep_for(std::chrono::milliseconds {500});
+
+  // The pairing request waits for the operator's PIN much longer than the pre-auth lifetime,
+  // while the holders keep displacing each other.
+  auto response = std::async(std::launch::async, [this]() {
+    return request(server_certificate_target("under-attack"));
+  });
+  std::string pairing_id;
+  for (int attempt = 0; attempt < 300 && pairing_id.empty(); ++attempt) {
+    if (const auto pending = get_pending_pairings(); !pending.empty()) {
+      pairing_id = pending.front().id;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  ASSERT_FALSE(pairing_id.empty()) << "the pairing request was not admitted";
+  std::this_thread::sleep_for(std::chrono::milliseconds {2500});
+  EXPECT_EQ(response.wait_for(std::chrono::milliseconds {0}), std::future_status::timeout) << "the pending request stays open";
+  ASSERT_TRUE(cancel_pairing(pairing_id));
+  ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+
+  EXPECT_NE(request("/pair?uniqueid=challenge&phrase=pairchallenge").find("status_code=\"200\""), std::string::npos);
+  EXPECT_GT(holders.connections.load(), 40u) << "holders were displaced and reconnected";
+  EXPECT_LE(holders.most_responses.load(), nvhttp::HTTP_MAX_REQUESTS_PER_CONNECTION);
+  EXPECT_LT(holders.longest_ms.load(), 2500) << "no unauthenticated connection outlives the lifetime cap by much";
 }

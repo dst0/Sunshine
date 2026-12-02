@@ -13,6 +13,7 @@ typedef struct SdsHttpServer SdsHttpServer;
 typedef struct SdsHttpClient SdsHttpClient;
 typedef struct SdsHttpResponseSender SdsHttpResponseSender;
 typedef struct SdsHttpRawStream SdsHttpRawStream;
+typedef struct SdsHttpConnectionControl SdsHttpConnectionControl;
 
 typedef struct {
   uint8_t *data;
@@ -86,6 +87,7 @@ typedef struct {
   const char *verify_file;
   bool require_client_cert;
   uint64_t timeout_handshake_ms;  ///< TLS handshake and first-byte deadline; 0 uses timeout_request_secs.
+  uint64_t pre_auth_lifetime_ms;  ///< Lifetime of a connection not yet marked authenticated; 0 disables the cap.
 } SdsHttpServerConfig;
 
 typedef struct {
@@ -119,6 +121,7 @@ typedef struct {
     const uint8_t *msg,
     size_t msg_len
   );
+  void (*attach_connection_control)(void *user_data, void *cxx_conn, SdsHttpConnectionControl *control);  ///< Takes one reference; release it.
 } SdsHttpServerCallbacks;
 
 typedef struct {
@@ -193,6 +196,10 @@ int32_t sds_http_raw_stream_try_send(const SdsHttpRawStream *stream, const uint8
 bool sds_http_raw_stream_is_closed(const SdsHttpRawStream *stream);
 void sds_http_raw_stream_close(const SdsHttpRawStream *stream);
 void sds_http_raw_stream_release(SdsHttpRawStream *stream);
+
+void sds_http_connection_control_close(const SdsHttpConnectionControl *control);
+void sds_http_connection_control_mark_authenticated(const SdsHttpConnectionControl *control);
+void sds_http_connection_control_release(SdsHttpConnectionControl *control);
 
 SdsHttpClient *sds_http_client_create(const SdsHttpClientConfig *config, SdsHttpBytes *out_error);
 void sds_http_client_stop(SdsHttpClient *client);
