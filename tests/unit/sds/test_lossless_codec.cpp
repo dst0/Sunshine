@@ -1252,9 +1252,9 @@ TEST(LosslessGpuEncoder, AdaptiveHybridKeepsBothReferencesInStepAndDropsBothOnFa
   // The adaptive cutoff stays within [32, max(64, tiles / 2)]: with 240 tiles a 16-tile edit
   // always stays on the CPU and a full-frame change always goes to the large backend, however
   // the timing samples come out.
-  const int w = 640;
+  constexpr int w = 640;
   const int h = 360;
-  const int stride = w * 4;
+  constexpr int stride = w * 4;
   const auto base = make_pattern_bgra(w, h, 21);
   const auto recolor = [&base](std::uint8_t salt) {
     auto frame = base;
@@ -1265,7 +1265,7 @@ TEST(LosslessGpuEncoder, AdaptiveHybridKeepsBothReferencesInStepAndDropsBothOnFa
     }
     return frame;
   };
-  const auto edit = [stride](std::vector<std::uint8_t> frame, std::uint8_t salt) {
+  const auto edit = [](std::vector<std::uint8_t> frame, std::uint8_t salt) {
     // 4 x 4 tiles in the top-left corner.
     for (int y = 0; y < 4 * sds::lossless::TILE_SIZE; ++y) {
       std::uint8_t *row = frame.data() + static_cast<std::size_t>(y) * stride;
