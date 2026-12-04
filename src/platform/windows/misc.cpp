@@ -1928,6 +1928,20 @@ namespace platf {
     return std::nullopt;
   }
 
+  std::vector<std::string> available_display_backends() {
+    return {};
+  }
+
+  std::string default_display_backend() {
+    return {};
+  }
+
+  void set_session_display_backend_override(std::optional<std::string>) {}
+
+  std::string active_display_backend() {
+    return {};
+  }
+
   std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
     return nullptr;
   }

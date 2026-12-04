@@ -21,6 +21,11 @@
   #include <src/platform/linux/x11_display_mode.h>
   #include <src/platform/linux/xdnd_x11.h>
 #endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include <src/platform/linux/clipboard_linux.h>
+  #include <src/platform/linux/wayland_display_mode.h>
+  #include <src/platform/linux/wayland_virtual_input.h>
+#endif
 
 TEST(SessionOverrideTest, ValidatesAndResolvesRenderAdapterOverride) {
   platf::set_session_render_device_override(std::nullopt);
@@ -190,5 +195,77 @@ TEST(XdndHelperTest, ClampsCoordinatesAndFormatsUriPayloads) {
   EXPECT_EQ(build_uri_list_payload(uris), "file:///tmp/a.txt\r\nfile:///tmp/b%20c.png\r\n");
   EXPECT_EQ(build_gnome_copy_payload(uris), "copy\nfile:///tmp/a.txt\nfile:///tmp/b%20c.png");
   EXPECT_TRUE(build_gnome_copy_payload({}).empty());
+}
+#endif
+
+#ifdef SUNSHINE_BUILD_WAYLAND
+TEST(WaylandVirtualInputTest, EnforcesSocketPathConfinement) {
+  using platf::wayland_virtual_input::validate_private_socket_paths;
+  std::string dir, sock;
+  EXPECT_TRUE(validate_private_socket_paths(
+    1000,
+    "/run/user/1000/sds-host-wayland/wayland-0",
+    "/run/user/1000/sds-host-wayland/wayland-0",
+    "/run/user/1000",
+    &dir,
+    &sock
+  ));
+  EXPECT_EQ(dir, "/run/user/1000/sds-host-wayland");
+  EXPECT_EQ(sock, "/run/user/1000/sds-host-wayland/wayland-0");
+
+  EXPECT_TRUE(validate_private_socket_paths(
+    1000,
+    "sds-host-wayland/wayland-1",
+    "sds-host-wayland/wayland-1",
+    "/run/user/1000"
+  ));
+
+  // Reject mismatched target/display, root uid, traversal, wrong dir suffix, non-numeric socket, or wrong user.
+  EXPECT_FALSE(validate_private_socket_paths(0, "/run/user/0/sds-wayland/wayland-0", "/run/user/0/sds-wayland/wayland-0", "/run/user/0"));
+  EXPECT_FALSE(validate_private_socket_paths(1000, "a", "b", "/run/user/1000"));
+  EXPECT_FALSE(validate_private_socket_paths(1000, "/run/user/1000/sds-wayland/../x/wayland-0", "/run/user/1000/sds-wayland/../x/wayland-0", "/run/user/1000"));
+  EXPECT_FALSE(validate_private_socket_paths(1000, "/run/user/1001/sds-wayland/wayland-0", "/run/user/1001/sds-wayland/wayland-0", "/run/user/1000"));
+  EXPECT_FALSE(validate_private_socket_paths(1000, "/run/user/1000/sds-display/wayland-0", "/run/user/1000/sds-display/wayland-0", "/run/user/1000"));
+  EXPECT_FALSE(validate_private_socket_paths(1000, "/run/user/1000/sds-wayland/wayland-abc", "/run/user/1000/sds-wayland/wayland-abc", "/run/user/1000"));
+  EXPECT_FALSE(validate_private_socket_paths(1000, "wayland-0", "wayland-0", "/run/user/1000"));
+}
+
+TEST(WaylandVirtualInputTest, MapsKeysDecodesUtf8AndBuildsKeymap) {
+  using namespace platf::wayland_virtual_input;
+  EXPECT_EQ(vk_to_evdev(0x41, false), static_cast<std::uint32_t>(KEY_A));
+  EXPECT_EQ(vk_to_evdev(0x0D, false), static_cast<std::uint32_t>(KEY_ENTER));
+  EXPECT_EQ(vk_to_evdev(0x0D, true), static_cast<std::uint32_t>(KEY_KPENTER));
+  EXPECT_EQ(vk_to_evdev(0xFFFF, false), 0u);
+
+  const auto cps = decode_utf8_codepoints("A\xD0\x9F\xF0\x9F\x98\x80", 7);
+  ASSERT_EQ(cps.size(), 3u);
+  EXPECT_EQ(cps[0], 0x41u);
+  EXPECT_EQ(cps[1], 0x041Fu);
+  EXPECT_EQ(cps[2], 0x1F600u);
+  EXPECT_TRUE(decode_utf8_codepoints("\xFF\xFE", 2).empty());
+
+  const auto base_map = build_xkb_keymap(0);
+  EXPECT_NE(base_map.find("xkb_keymap"), std::string::npos);
+  EXPECT_NE(base_map.find("<I248> { [ NoSymbol ] }"), std::string::npos);
+
+  const auto uni_map = build_xkb_keymap(0x041Fu);
+  EXPECT_NE(uni_map.find("<I248> { type=\"ONE_LEVEL\", [ U041F ] }"), std::string::npos);
+}
+
+TEST(WaylandDisplayModeAndClipboardTest, ValidatesModesAndUriHelpers) {
+  EXPECT_TRUE(platf::wayland_mode::validate_mode_params(3840, 2160, 60));
+  EXPECT_FALSE(platf::wayland_mode::validate_mode_params(1921, 1080, 60));
+  EXPECT_FALSE(platf::wayland_mode::validate_mode_params(1920, 1080, 241));
+  platf::wayland_mode::revert_if_saved();
+  EXPECT_FALSE(platf::wayland_mode::has_saved_mode());
+
+  EXPECT_EQ(
+    sds::clipboard::helpers::derive_uri_list("copy\nfile:///tmp/a.txt\nfile:///tmp/b.png\n"),
+    "file:///tmp/a.txt\r\nfile:///tmp/b.png\r\n"
+  );
+  EXPECT_EQ(
+    sds::clipboard::helpers::normalize_uri_list_offer("# comment\r\nfile:///tmp/a.txt\r\n"),
+    "copy\nfile:///tmp/a.txt"
+  );
 }
 #endif

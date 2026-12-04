@@ -28,6 +28,7 @@
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/nvhttp.h"
+#include "src/platform/common.h"
 #ifdef SUNSHINE_BUILD_X11
   #include "src/platform/linux/xdnd_x11.h"
 #endif
@@ -2592,17 +2593,19 @@ namespace sds {
               }
 
 #ifdef SUNSHINE_BUILD_X11
-              const auto uris = drop->stage->uris_for(final_names);
-              if (platf::xdnd::deliver_xdnd_drop(drop->nx, drop->ny, uris) == platf::xdnd::drop_delivery_status_e::accepted) {
-                auto lease_stage = drop->stage;
-                control_->post([this, id, lease_stage = std::move(lease_stage)]() mutable {
-                  drop_leases_.emplace(id, lease_stage);
-                  control_->post_at(worker_t::clock::now() + options_.file_clipboard_lease_grace, [this, id]() {
-                    drop_leases_.erase(id);
+              if (platf::active_display_backend() == "x11") {
+                const auto uris = drop->stage->uris_for(final_names);
+                if (platf::xdnd::deliver_xdnd_drop(drop->nx, drop->ny, uris) == platf::xdnd::drop_delivery_status_e::accepted) {
+                  auto lease_stage = drop->stage;
+                  control_->post([this, id, lease_stage = std::move(lease_stage)]() mutable {
+                    drop_leases_.emplace(id, lease_stage);
+                    control_->post_at(worker_t::clock::now() + options_.file_clipboard_lease_grace, [this, id]() {
+                      drop_leases_.erase(id);
+                    });
                   });
-                });
-                respond(reply_t::success(200, nlohmann::json {{"delivered", "xdnd"}, {"files", std::move(final_names)}}));
-                return;
+                  respond(reply_t::success(200, nlohmann::json {{"delivered", "xdnd"}, {"files", std::move(final_names)}}));
+                  return;
+                }
               }
 #endif
               const auto committed = commit_staged_files_to_inbox(

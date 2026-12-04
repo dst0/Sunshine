@@ -22,12 +22,14 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // local includes
 #include "clipboard_linux.h"
 #include "portal_session.h"
 #include "src/logging.h"
+#include "src/platform/common.h"
 #include "src/sds/file_clipboard.h"
 
 using namespace std::literals;
@@ -168,6 +170,76 @@ namespace sds::clipboard {
     }
   }  // namespace fdio
 
+  namespace helpers {
+    std::string derive_uri_list(std::string_view gnome_offer) {
+      if (!gnome_offer.starts_with("copy\n")) {
+        return {};
+      }
+      std::string out;
+      gnome_offer.remove_prefix(5);
+      while (!gnome_offer.empty()) {
+        const auto nl = gnome_offer.find('\n');
+        auto line = gnome_offer.substr(0, nl);
+        if (line.ends_with('\r')) {
+          line.remove_suffix(1);
+        }
+        if (!line.empty()) {
+          out += line;
+          out += "\r\n";
+        }
+        if (nl == std::string_view::npos) {
+          break;
+        }
+        gnome_offer.remove_prefix(nl + 1);
+      }
+      return out;
+    }
+
+    std::string normalize_uri_list_offer(std::string_view raw_uri_list) {
+      if (raw_uri_list.starts_with("copy\n") || raw_uri_list.starts_with("cut\n")) {
+        return std::string {raw_uri_list};
+      }
+      std::string out = "copy";
+      while (!raw_uri_list.empty()) {
+        const auto nl = raw_uri_list.find('\n');
+        auto line = raw_uri_list.substr(0, nl);
+        if (line.ends_with('\r')) {
+          line.remove_suffix(1);
+        }
+        if (!line.empty() && line.front() != '#') {
+          out += '\n';
+          out += line;
+        }
+        if (nl == std::string_view::npos) {
+          break;
+        }
+        raw_uri_list.remove_prefix(nl + 1);
+      }
+      return out == "copy" ? std::string {} : out;
+    }
+
+    bool open_verified_staged_image(std::string_view path, int &out_fd, std::size_t &out_size) {
+      out_fd = -1;
+      out_size = 0;
+      if (path.empty() || path.front() != '/') {
+        return false;
+      }
+      const std::string path_str {path};
+      const int fd = ::open(path_str.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0) {
+        return false;
+      }
+      struct stat st {};
+      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return false;
+      }
+      out_fd = fd;
+      out_size = static_cast<std::size_t>(st.st_size);
+      return true;
+    }
+  }  // namespace helpers
+
   namespace {
     /**
      * @brief Whether an X11 display is configured for this process.
@@ -178,7 +250,15 @@ namespace sds::clipboard {
     }
 
     /**
-     * @brief Picks the portal or X11 backend when the clipboard starts and forwards to it.
+     * @brief Whether a Wayland display is configured for this process.
+     */
+    bool wayland_configured() {
+      const char *display = std::getenv("WAYLAND_DISPLAY");
+      return display && *display;
+    }
+
+    /**
+     * @brief Picks the Wayland, portal, or X11 backend when the clipboard starts and forwards to it.
      */
     class auto_backend_t final: public backend_t {
     public:
@@ -189,6 +269,15 @@ namespace sds::clipboard {
       int start(std::function<void()> on_change) override {
         stop();
         std::lock_guard lock(mutex_);
+        const auto active_backend = platf::active_display_backend();
+#ifdef SUNSHINE_BUILD_WAYLAND
+        if (active_backend == "wayland" && wayland_configured()) {
+          if (auto backend = std::shared_ptr<backend_t>(wl::make_backend()); backend->start(on_change) == 0) {
+            return activate(std::move(backend));
+          }
+          BOOST_LOG(warning) << "[clipboard] Wayland clipboard unavailable"sv;
+        }
+#endif
 #ifdef SUNSHINE_BUILD_PORTAL
         if (portal::capture_active()) {
           if (auto backend = std::shared_ptr<backend_t>(xdp::make_backend()); backend->start(on_change) == 0) {
@@ -200,6 +289,13 @@ namespace sds::clipboard {
 #ifdef SUNSHINE_BUILD_X11_CLIPBOARD
         if (display_configured()) {
           if (auto backend = std::shared_ptr<backend_t>(x11::make_backend()); backend->start(on_change) == 0) {
+            return activate(std::move(backend));
+          }
+        }
+#endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+        if (active_backend != "wayland" && wayland_configured()) {
+          if (auto backend = std::shared_ptr<backend_t>(wl::make_backend()); backend->start(on_change) == 0) {
             return activate(std::move(backend));
           }
         }
@@ -234,16 +330,19 @@ namespace sds::clipboard {
         if (backend) {
           return backend->supports_file_clipboard();
         }
-#ifdef SUNSHINE_BUILD_X11_CLIPBOARD
-  #ifdef SUNSHINE_BUILD_PORTAL
+#ifdef SUNSHINE_BUILD_PORTAL
         if (portal::capture_active()) {
           return false;
         }
-  #endif
-        return display_configured();
-#else
-        return false;
 #endif
+        bool supported = false;
+#ifdef SUNSHINE_BUILD_WAYLAND
+        supported = supported || wayland_configured();
+#endif
+#ifdef SUNSHINE_BUILD_X11_CLIPBOARD
+        supported = supported || display_configured();
+#endif
+        return supported;
       }
 
       std::optional<std::uint64_t> file_clipboard_generation() override {
@@ -328,11 +427,14 @@ namespace sds::clipboard {
 
   std::unique_ptr<backend_t> make_backend() {
 #ifdef SUNSHINE_BUILD_X11_CLIPBOARD
-    if (file_clipboard::private_x11_enabled()) {
+    if (file_clipboard::private_x11_enabled() && !wayland_configured()) {
       return x11::make_backend();
     }
 #endif
     bool usable = false;
+#ifdef SUNSHINE_BUILD_WAYLAND
+    usable = usable || wayland_configured();
+#endif
 #ifdef SUNSHINE_BUILD_PORTAL
     // Creating a backend means the feature is enabled: RemoteDesktop sessions created from now
     // on (capture, enumeration and token negotiation) request clipboard access.

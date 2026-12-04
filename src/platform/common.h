@@ -1487,6 +1487,28 @@ namespace platf {
   std::optional<render_adapter_t> resolve_capture_adapter();
 
   /**
+   * @brief Enumerate runtime-available display backends on this host (e.g. {"wayland", "x11"}).
+   * @return Ordered list of backends; empty on non-Linux hosts or when none are initialized.
+   */
+  std::vector<std::string> available_display_backends();
+
+  /**
+   * @brief Return the default display backend name (e.g. "wayland" or "x11"), or empty if inapplicable.
+   */
+  std::string default_display_backend();
+
+  /**
+   * @brief Set or clear the thread-safe per-session display backend override.
+   * @param backend Validated backend name ("wayland" or "x11") or std::nullopt to clear.
+   */
+  void set_session_display_backend_override(std::optional<std::string> backend);
+
+  /**
+   * @brief Return the active display backend for the current session (override or host default).
+   */
+  std::string active_display_backend();
+
+  /**
    * @brief Gets the supported gamepads for this platform backend.
    * @details This may be called prior to `platf::input()`!
    * @param input Pointer to the platform's `input_t` or `nullptr`.

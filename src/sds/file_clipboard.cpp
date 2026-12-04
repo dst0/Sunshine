@@ -368,17 +368,36 @@ namespace sds::file_clipboard {
     if (!config::sds.file_clipboard && !env_enabled) {
       return false;
     }
-    const auto *display = std::getenv("DISPLAY");
-    if (!display || *display == '\0' || !geteuid()) {
+    const auto uid = geteuid();
+    if (!uid) {
       return false;
     }
-    if (const auto *auth = std::getenv("XAUTHORITY"); auth && *auth != '\0') {
-      struct stat st {};
-      if (::stat(auth, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_size <= 0) {
-        return false;
+    if (const auto *display = std::getenv("DISPLAY"); display && *display != '\0') {
+      if (const auto *auth = std::getenv("XAUTHORITY"); auth && *auth != '\0') {
+        struct stat st {};
+        if (::stat(auth, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == uid && st.st_size > 0) {
+          return true;
+        }
+      } else {
+        return true;
       }
     }
-    return true;
+    if (const auto *wl = std::getenv("WAYLAND_DISPLAY"); wl && *wl != '\0') {
+      const std::string_view wl_sv {wl};
+      std::string sock;
+      if (wl_sv.front() == '/') {
+        sock.assign(wl_sv);
+      } else if (const auto *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg != '\0') {
+        sock = std::string {xdg} + "/" + std::string {wl_sv};
+      }
+      if (!sock.empty()) {
+        struct stat st {};
+        if (::stat(sock.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == uid) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   std::optional<nlohmann::json> read_offer(std::string_view offer, const std::function<bool()> &allowed) {
