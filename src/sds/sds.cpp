@@ -915,6 +915,7 @@ namespace sds {
         state.parked_poll = events_.parked(cert);
         state.event_state = events_.has_client(cert);
         state.rate_bucket = clipboard_rate_.tracked(cert);
+        state.metrics_rate_bucket = metrics_rate_.tracked(cert);
         {
           std::lock_guard lock {active_mutex_};
           state.active = active_.contains(cert);

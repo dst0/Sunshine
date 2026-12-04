@@ -1245,4 +1245,113 @@ TEST(LosslessCodec, HybridAdaptiveMode) {
   ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
   EXPECT_TRUE(dstats.hash_matched);
 }
+
+TEST(LosslessGpuEncoder, AdaptiveHybridKeepsBothReferencesInStepAndDropsBothOnFailure) {
+  // The default adaptive cutoff (-1) times the large backend's frames. The CPU reference must
+  // still follow every frame the large backend encodes, and a failure must still drop both.
+  // The adaptive cutoff stays within [32, max(64, tiles / 2)]: with 240 tiles a 16-tile edit
+  // always stays on the CPU and a full-frame change always goes to the large backend, however
+  // the timing samples come out.
+  const int w = 640;
+  const int h = 360;
+  const int stride = w * 4;
+  const auto base = make_pattern_bgra(w, h, 21);
+  const auto recolor = [&base](std::uint8_t salt) {
+    auto frame = base;
+    for (std::size_t i = 0; i < frame.size(); i += 4) {
+      frame[i + 0] ^= salt;
+      frame[i + 1] ^= salt;
+      frame[i + 2] ^= salt;
+    }
+    return frame;
+  };
+  const auto edit = [stride](std::vector<std::uint8_t> frame, std::uint8_t salt) {
+    // 4 x 4 tiles in the top-left corner.
+    for (int y = 0; y < 4 * sds::lossless::TILE_SIZE; ++y) {
+      std::uint8_t *row = frame.data() + static_cast<std::size_t>(y) * stride;
+      for (int x = 0; x < 4 * sds::lossless::TILE_SIZE; ++x) {
+        row[x * 4 + 0] ^= salt;
+        row[x * 4 + 1] ^= salt;
+        row[x * 4 + 2] ^= salt;
+      }
+    }
+    return frame;
+  };
+
+  auto owned = std::make_unique<failing_large_backend_t>();
+  auto *large = owned.get();
+  auto hybrid = sds::lossless::make_hybrid_encoder_backend(std::move(owned), -1);
+  sds::lossless::cpu_decoder_t dec(1);
+  std::vector<std::uint8_t> pkt;
+  std::uint64_t frame_id = 0;
+  const auto encode = [&](const std::vector<std::uint8_t> &frame, bool force) {
+    ++frame_id;
+    return hybrid->encode_frame(frame.data(), stride, w, h, frame_id, frame_id * 16666, sds::lossless::hash_algo_e::crc32c, force, pkt, nullptr);
+  };
+  const auto decodes = [&]() {
+    sds::lossless::decode_stats_t stats {};
+    return dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats) && stats.hash_verified && stats.hash_matched;
+  };
+  const auto is_keyframe = [&]() {
+    sds::lossless::frame_header_t hdr {};
+    return sds::lossless::parse_frame_header(pkt.data(), pkt.size(), hdr) && (hdr.flags & sds::lossless::FLAG_KEYFRAME) != 0;
+  };
+
+  // A keyframe, then full-frame changes and small edits: four CPU and two large timing samples,
+  // enough for the adaptive cutoff to move off its starting value.
+  std::vector<std::vector<std::uint8_t>> frames;
+  std::vector<bool> on_large;
+  frames.push_back(base);
+  on_large.push_back(true);
+  frames.push_back(recolor(0x11));
+  on_large.push_back(true);
+  frames.push_back(edit(frames.back(), 0x5A));
+  on_large.push_back(false);
+  frames.push_back(recolor(0x22));
+  on_large.push_back(true);
+  for (const std::uint8_t salt : {0x3C, 0x1E, 0x77, 0x2D}) {
+    frames.push_back(edit(frames.back(), salt));
+    on_large.push_back(false);
+  }
+  frames.push_back(recolor(0x44));
+  on_large.push_back(true);
+  int large_encodes = 0;
+  for (std::size_t i = 0; i < frames.size(); ++i) {
+    ASSERT_TRUE(encode(frames[i], i == 0)) << "frame " << i;
+    if (on_large[i]) {
+      ++large_encodes;
+    }
+    EXPECT_EQ(large->encodes, large_encodes) << "frame " << i;
+    EXPECT_EQ(is_keyframe(), i == 0) << "frame " << i;
+    ASSERT_TRUE(decodes()) << "frame " << i;
+  }
+
+  // A failed large frame leaves no packet and drops both references.
+  large->fail_next = true;
+  const int resets_before = large->resets;
+  EXPECT_FALSE(encode(recolor(0x33), false));
+  ++large_encodes;
+  EXPECT_EQ(large->encodes, large_encodes);
+  EXPECT_TRUE(pkt.empty()) << "a failed frame leaves no packet behind";
+  EXPECT_GT(large->resets, resets_before) << "the large backend's reference is dropped too";
+
+  // A small edit after the failure is still a keyframe: neither backend kept a reference.
+  const auto recovered = edit(recolor(0x33), 0x66);
+  ASSERT_TRUE(encode(recovered, false));
+  ++large_encodes;
+  EXPECT_EQ(large->encodes, large_encodes) << "keyframes go to the large backend";
+  EXPECT_TRUE(is_keyframe());
+  ASSERT_TRUE(decodes());
+
+  // And the pair stays in step afterwards, on both sides of the cutoff.
+  ASSERT_TRUE(encode(edit(recovered, 0x0F), false));
+  EXPECT_EQ(large->encodes, large_encodes);
+  EXPECT_FALSE(is_keyframe());
+  ASSERT_TRUE(decodes());
+  ASSERT_TRUE(encode(recolor(0x55), false));
+  ++large_encodes;
+  EXPECT_EQ(large->encodes, large_encodes);
+  EXPECT_FALSE(is_keyframe());
+  ASSERT_TRUE(decodes());
+}
 #endif

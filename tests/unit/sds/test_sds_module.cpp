@@ -1754,3 +1754,95 @@ TEST_F(SdsLazyOfferModuleTest, OnlyThePublisherCanCancelAClipboardOffer) {
   gone.sub_id = "e0";
   EXPECT_EQ(call(clipboard_offer_entry_start, std::move(gone)).status, 404);
 }
+
+TEST_F(SdsModuleTest, QueuedMetricsRequestsAreCheckedAgainAndShareThePendingWorkBudget) {
+  // The metrics rate limit has its own tests; keep it out of the way here.
+  sds::stop();
+  options.metrics_rate = 1000;
+  start();
+
+  // A metrics request queued behind file I/O is authorized again when it runs: an ended
+  // stream, an unpaired client and a reconnect (new authority) all stop it.
+  for (int revoke = 0; revoke < 3; ++revoke) {
+    add_client(CERT_A, "uuid-a");
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    bool opened = false;
+    auto cleanup = util::fail_guard([&]() {
+      if (!opened) {
+        release.set_value();
+      }
+    });
+    ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() {
+      released.wait();
+    }));
+    auto queued = call_async(sds::op_e::metrics, req(CERT_A));
+    EXPECT_EQ(queued.wait_for(20ms), std::future_status::timeout) << "metrics are sampled on the file worker";
+    std::future<sds::reply_t> fresh;
+    if (revoke == 0) {
+      set_streaming(CERT_A, false);
+    } else if (revoke == 1) {
+      std::lock_guard lock {mutex};
+      clients.erase(CERT_A);
+    } else {
+      set_streaming(CERT_A, false);
+      sds::on_stream_state(CERT_A, false);
+      set_streaming(CERT_A, true);
+      sds::on_stream_state(CERT_A, true);
+      fresh = call_async(sds::op_e::metrics, req(CERT_A));
+    }
+    opened = true;
+    release.set_value();
+    ASSERT_EQ(queued.wait_for(5s), std::future_status::ready);
+    const auto denied = queued.get();
+    EXPECT_EQ(denied.status, revoke == 1 ? 401 : 409) << revoke;
+    EXPECT_FALSE(denied.json.has_value()) << "no sample leaves for a revoked request";
+    if (fresh.valid()) {
+      ASSERT_EQ(fresh.wait_for(5s), std::future_status::ready);
+      const auto current = fresh.get();
+      EXPECT_EQ(current.status, 200) << "a request of the new stream uses the new authority";
+      ASSERT_TRUE(current.json.has_value());
+      EXPECT_TRUE(current.json->contains("ram_bytes"));
+    }
+    sds::drain_for_test();
+  }
+
+  // Metrics count against the client's pending work like any other queued request.
+  {
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    bool opened = false;
+    auto cleanup = util::fail_guard([&]() {
+      if (!opened) {
+        release.set_value();
+      }
+    });
+    ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() {
+      released.wait();
+    }));
+    std::vector<std::future<sds::reply_t>> queued;
+    queued.push_back(call_async(sds::op_e::outbox_list, req(CERT_A)));
+    for (int i = 0; i < 3; ++i) {
+      queued.push_back(call_async(sds::op_e::metrics, req(CERT_A)));
+    }
+    const auto refused = call(sds::op_e::metrics);
+    EXPECT_EQ(refused.status, 429);
+    EXPECT_EQ(refused.message, "too much pending work");
+    EXPECT_EQ(call(sds::op_e::outbox_list).status, 429) << "metrics hold the same budget as file requests";
+    queued.push_back(call_async(sds::op_e::metrics, req(CERT_B)));  // another client's budget
+    opened = true;
+    release.set_value();
+    for (auto &reply : queued) {
+      ASSERT_EQ(reply.wait_for(5s), std::future_status::ready);
+      EXPECT_EQ(reply.get().status, 200);
+    }
+    EXPECT_EQ(call(sds::op_e::metrics).status, 200) << "the budget is returned when the work ran";
+  }
+
+  // The client's metrics bucket ends with its stream.
+  EXPECT_TRUE(sds::state_for_test(CERT_A).metrics_rate_bucket);
+  set_streaming(CERT_A, false);
+  sds::on_stream_state(CERT_A, false);
+  EXPECT_FALSE(sds::state_for_test(CERT_A).metrics_rate_bucket);
+  EXPECT_TRUE(sds::state_for_test(CERT_B).metrics_rate_bucket);
+}

@@ -1932,3 +1932,50 @@ TEST_F(SdsHttpTest, MetricsEndpointRequiresMtlsAndActiveStreamAndNeverExposesPla
   }
   EXPECT_GT(saw_429, 0);
 }
+
+TEST_F(SdsHttpTest, MetricsRequestsGoThroughTheDispatcherAndPipelineOfEverySdsRequest) {
+  auto a = client(&client_a);
+  // Dispatcher checks run before the pipeline (and before the metrics bucket is charged).
+  for (const auto *method : {"PUT", "POST", "DELETE"}) {
+    EXPECT_EQ(send(*a, method, "/sds/v1/metrics").status, 405) << method;
+  }
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/metrics?x=1&x=2").status, 400);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/metrics/extra").status, 404);
+
+  // Step 7: within the server's buffer limit but above the small-body limit.
+  const auto too_large = send(*a, "GET", "/sds/v1/metrics", std::string(sds::SMALL_BODY_MAX + 1, 'm'));
+  EXPECT_EQ(too_large.status, 413);
+  EXPECT_EQ(nlohmann::json::parse(too_large.body)["error"], "too_large");
+
+  const auto ok = send(*a, "GET", "/sds/v1/metrics");
+  ASSERT_EQ(ok.status, 200) << ok.body;
+  EXPECT_EQ(ok.header.find("Content-Type")->second, "application/json");
+
+  // A client unpaired while its keep-alive connection stays open loses access immediately.
+  ASSERT_TRUE(nvhttp::set_client_enabled(uuid_a, false));
+  const auto disabled = send(*a, "GET", "/sds/v1/metrics");
+  EXPECT_EQ(disabled.status, 401);
+  EXPECT_EQ(nlohmann::json::parse(disabled.body)["error"], "unauthorized");
+  EXPECT_EQ(disabled.body.find("ram_bytes"), std::string::npos);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, MetricsAreAnsweredWhileAGameStreamHandlerHoldsTheHostStateLock) {
+  auto holder = client(&client_a);
+  auto held = std::async(std::launch::async, [&]() {
+    return send(*holder, "GET", "/test-hold");
+  });
+  ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+  // The metrics endpoint runs on the SDS file worker and never takes the host-state lock.
+  auto poller = client(&client_b);
+  auto metrics = std::async(std::launch::async, [&]() {
+    return send(*poller, "GET", "/sds/v1/metrics");
+  });
+  ASSERT_EQ(metrics.wait_for(5s), std::future_status::ready) << "a metrics poll must not wait for a GameStream handler";
+  const auto reply = metrics.get();
+  EXPECT_EQ(reply.status, 200) << reply.body;
+
+  release_hold();
+  ASSERT_EQ(held.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(held.get().status, 200);
+}
