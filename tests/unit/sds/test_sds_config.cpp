@@ -153,3 +153,20 @@ TEST_F(SdsConfigTest, RejectsOutOfRangeAndMalformedValues) {
   EXPECT_EQ(config::sds.file_inbox_dir, before.file_inbox_dir);
   EXPECT_EQ(config::sds.file_outbox_dir, before.file_outbox_dir);
 }
+
+TEST_F(SdsConfigTest, ParsesAndBoundsChecksHybridCpuCutoff) {
+  config::apply_config_for_test("lossless_hybrid_max_cpu_tiles = 256\n");
+  EXPECT_EQ(config::sds.lossless_hybrid_max_cpu_tiles, 256);
+
+  config::apply_config_for_test("lossless_hybrid_max_cpu_tiles = 0\n");
+  EXPECT_EQ(config::sds.lossless_hybrid_max_cpu_tiles, 0);
+
+  config::apply_config_for_test("lossless_hybrid_max_cpu_tiles = -1\n");
+  EXPECT_EQ(config::sds.lossless_hybrid_max_cpu_tiles, -1);
+
+  for (const char *bad : {"-5", "1000001", "not_a_number"}) {
+    config::sds.lossless_hybrid_max_cpu_tiles = 123;
+    config::apply_config_for_test(std::string {"lossless_hybrid_max_cpu_tiles = "} + bad + "\n");
+    EXPECT_EQ(config::sds.lossless_hybrid_max_cpu_tiles, -1) << "input=" << bad;
+  }
+}

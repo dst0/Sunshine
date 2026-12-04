@@ -54,6 +54,27 @@ namespace sds::lossless {
       p[3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
     }
 
+    /**
+     * @brief Copy a potentially strided BGRA frame into a tightly packed destination buffer.
+     */
+    inline void copy_bgra_tight(
+      std::uint8_t *dst,
+      const std::uint8_t *src,
+      int src_stride,
+      int dst_stride,
+      int height
+    ) {
+      if (src_stride == dst_stride) {
+        std::memcpy(dst, src, static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(height));
+        return;
+      }
+      for (int y = 0; y < height; ++y) {
+        std::memcpy(dst + static_cast<std::size_t>(y) * dst_stride,
+                    src + static_cast<std::size_t>(y) * src_stride,
+                    static_cast<std::size_t>(dst_stride));
+      }
+    }
+
     class vulkan_encoder_backend_t final: public encoder_backend_t {
     public:
       vulkan_encoder_backend_t() {
@@ -83,7 +104,9 @@ namespace sds::lossless {
         for (VkPhysicalDevice pd : phys) {
           VkPhysicalDeviceProperties props {};
           vkGetPhysicalDeviceProperties(pd, &props);
-          if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+          if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+              props.limits.maxComputeSharedMemorySize < 16384u ||
+              props.limits.maxComputeWorkGroupInvocations < 64u) {
             continue;
           }
           std::uint32_t qcount = 0;
@@ -308,27 +331,11 @@ namespace sds::lossless {
         }
 
         auto *prev_mapped = static_cast<std::uint8_t *>(prev_.mapped);
-        if (stride == dst_stride) {
-          std::memcpy(prev_mapped, bgra, frame_bytes);
-        } else {
-          for (int y = 0; y < height; ++y) {
-            std::memcpy(prev_mapped + static_cast<std::size_t>(y) * dst_stride,
-                        bgra + static_cast<std::size_t>(y) * stride,
-                        dst_stride);
-          }
-        }
+        copy_bgra_tight(prev_mapped, bgra, stride, dst_stride, height);
 
         if (!(curr_.cached && prev_.cached)) {
           prev_cpu_.resize(frame_bytes);
-          if (stride == dst_stride) {
-            std::memcpy(prev_cpu_.data(), bgra, frame_bytes);
-          } else {
-            for (int y = 0; y < height; ++y) {
-              std::memcpy(prev_cpu_.data() + static_cast<std::size_t>(y) * dst_stride,
-                          bgra + static_cast<std::size_t>(y) * stride,
-                          dst_stride);
-            }
-          }
+          copy_bgra_tight(prev_cpu_.data(), bgra, stride, dst_stride, height);
         }
 
         width_ = width;
@@ -367,26 +374,12 @@ namespace sds::lossless {
         }
 
         auto *curr_mapped = static_cast<std::uint8_t *>(curr_.mapped);
-        if (stride == dst_stride) {
-          std::memcpy(curr_mapped, bgra, frame_bytes);
-        } else {
-          for (int y = 0; y < height; ++y) {
-            std::memcpy(curr_mapped + static_cast<std::size_t>(y) * dst_stride, bgra + static_cast<std::size_t>(y) * stride, dst_stride);
-          }
-        }
+        copy_bgra_tight(curr_mapped, bgra, stride, dst_stride, height);
 
         const bool use_cpu_shadow = !(curr_.cached && prev_.cached);
         if (use_cpu_shadow) {
           curr_cpu_.resize(frame_bytes);
-          if (stride == dst_stride) {
-            std::memcpy(curr_cpu_.data(), bgra, frame_bytes);
-          } else {
-            for (int y = 0; y < height; ++y) {
-              std::memcpy(curr_cpu_.data() + static_cast<std::size_t>(y) * dst_stride,
-                          bgra + static_cast<std::size_t>(y) * stride,
-                          dst_stride);
-            }
-          }
+          copy_bgra_tight(curr_cpu_.data(), bgra, stride, dst_stride, height);
         }
         const std::uint8_t *curr_host_ptr = use_cpu_shadow ? curr_cpu_.data() : curr_mapped;
         const std::uint8_t *prev_host_ptr = use_cpu_shadow ? prev_cpu_.data() : static_cast<const std::uint8_t *>(prev_.mapped);
@@ -500,17 +493,21 @@ namespace sds::lossless {
 
         for (std::size_t i = 0; i < total_tiles; ++i) {
           const std::uint8_t *slot = slots + i * static_cast<std::size_t>(GPU_TILE_SLOT_STRIDE);
-          if (slot[0] == 0) {
+          std::uint32_t hdr_w = 0;
+          std::memcpy(&hdr_w, slot, sizeof(hdr_w));
+          if ((hdr_w & 0xFFu) == 0u) {
             continue;
           }
-          const std::uint16_t plen = static_cast<std::uint16_t>(slot[2]) |
-                                     (static_cast<std::uint16_t>(slot[3]) << 8);
-          if (plen == 0 || plen > MAX_TILE_PAYLOAD) {
+          const std::uint8_t mode = static_cast<std::uint8_t>((hdr_w >> 8) & 0xFFu);
+          const std::uint16_t plen = static_cast<std::uint16_t>((hdr_w >> 16) & 0xFFFFu);
+          if (plen == 0 || plen > MAX_TILE_PAYLOAD ||
+              mode < static_cast<std::uint8_t>(tile_mode_e::solid) ||
+              mode > static_cast<std::uint8_t>(tile_mode_e::raw_rgb24)) {
             return false;
           }
-          dirty_slots_.push_back(dirty_slot_ref_t {static_cast<std::uint32_t>(i), slot[1], plen});
+          dirty_slots_.push_back(dirty_slot_ref_t {static_cast<std::uint32_t>(i), mode, plen});
           dirty_bytes += TILE_HEADER_SIZE + plen;
-          switch (static_cast<tile_mode_e>(slot[1])) {
+          switch (static_cast<tile_mode_e>(mode)) {
             case tile_mode_e::solid: ++stats.solid_tiles; break;
             case tile_mode_e::palette: ++stats.palette_tiles; break;
             case tile_mode_e::ycocgr_med_rice: ++stats.med_rice_tiles; break;
@@ -597,7 +594,19 @@ namespace sds::lossless {
         std::uint16_t plen;
       };
 
-      bool create_host_buf(std::size_t sz, host_buf_t &out) {
+      std::uint32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags want) const {
+        for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+          if ((type_bits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & want) == want) {
+            return i;
+          }
+        }
+        return UINT32_MAX;
+      }
+
+      /**
+       * @brief Allocate a storage buffer in either device-local VRAM or host-visible memory.
+       */
+      bool create_storage_buf(std::size_t sz, bool device_only, host_buf_t &out) {
         destroy_host_buf(out);
         VkBufferCreateInfo ci {};
         ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -609,31 +618,32 @@ namespace sds::lossless {
         }
         VkMemoryRequirements mr {};
         vkGetBufferMemoryRequirements(device_, out.buf, &mr);
+
         std::uint32_t mem_idx = UINT32_MAX;
         bool is_cached = false;
-        const VkMemoryPropertyFlags cached_want =
-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        const VkMemoryPropertyFlags fallback_want =
-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
-          if ((mr.memoryTypeBits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & cached_want) == cached_want) {
-            mem_idx = i;
-            is_cached = true;
-            break;
+        if (device_only) {
+          mem_idx = find_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+          if (mem_idx == UINT32_MAX) {
+            mem_idx = find_memory_type(mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
           }
-        }
-        if (mem_idx == UINT32_MAX) {
-          for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
-            if ((mr.memoryTypeBits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & fallback_want) == fallback_want) {
-              mem_idx = i;
-              break;
-            }
+        } else {
+          const VkMemoryPropertyFlags cached_want =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+          const VkMemoryPropertyFlags fallback_want =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+          mem_idx = find_memory_type(mr.memoryTypeBits, cached_want);
+          if (mem_idx != UINT32_MAX) {
+            is_cached = true;
+          } else {
+            mem_idx = find_memory_type(mr.memoryTypeBits, fallback_want);
           }
         }
         if (mem_idx == UINT32_MAX) {
           destroy_host_buf(out);
           return false;
         }
+
         VkMemoryAllocateInfo ai {};
         ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         ai.allocationSize = mr.size;
@@ -642,11 +652,23 @@ namespace sds::lossless {
           destroy_host_buf(out);
           return false;
         }
-        vkBindBufferMemory(device_, out.buf, out.mem, 0);
-        vkMapMemory(device_, out.mem, 0, sz, 0, &out.mapped);
+        if (vkBindBufferMemory(device_, out.buf, out.mem, 0) != VK_SUCCESS) {
+          destroy_host_buf(out);
+          return false;
+        }
+        if (!device_only) {
+          if (vkMapMemory(device_, out.mem, 0, sz, 0, &out.mapped) != VK_SUCCESS || out.mapped == nullptr) {
+            destroy_host_buf(out);
+            return false;
+          }
+        }
         out.size = sz;
         out.cached = is_cached;
-        return out.mapped != nullptr;
+        return true;
+      }
+
+      bool create_host_buf(std::size_t sz, host_buf_t &out) {
+        return create_storage_buf(sz, false, out);
       }
 
       void destroy_host_buf(host_buf_t &b) {
@@ -686,10 +708,10 @@ namespace sds::lossless {
 
       bool ensure_buffers(int height, int segs_x, std::size_t frame_bytes, std::size_t total_tiles) {
         bool need_desc = false;
-        if (frame_bytes > curr_.size) {
+        if (frame_bytes > curr_.size || frame_bytes > prev_.size || frame_bytes > pred_.size) {
           if (!create_host_buf(frame_bytes, curr_) ||
               !create_host_buf(frame_bytes, prev_) ||
-              !create_host_buf(frame_bytes, pred_)) {
+              !create_storage_buf(frame_bytes, true, pred_)) {
             return false;
           }
           need_desc = true;

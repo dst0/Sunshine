@@ -50,6 +50,177 @@ namespace {
     }
     return buf;
   }
+
+  // Independent scalar reference BLAKE3-256 (per official spec) for SIMD parity verification.
+  std::array<std::uint8_t, 32> ref_blake3_256_incremental(const std::uint8_t *data, std::size_t len, std::size_t slice_len) {
+    constexpr std::array<std::uint32_t, 8> iv {
+      0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+      0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+    };
+    constexpr std::array<std::uint8_t, 16> perm {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
+    constexpr std::uint32_t kChunkStart = 1u << 0;
+    constexpr std::uint32_t kChunkEnd = 1u << 1;
+    constexpr std::uint32_t kParent = 1u << 2;
+    constexpr std::uint32_t kRoot = 1u << 3;
+
+    auto rotr = [](std::uint32_t x, int n) -> std::uint32_t {
+      return (x >> n) | (x << (32 - n));
+    };
+    auto compress = [&](
+      const std::array<std::uint32_t, 8> &cv,
+      const std::uint8_t blk[64],
+      std::uint8_t blk_len,
+      std::uint64_t counter,
+      std::uint32_t flags
+    ) {
+      std::array<std::uint32_t, 16> m {};
+      for (std::size_t i = 0; i < 16; ++i) {
+        m[i] = static_cast<std::uint32_t>(blk[i * 4 + 0]) |
+               (static_cast<std::uint32_t>(blk[i * 4 + 1]) << 8) |
+               (static_cast<std::uint32_t>(blk[i * 4 + 2]) << 16) |
+               (static_cast<std::uint32_t>(blk[i * 4 + 3]) << 24);
+      }
+      std::array<std::uint32_t, 16> s {
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        iv[0], iv[1], iv[2], iv[3],
+        static_cast<std::uint32_t>(counter),
+        static_cast<std::uint32_t>(counter >> 32),
+        static_cast<std::uint32_t>(blk_len),
+        flags,
+      };
+      auto g_fn = [&](std::size_t a, std::size_t b, std::size_t c, std::size_t d, std::uint32_t mx, std::uint32_t my) {
+        s[a] = s[a] + s[b] + mx;
+        s[d] = rotr(s[d] ^ s[a], 16);
+        s[c] = s[c] + s[d];
+        s[b] = rotr(s[b] ^ s[c], 12);
+        s[a] = s[a] + s[b] + my;
+        s[d] = rotr(s[d] ^ s[a], 8);
+        s[c] = s[c] + s[d];
+        s[b] = rotr(s[b] ^ s[c], 7);
+      };
+      for (int r = 0; r < 7; ++r) {
+        g_fn(0, 4, 8, 12, m[0], m[1]);
+        g_fn(1, 5, 9, 13, m[2], m[3]);
+        g_fn(2, 6, 10, 14, m[4], m[5]);
+        g_fn(3, 7, 11, 15, m[6], m[7]);
+        g_fn(0, 5, 10, 15, m[8], m[9]);
+        g_fn(1, 6, 11, 12, m[10], m[11]);
+        g_fn(2, 7, 8, 13, m[12], m[13]);
+        g_fn(3, 4, 9, 14, m[14], m[15]);
+        if (r < 6) {
+          std::array<std::uint32_t, 16> p {};
+          for (std::size_t i = 0; i < 16; ++i) {
+            p[i] = m[perm[i]];
+          }
+          m = p;
+        }
+      }
+      for (std::size_t i = 0; i < 8; ++i) {
+        s[i] ^= s[i + 8];
+      }
+      return s;
+    };
+
+    struct out_node_t {
+      std::array<std::uint32_t, 8> cv {};
+      std::array<std::uint8_t, 64> blk {};
+      std::uint8_t blk_len = 0;
+      std::uint64_t counter = 0;
+      std::uint32_t flags = 0;
+    };
+
+    auto node_cv = [&](const out_node_t &n) {
+      const auto s = compress(n.cv, n.blk.data(), n.blk_len, n.counter, n.flags);
+      std::array<std::uint32_t, 8> res {};
+      std::copy_n(s.begin(), 8, res.begin());
+      return res;
+    };
+
+    auto make_parent = [&](const std::array<std::uint32_t, 8> &l, const std::array<std::uint32_t, 8> &r) {
+      out_node_t n;
+      n.cv = iv;
+      for (std::size_t i = 0; i < 8; ++i) {
+        for (int b = 0; b < 4; ++b) {
+          n.blk[i * 4 + b] = static_cast<std::uint8_t>((l[i] >> (b * 8)) & 0xFFu);
+          n.blk[32 + i * 4 + b] = static_cast<std::uint8_t>((r[i] >> (b * 8)) & 0xFFu);
+        }
+      }
+      n.blk_len = 64;
+      n.counter = 0;
+      n.flags = kParent;
+      return n;
+    };
+
+    std::array<std::uint32_t, 8> chunk_cv = iv;
+    std::uint64_t chunk_counter = 0;
+    std::array<std::uint8_t, 64> blk {};
+    std::uint8_t blk_len = 0;
+    std::uint8_t blocks_compressed = 0;
+    std::array<std::array<std::uint32_t, 8>, 54> cv_stack {};
+    std::size_t stack_len = 0;
+
+    auto push_cv = [&](std::array<std::uint32_t, 8> cv, std::uint64_t total_chunks) {
+      while ((total_chunks & 1u) == 0) {
+        --stack_len;
+        cv = node_cv(make_parent(cv_stack[stack_len], cv));
+        total_chunks >>= 1;
+      }
+      cv_stack[stack_len++] = cv;
+    };
+
+    std::size_t pos = 0;
+    const std::size_t step = std::max<std::size_t>(1, slice_len);
+    while (pos < len) {
+      const std::size_t take_slice = std::min(step, len - pos);
+      std::size_t rem = take_slice;
+      const std::uint8_t *p = data + pos;
+      while (rem > 0) {
+        if (static_cast<std::size_t>(blocks_compressed) * 64u + blk_len == 1024u) {
+          out_node_t leaf {chunk_cv, blk, blk_len, chunk_counter, (blocks_compressed == 0 ? kChunkStart : 0u) | kChunkEnd};
+          const std::uint64_t total_chunks = chunk_counter + 1;
+          push_cv(node_cv(leaf), total_chunks);
+          chunk_cv = iv;
+          chunk_counter = total_chunks;
+          blk.fill(0);
+          blk_len = 0;
+          blocks_compressed = 0;
+        }
+        const std::size_t chunk_rem = 1024u - (static_cast<std::size_t>(blocks_compressed) * 64u + blk_len);
+        std::size_t take_chunk = std::min(chunk_rem, rem);
+        while (take_chunk > 0) {
+          if (blk_len == 64u) {
+            const auto s = compress(chunk_cv, blk.data(), 64u, chunk_counter, blocks_compressed == 0 ? kChunkStart : 0u);
+            std::copy_n(s.begin(), 8, chunk_cv.begin());
+            ++blocks_compressed;
+            blk.fill(0);
+            blk_len = 0;
+          }
+          const std::size_t take_blk = std::min<std::size_t>(64u - blk_len, take_chunk);
+          std::memcpy(blk.data() + blk_len, p, take_blk);
+          blk_len = static_cast<std::uint8_t>(blk_len + take_blk);
+          p += take_blk;
+          rem -= take_blk;
+          take_chunk -= take_blk;
+        }
+      }
+      pos += take_slice;
+    }
+
+    out_node_t out {chunk_cv, blk, blk_len, chunk_counter, (blocks_compressed == 0 ? kChunkStart : 0u) | kChunkEnd};
+    while (stack_len > 0) {
+      --stack_len;
+      out = make_parent(cv_stack[stack_len], node_cv(out));
+    }
+    const auto final_s = compress(out.cv, out.blk.data(), out.blk_len, out.counter, out.flags | kRoot);
+    std::array<std::uint8_t, 32> digest {};
+    for (std::size_t i = 0; i < 8; ++i) {
+      digest[i * 4 + 0] = static_cast<std::uint8_t>(final_s[i] & 0xFFu);
+      digest[i * 4 + 1] = static_cast<std::uint8_t>((final_s[i] >> 8) & 0xFFu);
+      digest[i * 4 + 2] = static_cast<std::uint8_t>((final_s[i] >> 16) & 0xFFu);
+      digest[i * 4 + 3] = static_cast<std::uint8_t>((final_s[i] >> 24) & 0xFFu);
+    }
+    return digest;
+  }
 }  // namespace
 
 TEST(LosslessHash, Crc32cStandardAndCombine) {
@@ -171,6 +342,26 @@ TEST(LosslessHash, Blake3MultiChunkBoundarySizes) {
 
     bgra[pixels * 4u - 2u] ^= 0x01u;  // Flip 1 bit in the last pixel's R channel
     EXPECT_NE(sds::lossless::blake3_rgb24_from_bgra(bgra.data(), w * 4, w, 1), from_rgb);
+  }
+}
+
+TEST(LosslessHash, Blake3SimdMultiChunkParity) {
+  const std::array<std::size_t, 13> sizes {
+    0u, 1024u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 24576u, 32768u, 32769u, 131072u, 1048577u
+  };
+  std::vector<std::uint8_t> data(sizes.back());
+  std::uint32_t rng = 0x13579BDFu;
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    data[i] = static_cast<std::uint8_t>((rng >> 24) ^ (i & 0xFFu));
+  }
+
+  for (const std::size_t sz : sizes) {
+    const std::uint8_t *ptr = (sz == 0) ? nullptr : data.data();
+    const std::size_t slice_len = (sz <= 32768u) ? 1u : 137u;
+    const auto expected = ref_blake3_256_incremental(ptr, sz, slice_len);
+    const auto actual = sds::lossless::blake3_hash(ptr, sz);
+    EXPECT_EQ(actual, expected) << "size=" << sz;
   }
 }
 
@@ -1009,5 +1200,49 @@ TEST(LosslessGpuEncoder, AFailedLargeFrameDropsBothReferencesAndRestartsWithAKey
   ASSERT_TRUE(hybrid->encode_frame(f1.data(), stride, w, h, 4, 0, sds::lossless::hash_algo_e::crc32c, false, pkt, nullptr));
   ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
   EXPECT_TRUE(stats.hash_matched);
+}
+
+TEST(LosslessCodec, HybridAdaptiveMode) {
+  // Verify adaptive (-1) hybrid mode across keyframes, medium deltas (>=16 dirty tiles),
+  // full-screen deltas (> base threshold), and reset/resolution transitions.
+  const int w = 640;
+  const int h = 360;
+  const int stride = w * 4;
+  auto f0 = make_pattern_bgra(w, h, 3);
+  auto f_med = f0;
+  for (int y = 0; y < 128; ++y) {
+    std::uint8_t *row = f_med.data() + static_cast<std::size_t>(y) * stride;
+    for (int x = 0; x < 160; ++x) {
+      row[x * 4 + 0] ^= 0x5Au;
+      row[x * 4 + 1] ^= 0x3Cu;
+      row[x * 4 + 2] ^= 0x1Eu;
+    }
+  }
+  auto f_full = make_pattern_bgra(w, h, 99);
+
+  auto adaptive = sds::lossless::make_hybrid_encoder_backend(
+    sds::lossless::make_cpu_encoder_backend(2), -1);
+  sds::lossless::cpu_decoder_t dec(2);
+  std::vector<std::uint8_t> pkt;
+
+  const std::array<const std::vector<std::uint8_t> *, 9> seq {
+    &f0, &f_full, &f_med, &f_full, &f_med, &f_full, &f_med, &f_full, &f_med
+  };
+  for (std::size_t i = 0; i < seq.size(); ++i) {
+    ASSERT_TRUE(adaptive->encode_frame(
+      seq[i]->data(), stride, w, h, i + 1, (i + 1) * 16666,
+      sds::lossless::hash_algo_e::crc32c, i == 0, pkt, nullptr)) << "frame " << i;
+    sds::lossless::decode_stats_t dstats {};
+    ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats)) << "frame " << i;
+    EXPECT_TRUE(dstats.hash_verified);
+    EXPECT_TRUE(dstats.hash_matched) << "frame " << i;
+  }
+  adaptive->reset();
+  ASSERT_TRUE(adaptive->encode_frame(
+    f0.data(), stride, w, h, 20, 20 * 16666,
+    sds::lossless::hash_algo_e::blake3, true, pkt, nullptr));
+  sds::lossless::decode_stats_t dstats {};
+  ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
+  EXPECT_TRUE(dstats.hash_matched);
 }
 #endif

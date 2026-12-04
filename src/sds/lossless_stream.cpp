@@ -8,25 +8,11 @@
 #include "src/logging.h"
 
 #include <algorithm>
-#include <cstdlib>
+#include <chrono>
 #include <cstring>
 
 namespace sds::lossless {
   namespace {
-    int resolve_hybrid_cpu_threshold(int explicit_threshold) {
-      if (explicit_threshold >= 0) {
-        return explicit_threshold;
-      }
-      if (const char *env = std::getenv("SDS_LOSSLESS_HYBRID_MAX_CPU_TILES")) {
-        char *end = nullptr;
-        const long v = std::strtol(env, &end, 10);
-        if (end != env && v >= 0 && v <= 1000000L) {
-          return static_cast<int>(v);
-        }
-      }
-      return -1;
-    }
-
     class cpu_backend_adapter_t final: public encoder_backend_t {
     public:
       explicit cpu_backend_adapter_t(int thread_count = 0):
@@ -90,7 +76,7 @@ namespace sds::lossless {
         int cpu_max_dirty_tiles
       ):
           large_(std::move(large_backend)),
-          cpu_max_dirty_tiles_(resolve_hybrid_cpu_threshold(cpu_max_dirty_tiles)) {}
+          cpu_max_dirty_tiles_(cpu_max_dirty_tiles >= 0 ? cpu_max_dirty_tiles : -1) {}
 
       std::string name() const override {
         if (large_) {
@@ -109,6 +95,7 @@ namespace sds::lossless {
           large_->reset();
         }
         large_ref_valid_ = false;
+        reset_adaptive_stats();
       }
 
       bool load_reference(
@@ -136,17 +123,30 @@ namespace sds::lossless {
         std::vector<std::uint8_t> &out_packet,
         encode_stats_t *out_stats
       ) override {
+        if (width != last_width_ || height != last_height_) {
+          last_width_ = width;
+          last_height_ = height;
+          reset_adaptive_stats();
+        }
         if (!cpu_.analyze_frame(bgra, stride, width, height, force_keyframe, analysis_)) {
           return false;
         }
         const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
         const int tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
-        const int total_tiles = tiles_x * tiles_y;
-        const int threshold = (cpu_max_dirty_tiles_ >= 0) ? cpu_max_dirty_tiles_ : std::max(96, total_tiles / 6);
+        const int total_tiles = std::max(1, tiles_x * tiles_y);
+        const int base_threshold = std::max(96, total_tiles / 6);
+        int threshold = cpu_max_dirty_tiles_;
+        if (threshold < 0) {
+          if (adaptive_threshold_ < 0) {
+            adaptive_threshold_ = base_threshold;
+          }
+          threshold = adaptive_threshold_;
+        }
 
+        const int dirty_count = static_cast<int>(analysis_.dirty_tiles.size());
         const bool use_large =
           large_ &&
-          (analysis_.is_keyframe || static_cast<int>(analysis_.dirty_tiles.size()) > threshold);
+          (analysis_.is_keyframe || dirty_count > threshold);
 
         if (use_large) {
           bool can_run_large = true;
@@ -162,42 +162,98 @@ namespace sds::lossless {
             // The CPU reference must follow every frame the large backend encodes; if either
             // step fails, both references are dropped and the frame fails (the stream then
             // forces a keyframe), so the backends never encode against different references.
-            if (!large_->encode_frame(
-                  bgra,
-                  stride,
-                  width,
-                  height,
-                  frame_id,
-                  capture_ts_us,
-                  hash_algo,
-                  analysis_.is_keyframe,
-                  out_packet,
-                  out_stats
-                ) ||
-                !cpu_.commit_analyzed(bgra, stride, analysis_, hash_algo)) {
+            // Only the large backend's encode is timed for the adaptive cutoff.
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool large_ok = large_->encode_frame(
+              bgra,
+              stride,
+              width,
+              height,
+              frame_id,
+              capture_ts_us,
+              hash_algo,
+              analysis_.is_keyframe,
+              out_packet,
+              out_stats
+            );
+            const auto large_elapsed = std::chrono::steady_clock::now() - t0;
+            if (!large_ok || !cpu_.commit_analyzed(bgra, stride, analysis_, hash_algo)) {
               large_ref_valid_ = false;
               cpu_.reset();
               large_->reset();
               out_packet.clear();
               return false;
             }
+            if (cpu_max_dirty_tiles_ < 0 && !analysis_.is_keyframe && dirty_count > 0) {
+              const auto elapsed_us = std::chrono::duration<double, std::micro>(large_elapsed).count();
+              update_gpu_ema(elapsed_us, total_tiles);
+            }
             large_ref_valid_ = true;
             return true;
           }
         }
 
+        const auto t0 = std::chrono::steady_clock::now();
         const bool ok = cpu_.encode_analyzed(
           bgra, stride, analysis_, frame_id, capture_ts_us, hash_algo, out_packet, out_stats);
+        if (ok && cpu_max_dirty_tiles_ < 0 && !analysis_.is_keyframe && dirty_count >= 16) {
+          const auto elapsed_us = std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+          update_cpu_ema(elapsed_us / static_cast<double>(dirty_count), total_tiles);
+        }
         large_ref_valid_ = false;
         return ok;
       }
 
     private:
+      void reset_adaptive_stats() {
+        adaptive_threshold_ = -1;
+        cpu_us_per_tile_ema_ = 0.0;
+        gpu_delta_us_ema_ = 0.0;
+        cpu_samples_ = 0;
+        gpu_samples_ = 0;
+      }
+
+      void update_adaptive_threshold(int total_tiles) {
+        if (cpu_samples_ < 4 || gpu_samples_ < 2) {
+          return;
+        }
+        const double ratio = gpu_delta_us_ema_ / std::max(1.0, cpu_us_per_tile_ema_);
+        const int upper = std::max(64, total_tiles / 2);
+        adaptive_threshold_ = std::clamp(static_cast<int>(ratio), 32, upper);
+      }
+
+      void update_cpu_ema(double us_per_tile, int total_tiles) {
+        constexpr double kAlpha = 0.25;
+        cpu_us_per_tile_ema_ = (cpu_samples_ == 0)
+          ? us_per_tile
+          : (1.0 - kAlpha) * cpu_us_per_tile_ema_ + kAlpha * us_per_tile;
+        ++cpu_samples_;
+        update_adaptive_threshold(total_tiles);
+      }
+
+      void update_gpu_ema(double delta_us, int total_tiles) {
+        constexpr double kAlpha = 0.25;
+        gpu_delta_us_ema_ = (gpu_samples_ == 0)
+          ? delta_us
+          : (1.0 - kAlpha) * gpu_delta_us_ema_ + kAlpha * delta_us;
+        ++gpu_samples_;
+        update_adaptive_threshold(total_tiles);
+      }
+
       cpu_encoder_t cpu_;
       frame_analysis_t analysis_;
       std::unique_ptr<encoder_backend_t> large_;
       int cpu_max_dirty_tiles_ = -1;
       bool large_ref_valid_ = false;
+      int last_width_ = 0;
+      int last_height_ = 0;
+      int adaptive_threshold_ = -1;
+      double cpu_us_per_tile_ema_ = 0.0;
+      double gpu_delta_us_ema_ = 0.0;
+      int cpu_samples_ = 0;
+      int gpu_samples_ = 0;
     };
   }  // namespace
 
@@ -212,7 +268,10 @@ namespace sds::lossless {
     return std::make_unique<hybrid_encoder_backend_t>(std::move(large_backend), cpu_max_dirty_tiles);
   }
 
-  std::unique_ptr<encoder_backend_t> select_encoder_backend(std::string_view preference) {
+  std::unique_ptr<encoder_backend_t> select_encoder_backend(
+    std::string_view preference,
+    int hybrid_max_cpu_tiles
+  ) {
     std::unique_ptr<encoder_backend_t> chosen;
     if (preference == "cpu") {
       chosen = make_cpu_encoder_backend();
@@ -223,11 +282,12 @@ namespace sds::lossless {
         chosen = make_cpu_encoder_backend();
       }
     } else {
-      chosen = make_hybrid_encoder_backend(make_gpu_encoder_backend());
+      chosen = make_hybrid_encoder_backend(make_gpu_encoder_backend(), hybrid_max_cpu_tiles);
     }
     BOOST_LOG(info) << "SDLL lossless encoder backend selected: "
                     << (chosen ? chosen->name() : "none")
-                    << " (pref=" << preference << ")";
+                    << " (pref=" << preference
+                    << ", hybrid_cpu_cutoff=" << hybrid_max_cpu_tiles << ")";
     return chosen;
   }
 
@@ -292,19 +352,22 @@ namespace sds::lossless {
   void lossless_stream_t::configure_session(
     std::string client_cert,
     hash_algo_e hash_algo,
-    std::string encoder_pref
+    std::string encoder_pref,
+    int hybrid_max_cpu_tiles
   ) {
     session_epoch_.fetch_add(1, std::memory_order_acq_rel);
     const std::string normalized_pref = encoder_pref.empty() ? std::string {"auto"} : std::move(encoder_pref);
+    const int normalized_cutoff = hybrid_max_cpu_tiles >= 0 ? hybrid_max_cpu_tiles : -1;
     bool cert_changed = false;
     {
       std::lock_guard lock {config_mutex_};
       cert_changed = session_cert_ != client_cert;
       session_cert_ = std::move(client_cert);
-      if (encoder_ && encoder_pref_ == normalized_pref) {
+      if (encoder_ && encoder_pref_ == normalized_pref && hybrid_max_cpu_tiles_ == normalized_cutoff) {
         encoder_->reset();
       } else {
         encoder_pref_ = normalized_pref;
+        hybrid_max_cpu_tiles_ = normalized_cutoff;
         encoder_.reset();
       }
     }
@@ -796,7 +859,7 @@ namespace sds::lossless {
       {
         std::lock_guard lock {config_mutex_};
         if (!encoder_) {
-          encoder_ = select_encoder_backend(encoder_pref_);
+          encoder_ = select_encoder_backend(encoder_pref_, hybrid_max_cpu_tiles_);
         }
         local_enc.swap(encoder_);
       }

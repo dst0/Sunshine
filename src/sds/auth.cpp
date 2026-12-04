@@ -18,6 +18,7 @@ namespace sds {
      * @brief Which feature switch an operation depends on.
      */
     enum class feature_rule_e {
+      always,  ///< Endpoint has no optional feature switch; requires mTLS, paired client, active stream, and rate limit.
       any_feature,  ///< At least one of clipboard, files or mic.
       any_data_feature,  ///< At least one of clipboard or files (event stream).
       clipboard,  ///< Clipboard.
@@ -33,6 +34,7 @@ namespace sds {
     enum class limit_rule_e {
       none,  ///< No rate or concurrency limit.
       clipboard_rate,  ///< Clipboard token bucket.
+      metrics_rate,  ///< Self-process metrics polling token bucket.
       upload_concurrency,  ///< Open upload sessions.
     };
 
@@ -67,6 +69,8 @@ namespace sds {
       switch (op) {
         case op_e::capabilities:
           return {feature_rule_e::any_feature, std::nullopt, limit_rule_e::none, size_rule_e::small};
+        case op_e::metrics:
+          return {feature_rule_e::always, std::nullopt, limit_rule_e::metrics_rate, size_rule_e::small};
         case op_e::events:
           return {feature_rule_e::any_data_feature, std::nullopt, limit_rule_e::none, size_rule_e::small};
         case op_e::tile_refinement:
@@ -142,6 +146,8 @@ namespace sds {
         return context.feature_available && context.feature_available(feature);
       };
       switch (rule) {
+        case feature_rule_e::always:
+          return true;
         case feature_rule_e::any_feature:
           return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::mic);
         case feature_rule_e::any_data_feature:
@@ -327,6 +333,16 @@ namespace sds {
       }
       if (const auto wait = context.clipboard_rate->acquire(client->cert, rate_limiter_t::clock::now()); wait) {
         auto result = fail(429, "rate_limited", "too many clipboard requests");
+        result.retry_after = *wait;
+        result.client = std::move(*client);
+        return result;
+      }
+    } else if (charge_limits && rule.limit == limit_rule_e::metrics_rate) {
+      if (!context.metrics_rate) {
+        return fail(500, "internal", "rate limiter unavailable");
+      }
+      if (const auto wait = context.metrics_rate->acquire(client->cert, rate_limiter_t::clock::now()); wait) {
+        auto result = fail(429, "rate_limited", "too many metrics requests");
         result.retry_after = *wait;
         result.client = std::move(*client);
         return result;

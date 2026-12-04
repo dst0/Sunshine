@@ -96,7 +96,8 @@ namespace sds::lossless {
     void configure_session(
       std::string client_cert,
       hash_algo_e hash_algo,
-      std::string encoder_pref
+      std::string encoder_pref,
+      int hybrid_max_cpu_tiles = -1
     );
 
     void set_active(bool active);
@@ -266,6 +267,7 @@ namespace sds::lossless {
     mutable std::mutex config_mutex_;
     std::string session_cert_;
     std::string encoder_pref_ {"auto"};
+    int hybrid_max_cpu_tiles_ = -1;
     std::unique_ptr<encoder_backend_t> encoder_;
 
     // Pre-encode latest-frame-wins staging slot & end-to-end ACK pacing

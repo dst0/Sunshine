@@ -23,6 +23,7 @@
 #include "clipboard.h"
 #include "events.h"
 #include "file_clipboard.h"
+#include "metrics.h"
 #include "mic.h"
 #include "sds.h"
 #include "src/config.h"
@@ -518,6 +519,7 @@ namespace sds {
           options_(std::move(options)),
           deps_(std::move(deps)),
           clipboard_rate_(options_.clipboard_rate),
+          metrics_rate_(options_.metrics_rate),
           events_(options_.event_queue_max) {
         if (!deps_.stream_active) {
           deps_.stream_active = rtsp_stream::has_running_session;
@@ -618,6 +620,7 @@ namespace sds {
           return deps_.stream_active(cert);
         };
         auth_.clipboard_rate = &clipboard_rate_;
+        auth_.metrics_rate = &metrics_rate_;
         auth_.open_uploads = [this](std::string_view cert) {
           return files_->open_uploads(cert) + open_drops(cert);
         };
@@ -776,6 +779,9 @@ namespace sds {
         switch (op) {
           case op_e::capabilities:
             respond(capabilities(client));
+            return;
+          case op_e::metrics:
+            get_metrics(client, authority, std::move(respond));
             return;
           case op_e::events:
             poll_events(client, request, std::move(respond));
@@ -1142,6 +1148,37 @@ namespace sds {
       }
 
       /**
+       * @brief `GET /sds/v1/metrics`.
+       *
+       * @param client Caller.
+       * @param authority Authority captured before initial authorization.
+       * @param respond Completion callback.
+       */
+      void get_metrics(const client_t &client, const authority_t &authority, reply_fn respond) {
+        const auto reservation = reserve_work(client.cert, 0);
+        if (!reservation) {
+          admission_rejected(respond);
+          return;
+        }
+        if (!io_->post([this, cert = client.cert, authority, reservation, respond]() {
+              if (auto failure = deferred_failure(cert, op_e::metrics, authority)) {
+                respond(std::move(*failure));
+                return;
+              }
+              const auto sample = metrics_sampler_.sample();
+              nlohmann::json body {
+                {"cpu_percent", sample.cpu_percent ? nlohmann::json(*sample.cpu_percent) : nlohmann::json(nullptr)},
+                {"gpu_percent", sample.gpu_percent ? nlohmann::json(*sample.gpu_percent) : nlohmann::json(nullptr)},
+                {"ram_bytes", sample.ram_bytes ? nlohmann::json(*sample.ram_bytes) : nlohmann::json(nullptr)},
+                {"vram_bytes", sample.vram_bytes ? nlohmann::json(*sample.vram_bytes) : nlohmann::json(nullptr)},
+              };
+              respond(reply_t::success(200, std::move(body)));
+            })) {
+          respond(unavailable());
+        }
+      }
+
+      /**
        * @brief `GET /sds/v1/events`.
        *
        * @param client Caller.
@@ -1227,7 +1264,8 @@ namespace sds {
         lossless_stream_->configure_session(
           client.cert,
           static_cast<lossless::hash_algo_e>(hash_algo),
-          std::move(encoder_pref)
+          std::move(encoder_pref),
+          options_.lossless_hybrid_max_cpu_tiles
         );
         lossless_stream_->set_active(true);
         if (!lossless_stream_->accept_http_upgrade(client.cert, request.upgrade_raw)) {
@@ -1713,6 +1751,7 @@ namespace sds {
         }
         refresh_lossless_active();
         clipboard_rate_.forget(cert);
+        metrics_rate_.forget(cert);
         clipboard_->forget_client(cert);
         refresh_clipboard_watching();
         BOOST_LOG(debug) << "sds: cleared state of a client whose stream ended"sv;
@@ -2733,6 +2772,8 @@ namespace sds {
       file_clipboard::staging_budget_t staging_ {staging_global_max(options_.files.file_max), options_.files.file_max};  ///< Declared bytes of open drops and client offers (S11).
       dependencies_t deps_;  ///< Collaborators.
       rate_limiter_t clipboard_rate_;  ///< Clipboard token buckets.
+      rate_limiter_t metrics_rate_;  ///< Self-process metrics polling token buckets.
+      process_metrics_sampler_t metrics_sampler_;  ///< Cached Sunshine self-process sampler.
       event_hub_t events_;  ///< Event queues and parked polls.
       std::unique_ptr<clipboard::core_t> clipboard_;  ///< Clipboard core (control worker).
       clipboard::backend_t *file_clipboard_backend_ = nullptr;  ///< Owned by clipboard_.
@@ -2916,6 +2957,7 @@ namespace sds {
     options.mic_passthrough = config::sds.mic_passthrough;
     options.lossless_video = config::sds.lossless_video;
     options.lossless_encoder = config::sds.lossless_encoder;
+    options.lossless_hybrid_max_cpu_tiles = config::sds.lossless_hybrid_max_cpu_tiles;
     options.clipboard_text_max = config::sds.clipboard_text_max;
     options.clipboard_image_max = config::sds.clipboard_image_max;
     options.clipboard_rate = config::sds.clipboard_rate;

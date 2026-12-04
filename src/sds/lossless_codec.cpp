@@ -8,8 +8,70 @@
 #include <algorithm>
 #include <cstring>
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+  #include <arm_neon.h>
+  #define SDS_HAVE_NEON 1
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  #include <cpuid.h>
+  #include <immintrin.h>
+  #define SDS_HAVE_X86_AVX2 1
+  #define SDS_HAVE_X86_AVX512 1
+#endif
+
 namespace sds::lossless {
   namespace {
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("xsave"), noinline))
+    std::uint64_t read_xcr0_xsave() {
+      return static_cast<std::uint64_t>(_xgetbv(0));
+    }
+
+    bool cpu_has_avx2() {
+      static const bool supported = []() {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) {
+          return false;
+        }
+        if ((read_xcr0_xsave() & 0x6u) != 0x6u) {
+          return false;
+        }
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        return (ebx & (1u << 5)) != 0;
+      }();
+      return supported;
+    }
+
+#ifdef SDS_HAVE_X86_AVX512
+    bool cpu_has_avx512() {
+      static const bool supported = []() {
+        if (__get_cpuid_max(0, nullptr) < 7) {
+          return false;
+        }
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) {
+          return false;
+        }
+        if ((read_xcr0_xsave() & 0xE6u) != 0xE6u) {
+          return false;
+        }
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+          return false;
+        }
+        constexpr unsigned int kAvx512Mask = (1u << 16) | (1u << 30) | (1u << 31);  // AVX512F + BW + VL
+        return (ebx & kAvx512Mask) == kAvx512Mask;
+      }();
+      return supported;
+    }
+#endif
+#endif
     inline std::uint16_t read_u16_le(const std::uint8_t *p) {
       return static_cast<std::uint16_t>(p[0]) |
              (static_cast<std::uint16_t>(p[1]) << 8);
@@ -167,6 +229,251 @@ namespace sds::lossless {
       std::size_t bit_pos_ = 0;
     };
 
+    /**
+     * @brief Scalar Rice row zero-check and optimal k (0..7) bit-cost search.
+     */
+    bool measure_rice_row_scalar(const std::uint16_t *row, int tile_w, int raw_bits, int &out_best_k) {
+      bool all_zero = true;
+      for (int x = 0; x < tile_w; ++x) {
+        if (row[x] != 0) {
+          all_zero = false;
+          break;
+        }
+      }
+      if (all_zero) {
+        return true;
+      }
+
+      int best_k = 0;
+      int best_bits = 1 << 29;
+      for (int k = 0; k < 8; ++k) {
+        int bits = 4;  // 1 flag bit + 3 k bits
+        for (int x = 0; x < tile_w; ++x) {
+          const std::uint32_t q = row[x] >> k;
+          if (q < static_cast<std::uint32_t>(RICE_ESCAPE_Q)) {
+            bits += static_cast<int>(q) + 1 + k;
+          } else {
+            bits += RICE_ESCAPE_Q + raw_bits;
+          }
+        }
+        if (bits < best_bits) {
+          best_bits = bits;
+          best_k = k;
+        }
+      }
+      out_best_k = best_k;
+      return false;
+    }
+
+#ifdef SDS_HAVE_NEON
+    template <int K>
+    inline int measure_rice_k_neon(
+      uint16x8_t v0,
+      uint16x8_t v1,
+      uint16x8_t v2,
+      uint16x8_t v3,
+      uint16x8_t v_esc_q,
+      uint16x8_t v_esc_cost
+    ) {
+      const uint16x8_t v_add_k = vdupq_n_u16(static_cast<std::uint16_t>(1 + K));
+      uint16x8_t q0, q1, q2, q3;
+      if constexpr (K == 0) {
+        q0 = v0;
+        q1 = v1;
+        q2 = v2;
+        q3 = v3;
+      } else {
+        q0 = vshrq_n_u16(v0, K);
+        q1 = vshrq_n_u16(v1, K);
+        q2 = vshrq_n_u16(v2, K);
+        q3 = vshrq_n_u16(v3, K);
+      }
+      const uint16x8_t c0 = vbslq_u16(vcltq_u16(q0, v_esc_q), vaddq_u16(q0, v_add_k), v_esc_cost);
+      const uint16x8_t c1 = vbslq_u16(vcltq_u16(q1, v_esc_q), vaddq_u16(q1, v_add_k), v_esc_cost);
+      const uint16x8_t c2 = vbslq_u16(vcltq_u16(q2, v_esc_q), vaddq_u16(q2, v_add_k), v_esc_cost);
+      const uint16x8_t c3 = vbslq_u16(vcltq_u16(q3, v_esc_q), vaddq_u16(q3, v_add_k), v_esc_cost);
+      const uint16x8_t sum = vaddq_u16(vaddq_u16(c0, c1), vaddq_u16(c2, c3));
+      return 4 + static_cast<int>(vaddvq_u16(sum));
+    }
+
+    /**
+     * @brief NEON-accelerated Rice row zero-check and k (0..7) bit-cost search.
+     */
+    bool measure_rice_row_neon(const std::uint16_t *row, int tile_w, int raw_bits, int &out_best_k) {
+      if (tile_w != TILE_SIZE) {
+        return measure_rice_row_scalar(row, tile_w, raw_bits, out_best_k);
+      }
+      const uint16x8_t v0 = vld1q_u16(row + 0);
+      const uint16x8_t v1 = vld1q_u16(row + 8);
+      const uint16x8_t v2 = vld1q_u16(row + 16);
+      const uint16x8_t v3 = vld1q_u16(row + 24);
+      const uint16x8_t any = vorrq_u16(vorrq_u16(v0, v1), vorrq_u16(v2, v3));
+      if (vmaxvq_u16(any) == 0) {
+        return true;
+      }
+
+      const uint16x8_t v_esc_q = vdupq_n_u16(static_cast<std::uint16_t>(RICE_ESCAPE_Q));
+      const uint16x8_t v_esc_cost = vdupq_n_u16(static_cast<std::uint16_t>(RICE_ESCAPE_Q + raw_bits));
+      const int costs[8] {
+        measure_rice_k_neon<0>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<1>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<2>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<3>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<4>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<5>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<6>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+        measure_rice_k_neon<7>(v0, v1, v2, v3, v_esc_q, v_esc_cost),
+      };
+      int best_k = 0;
+      int best_bits = costs[0];
+      for (int k = 1; k < 8; ++k) {
+        if (costs[k] < best_bits) {
+          best_bits = costs[k];
+          best_k = k;
+        }
+      }
+      out_best_k = best_k;
+      return false;
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    template <int K>
+    __attribute__((target("avx2")))
+    inline int measure_rice_k_avx2(
+      __m256i v0,
+      __m256i v1,
+      __m256i v_esc_m1,
+      __m256i v_esc_cost,
+      __m256i v_ones
+    ) {
+      const __m256i v_add_k = _mm256_set1_epi16(static_cast<short>(1 + K));
+      __m256i q0, q1;
+      if constexpr (K == 0) {
+        q0 = v0;
+        q1 = v1;
+      } else {
+        q0 = _mm256_srli_epi16(v0, K);
+        q1 = _mm256_srli_epi16(v1, K);
+      }
+      const __m256i r0 = _mm256_cmpeq_epi16(_mm256_min_epu16(q0, v_esc_m1), q0);
+      const __m256i r1 = _mm256_cmpeq_epi16(_mm256_min_epu16(q1, v_esc_m1), q1);
+      const __m256i c0 = _mm256_blendv_epi8(v_esc_cost, _mm256_add_epi16(q0, v_add_k), r0);
+      const __m256i c1 = _mm256_blendv_epi8(v_esc_cost, _mm256_add_epi16(q1, v_add_k), r1);
+      const __m256i sum16 = _mm256_add_epi16(c0, c1);
+      const __m256i sum32 = _mm256_madd_epi16(sum16, v_ones);
+      const __m128i lo = _mm256_castsi256_si128(sum32);
+      const __m128i hi = _mm256_extracti128_si256(sum32, 1);
+      __m128i s = _mm_add_epi32(lo, hi);
+      s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+      s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+      return 4 + _mm_cvtsi128_si32(s);
+    }
+
+    /**
+     * @brief AVX2-accelerated Rice row zero-check and k (0..7) bit-cost search.
+     */
+    __attribute__((target("avx2")))
+    bool measure_rice_row_avx2(const std::uint16_t *row, int tile_w, int raw_bits, int &out_best_k) {
+      if (tile_w != TILE_SIZE) {
+        return measure_rice_row_scalar(row, tile_w, raw_bits, out_best_k);
+      }
+      const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + 0));
+      const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + 16));
+      const __m256i any = _mm256_or_si256(v0, v1);
+      if (_mm256_testz_si256(any, any) != 0) {
+        return true;
+      }
+
+      const __m256i v_esc_m1 = _mm256_set1_epi16(static_cast<short>(RICE_ESCAPE_Q - 1));
+      const __m256i v_esc_cost = _mm256_set1_epi16(static_cast<short>(RICE_ESCAPE_Q + raw_bits));
+      const __m256i v_ones = _mm256_set1_epi16(1);
+      const int costs[8] {
+        measure_rice_k_avx2<0>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<1>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<2>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<3>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<4>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<5>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<6>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx2<7>(v0, v1, v_esc_m1, v_esc_cost, v_ones),
+      };
+      int best_k = 0;
+      int best_bits = costs[0];
+      for (int k = 1; k < 8; ++k) {
+        if (costs[k] < best_bits) {
+          best_bits = costs[k];
+          best_k = k;
+        }
+      }
+      out_best_k = best_k;
+      return false;
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX512
+    template <int K>
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    inline int measure_rice_k_avx512(
+      __m512i v,
+      __m512i v_esc_m1,
+      __m512i v_esc_cost,
+      __m512i v_ones
+    ) {
+      const __m512i q = (K == 0) ? v : _mm512_srli_epi16(v, K);
+      const __mmask32 is_esc = _mm512_cmpgt_epi16_mask(q, v_esc_m1);
+      const __m512i v_kp1 = _mm512_set1_epi16(static_cast<short>(K + 1));
+      const __m512i cost16 = _mm512_mask_add_epi16(v_esc_cost, static_cast<__mmask32>(~is_esc), q, v_kp1);
+      const __m512i psum = _mm512_madd_epi16(cost16, v_ones);
+      const __m256i sum256 = _mm256_add_epi32(
+        _mm512_castsi512_si256(psum),
+        _mm512_extracti64x4_epi64(psum, 1)
+      );
+      __m128i s = _mm_add_epi32(_mm256_castsi256_si128(sum256), _mm256_extracti128_si256(sum256, 1));
+      s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+      s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+      return 4 + _mm_cvtsi128_si32(s);
+    }
+
+    /**
+     * @brief AVX-512-accelerated Rice row zero-check and k (0..7) bit-cost search.
+     */
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool measure_rice_row_avx512(const std::uint16_t *row, int tile_w, int raw_bits, int &out_best_k) {
+      if (tile_w != TILE_SIZE) {
+        return measure_rice_row_scalar(row, tile_w, raw_bits, out_best_k);
+      }
+      const __m512i v = _mm512_loadu_si512(row);
+      if (_mm512_cmpneq_epi16_mask(v, _mm512_setzero_si512()) == 0u) {
+        return true;
+      }
+
+      const __m512i v_esc_m1 = _mm512_set1_epi16(static_cast<short>(RICE_ESCAPE_Q - 1));
+      const __m512i v_esc_cost = _mm512_set1_epi16(static_cast<short>(RICE_ESCAPE_Q + raw_bits));
+      const __m512i v_ones = _mm512_set1_epi16(1);
+      const int costs[8] {
+        measure_rice_k_avx512<0>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<1>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<2>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<3>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<4>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<5>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<6>(v, v_esc_m1, v_esc_cost, v_ones),
+        measure_rice_k_avx512<7>(v, v_esc_m1, v_esc_cost, v_ones),
+      };
+      int best_k = 0;
+      int best_bits = costs[0];
+      for (int k = 1; k < 8; ++k) {
+        if (costs[k] < best_bits) {
+          best_bits = costs[k];
+          best_k = k;
+        }
+      }
+      out_best_k = best_k;
+      return false;
+    }
+#endif
+
     void encode_rice_channel(
       const std::uint16_t *symbols,
       int tile_w,
@@ -176,53 +483,48 @@ namespace sds::lossless {
     ) {
       out.clear();
       bit_writer_t bw(out);
+#ifdef SDS_HAVE_X86_AVX512
+      const bool use_avx512 = cpu_has_avx512();
+#endif
+#ifdef SDS_HAVE_X86_AVX2
+      const bool use_avx2 = cpu_has_avx2();
+#endif
       for (int y = 0; y < tile_h; ++y) {
         const std::uint16_t *row = symbols + y * tile_w;
-        bool all_zero = true;
-        for (int x = 0; x < tile_w; ++x) {
-          if (row[x] != 0) {
-            all_zero = false;
-            break;
-          }
-        }
+        int best_k = 0;
+#ifdef SDS_HAVE_NEON
+        const bool all_zero = measure_rice_row_neon(row, tile_w, raw_bits, best_k);
+#else
+#if defined(SDS_HAVE_X86_AVX512) && defined(SDS_HAVE_X86_AVX2)
+        const bool all_zero = use_avx512
+          ? measure_rice_row_avx512(row, tile_w, raw_bits, best_k)
+          : (use_avx2
+              ? measure_rice_row_avx2(row, tile_w, raw_bits, best_k)
+              : measure_rice_row_scalar(row, tile_w, raw_bits, best_k));
+#elif defined(SDS_HAVE_X86_AVX2)
+        const bool all_zero = use_avx2
+          ? measure_rice_row_avx2(row, tile_w, raw_bits, best_k)
+          : measure_rice_row_scalar(row, tile_w, raw_bits, best_k);
+#else
+        const bool all_zero = measure_rice_row_scalar(row, tile_w, raw_bits, best_k);
+#endif
+#endif
         if (all_zero) {
           bw.write_bit(0);
           continue;
         }
 
-        int best_k = 0;
-        int best_bits = 1 << 29;
-        for (int k = 0; k < 8; ++k) {
-          int bits = 4;  // 1 flag bit + 3 k bits
-          for (int x = 0; x < tile_w; ++x) {
-            const std::uint32_t q = row[x] >> k;
-            if (q < static_cast<std::uint32_t>(RICE_ESCAPE_Q)) {
-              bits += static_cast<int>(q) + 1 + k;
-            } else {
-              bits += RICE_ESCAPE_Q + raw_bits;
-            }
-          }
-          if (bits < best_bits) {
-            best_bits = bits;
-            best_k = k;
-          }
-        }
-
         bw.write_bit(1);
         bw.write_bits(static_cast<std::uint32_t>(best_k), 3);
         const std::uint32_t rem_mask = (1u << best_k) - 1u;
+        const std::uint32_t stop_bit = 1u << best_k;
         for (int x = 0; x < tile_w; ++x) {
           const std::uint32_t u = row[x];
           const std::uint32_t q = u >> best_k;
           if (q < static_cast<std::uint32_t>(RICE_ESCAPE_Q)) {
-            bw.write_zeros(static_cast<int>(q));
-            bw.write_bit(1);
-            if (best_k > 0) {
-              bw.write_bits(u & rem_mask, best_k);
-            }
+            bw.write_bits(stop_bit | (u & rem_mask), static_cast<int>(q) + 1 + best_k);
           } else {
-            bw.write_zeros(RICE_ESCAPE_Q);
-            bw.write_bits(u, raw_bits);
+            bw.write_bits(u, RICE_ESCAPE_Q + raw_bits);
           }
         }
       }
@@ -282,6 +584,117 @@ namespace sds::lossless {
       return true;
     }
 
+    inline bool rows_equal_rgb24_scalar(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
+      for (int x = 0; x < width; ++x) {
+        if (((read_u32_le(row_a + static_cast<std::size_t>(x) * 4u) ^
+              read_u32_le(row_b + static_cast<std::size_t>(x) * 4u)) &
+             0x00FFFFFFu) != 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+#ifdef SDS_HAVE_NEON
+    bool rows_equal_rgb24_neon(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
+      const uint32x4_t mask = vdupq_n_u32(0x00FFFFFFu);
+      int x = 0;
+      for (; x + 4 <= width; x += 4) {
+        const uint32x4_t va = vandq_u32(
+          vreinterpretq_u32_u8(vld1q_u8(row_a + static_cast<std::size_t>(x) * 4u)),
+          mask
+        );
+        const uint32x4_t vb = vandq_u32(
+          vreinterpretq_u32_u8(vld1q_u8(row_b + static_cast<std::size_t>(x) * 4u)),
+          mask
+        );
+        const uint32x4_t eq = vceqq_u32(va, vb);
+        if (vminvq_u32(eq) != 0xFFFFFFFFu) {
+          return false;
+        }
+      }
+      return rows_equal_rgb24_scalar(
+        row_a + static_cast<std::size_t>(x) * 4u,
+        row_b + static_cast<std::size_t>(x) * 4u,
+        width - x
+      );
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("avx2")))
+    bool rows_equal_rgb24_avx2(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
+      const __m256i mask = _mm256_set1_epi32(0x00FFFFFF);
+      int x = 0;
+      for (; x + 8 <= width; x += 8) {
+        const __m256i va = _mm256_and_si256(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row_a + static_cast<std::size_t>(x) * 4u)),
+          mask
+        );
+        const __m256i vb = _mm256_and_si256(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row_b + static_cast<std::size_t>(x) * 4u)),
+          mask
+        );
+        const __m256i eq = _mm256_cmpeq_epi32(va, vb);
+        if (_mm256_movemask_epi8(eq) != -1) {
+          return false;
+        }
+      }
+      return rows_equal_rgb24_scalar(
+        row_a + static_cast<std::size_t>(x) * 4u,
+        row_b + static_cast<std::size_t>(x) * 4u,
+        width - x
+      );
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool rows_equal_rgb24_avx512(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
+      const __m512i mask = _mm512_set1_epi32(0x00FFFFFF);
+      int x = 0;
+      for (; x + 16 <= width; x += 16) {
+        const __m512i va = _mm512_and_si512(
+          _mm512_loadu_si512(row_a + static_cast<std::size_t>(x) * 4u),
+          mask
+        );
+        const __m512i vb = _mm512_and_si512(
+          _mm512_loadu_si512(row_b + static_cast<std::size_t>(x) * 4u),
+          mask
+        );
+        if (_mm512_cmpneq_epi32_mask(va, vb) != 0) {
+          return false;
+        }
+      }
+      return rows_equal_rgb24_scalar(
+        row_a + static_cast<std::size_t>(x) * 4u,
+        row_b + static_cast<std::size_t>(x) * 4u,
+        width - x
+      );
+    }
+#endif
+
+    /**
+     * @brief Compare two BGRA pixel rows ignoring the alpha channel.
+     */
+    bool rows_equal_rgb24(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
+#ifdef SDS_HAVE_NEON
+      return rows_equal_rgb24_neon(row_a, row_b, width);
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        return rows_equal_rgb24_avx512(row_a, row_b, width);
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
+      if (cpu_has_avx2()) {
+        return rows_equal_rgb24_avx2(row_a, row_b, width);
+      }
+#endif
+      return rows_equal_rgb24_scalar(row_a, row_b, width);
+#endif
+    }
+
     bool tiles_equal_rgb24(
       const std::uint8_t *a_bgra,
       int a_stride,
@@ -292,19 +705,123 @@ namespace sds::lossless {
       int tile_w,
       int tile_h
     ) {
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+#ifdef SDS_HAVE_X86_AVX512
+      const bool use_avx512 = cpu_has_avx512();
+#endif
+#ifdef SDS_HAVE_X86_AVX2
+      const bool use_avx2 = cpu_has_avx2();
+#endif
       for (int y = 0; y < tile_h; ++y) {
-        const std::uint8_t *pa = a_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(a_stride) + static_cast<std::size_t>(tile_x) * 4u;
-        const std::uint8_t *pb = b_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(b_stride) + static_cast<std::size_t>(tile_x) * 4u;
-        for (int x = 0; x < tile_w; ++x) {
-          if (((read_u32_le(pa + x * 4) ^ read_u32_le(pb + x * 4)) & 0x00FFFFFFu) != 0) {
-            return false;
-          }
+        const std::uint8_t *pa = a_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(a_stride) + x_off;
+        const std::uint8_t *pb = b_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(b_stride) + x_off;
+#ifdef SDS_HAVE_NEON
+        if (!rows_equal_rgb24_neon(pa, pb, tile_w)) {
+          return false;
         }
+#else
+#if defined(SDS_HAVE_X86_AVX512) && defined(SDS_HAVE_X86_AVX2)
+        const bool eq = use_avx512
+          ? rows_equal_rgb24_avx512(pa, pb, tile_w)
+          : (use_avx2 ? rows_equal_rgb24_avx2(pa, pb, tile_w) : rows_equal_rgb24_scalar(pa, pb, tile_w));
+#elif defined(SDS_HAVE_X86_AVX2)
+        const bool eq = use_avx2
+          ? rows_equal_rgb24_avx2(pa, pb, tile_w)
+          : rows_equal_rgb24_scalar(pa, pb, tile_w);
+#else
+        const bool eq = rows_equal_rgb24_scalar(pa, pb, tile_w);
+#endif
+        if (!eq) {
+          return false;
+        }
+#endif
       }
       return true;
     }
 
-    std::uint64_t hash_bgra_row_rgb24(const std::uint8_t *row, int width) {
+    inline std::uint64_t hash_bgra_row_rgb24_tail(
+      std::uint64_t h,
+      const std::uint8_t *row,
+      int start_x,
+      int width
+    ) {
+      for (int x = start_x; x < width; ++x) {
+        const std::uint32_t px = read_u32_le(row + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu;
+        h ^= px;
+        h *= 1099511628211ULL;
+      }
+      h ^= h >> 33;
+      h *= 0xff51afd7ed558ccdULL;
+      h ^= h >> 33;
+      return h;
+    }
+
+#ifdef SDS_HAVE_NEON
+    std::uint64_t hash_bgra_row_rgb24_neon(const std::uint8_t *row, int width) {
+      const uint32x4_t mask = vdupq_n_u32(0x00FFFFFFu);
+      const uint32x4_t mul0 = vdupq_n_u32(0x9E3779B1u);
+      const uint32x4_t mul1 = vdupq_n_u32(0x85EBCA77u);
+      const std::uint32_t iv0[4] {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au};
+      const std::uint32_t iv1[4] {0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
+      uint32x4_t acc0 = vld1q_u32(iv0);
+      uint32x4_t acc1 = vld1q_u32(iv1);
+
+      int x = 0;
+      for (; x + 8 <= width; x += 8) {
+        const uint32x4_t p0 = vandq_u32(
+          vreinterpretq_u32_u8(vld1q_u8(row + static_cast<std::size_t>(x) * 4u)),
+          mask
+        );
+        const uint32x4_t p1 = vandq_u32(
+          vreinterpretq_u32_u8(vld1q_u8(row + static_cast<std::size_t>(x + 4) * 4u)),
+          mask
+        );
+        acc0 = vmulq_u32(veorq_u32(acc0, p0), mul0);
+        acc1 = vmulq_u32(veorq_u32(acc1, p1), mul1);
+      }
+
+      const uint64x2_t a0 = vreinterpretq_u64_u32(acc0);
+      const uint64x2_t a1 = vreinterpretq_u64_u32(acc1);
+      const std::uint64_t h = vgetq_lane_u64(a0, 0) ^
+                              (vgetq_lane_u64(a0, 1) * 0xbf58476d1ce4e5b9ULL) ^
+                              (vgetq_lane_u64(a1, 0) * 0x94d049bb133111ebULL) ^
+                              (vgetq_lane_u64(a1, 1) * 0xff51afd7ed558ccdULL);
+      return hash_bgra_row_rgb24_tail(h, row, x, width);
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("avx2")))
+    std::uint64_t hash_bgra_row_rgb24_avx2(const std::uint8_t *row, int width) {
+      const __m256i mask = _mm256_set1_epi32(0x00FFFFFF);
+      const __m256i mul = _mm256_set1_epi32(static_cast<int>(0x9E3779B1u));
+      __m256i acc = _mm256_set_epi32(
+        static_cast<int>(0x5BE0CD19u), static_cast<int>(0x1F83D9ABu),
+        static_cast<int>(0x9B05688Cu), static_cast<int>(0x510E527Fu),
+        static_cast<int>(0xA54FF53Au), static_cast<int>(0x3C6EF372u),
+        static_cast<int>(0xBB67AE85u), static_cast<int>(0x6A09E667u)
+      );
+
+      int x = 0;
+      for (; x + 8 <= width; x += 8) {
+        const __m256i p = _mm256_and_si256(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + static_cast<std::size_t>(x) * 4u)),
+          mask
+        );
+        acc = _mm256_mullo_epi32(_mm256_xor_si256(acc, p), mul);
+      }
+
+      alignas(32) std::uint64_t lanes[4];
+      _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), acc);
+      const std::uint64_t h = lanes[0] ^
+                              (lanes[1] * 0xbf58476d1ce4e5b9ULL) ^
+                              (lanes[2] * 0x94d049bb133111ebULL) ^
+                              (lanes[3] * 0xff51afd7ed558ccdULL);
+      return hash_bgra_row_rgb24_tail(h, row, x, width);
+    }
+#endif
+
+    [[maybe_unused]] std::uint64_t hash_bgra_row_rgb24_scalar(const std::uint8_t *row, int width) {
       std::uint64_t h0 = 14695981039346656037ULL;
       std::uint64_t h1 = 14695981039346656037ULL ^ 0x9e3779b97f4a7c15ULL;
       std::uint64_t h2 = 14695981039346656037ULL ^ 0xc2b2ae3d27d4eb4fULL;
@@ -317,25 +834,25 @@ namespace sds::lossless {
         h2 = (h2 ^ (read_u32_le(p + 8) & 0x00FFFFFFu)) * 1099511628211ULL;
         h3 = (h3 ^ (read_u32_le(p + 12) & 0x00FFFFFFu)) * 1099511628211ULL;
       }
-      std::uint64_t h = h0 ^ (h1 * 0xbf58476d1ce4e5b9ULL) ^ (h2 * 0x94d049bb133111ebULL) ^ (h3 * 0xff51afd7ed558ccdULL);
-      for (; x < width; ++x) {
-        const std::uint32_t px = read_u32_le(row + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu;
-        h ^= px;
-        h *= 1099511628211ULL;
+      const std::uint64_t h = h0 ^ (h1 * 0xbf58476d1ce4e5b9ULL) ^ (h2 * 0x94d049bb133111ebULL) ^ (h3 * 0xff51afd7ed558ccdULL);
+      return hash_bgra_row_rgb24_tail(h, row, x, width);
+    }
+
+    std::uint64_t hash_bgra_row_rgb24(const std::uint8_t *row, int width) {
+#ifdef SDS_HAVE_NEON
+      return hash_bgra_row_rgb24_neon(row, width);
+#elif defined(SDS_HAVE_X86_AVX2)
+      if (cpu_has_avx2()) {
+        return hash_bgra_row_rgb24_avx2(row, width);
       }
-      h ^= h >> 33;
-      h *= 0xff51afd7ed558ccdULL;
-      h ^= h >> 33;
-      return h;
+      return hash_bgra_row_rgb24_scalar(row, width);
+#else
+      return hash_bgra_row_rgb24_scalar(row, width);
+#endif
     }
 
     bool rows_exact_equal_rgb24(const std::uint8_t *row_a, const std::uint8_t *row_b, int width) {
-      for (int x = 0; x < width; ++x) {
-        if (((read_u32_le(row_a + x * 4) ^ read_u32_le(row_b + x * 4)) & 0x00FFFFFFu) != 0) {
-          return false;
-        }
-      }
-      return true;
+      return rows_equal_rgb24(row_a, row_b, width);
     }
   }  // namespace
 
@@ -868,6 +1385,638 @@ namespace sds::lossless {
       std::vector<std::uint8_t> s_co;
       std::vector<std::uint8_t> s_cg;
     };
+
+    [[maybe_unused]] inline bool is_tile_solid_rgb24_scalar(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::uint32_t ref_bgr
+    ) {
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        for (int x = 0; x < tile_w; ++x) {
+          if ((read_u32_le(src + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu) != ref_bgr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+#ifdef SDS_HAVE_NEON
+    bool is_tile_solid_rgb24_neon(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::uint32_t ref_bgr
+    ) {
+      const uint32x4_t mask = vdupq_n_u32(0x00FFFFFFu);
+      const uint32x4_t ref = vdupq_n_u32(ref_bgr);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        int x = 0;
+        for (; x + 4 <= tile_w; x += 4) {
+          const uint32x4_t v = vandq_u32(
+            vreinterpretq_u32_u8(vld1q_u8(src + static_cast<std::size_t>(x) * 4u)),
+            mask
+          );
+          if (vminvq_u32(vceqq_u32(v, ref)) != 0xFFFFFFFFu) {
+            return false;
+          }
+        }
+        for (; x < tile_w; ++x) {
+          if ((read_u32_le(src + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu) != ref_bgr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("avx2")))
+    bool is_tile_solid_rgb24_avx2(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::uint32_t ref_bgr
+    ) {
+      const __m256i mask = _mm256_set1_epi32(0x00FFFFFF);
+      const __m256i ref = _mm256_set1_epi32(static_cast<int>(ref_bgr));
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        int x = 0;
+        for (; x + 8 <= tile_w; x += 8) {
+          const __m256i v = _mm256_and_si256(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + static_cast<std::size_t>(x) * 4u)),
+            mask
+          );
+          if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(v, ref)) != -1) {
+            return false;
+          }
+        }
+        for (; x < tile_w; ++x) {
+          if ((read_u32_le(src + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu) != ref_bgr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool is_tile_solid_rgb24_avx512(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::uint32_t ref_bgr
+    ) {
+      const __m512i mask = _mm512_set1_epi32(0x00FFFFFF);
+      const __m512i ref = _mm512_set1_epi32(static_cast<int>(ref_bgr));
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        int x = 0;
+        for (; x + 16 <= tile_w; x += 16) {
+          const __m512i v = _mm512_and_si512(
+            _mm512_loadu_si512(src + static_cast<std::size_t>(x) * 4u),
+            mask
+          );
+          if (_mm512_cmpneq_epi32_mask(v, ref) != 0) {
+            return false;
+          }
+        }
+        for (; x < tile_w; ++x) {
+          if ((read_u32_le(src + static_cast<std::size_t>(x) * 4u) & 0x00FFFFFFu) != ref_bgr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+#endif
+
+    /**
+     * @brief Check whether every pixel in a tile has identical RGB24 channels.
+     */
+    bool is_tile_solid_rgb24(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h
+    ) {
+      const std::uint8_t *p0 = bgra + static_cast<std::size_t>(tile_y) * static_cast<std::size_t>(stride) + static_cast<std::size_t>(tile_x) * 4u;
+      const std::uint32_t ref_bgr = read_u32_le(p0) & 0x00FFFFFFu;
+#ifdef SDS_HAVE_NEON
+      return is_tile_solid_rgb24_neon(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        return is_tile_solid_rgb24_avx512(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
+      if (cpu_has_avx2()) {
+        return is_tile_solid_rgb24_avx2(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
+      }
+#endif
+      return is_tile_solid_rgb24_scalar(bgra, stride, tile_x, tile_y, tile_w, tile_h, ref_bgr);
+#endif
+    }
+
+    [[maybe_unused]] inline void bgra_tile_to_ycocgr_scalar(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::int32_t *out_y,
+      std::int32_t *out_co,
+      std::int32_t *out_cg
+    ) {
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        const int row_off = y * tile_w;
+        for (int x = 0; x < tile_w; ++x) {
+          rgb8_to_ycocgr(
+            src[x * 4 + 2], src[x * 4 + 1], src[x * 4 + 0],
+            out_y[row_off + x], out_co[row_off + x], out_cg[row_off + x]
+          );
+        }
+      }
+    }
+
+#ifdef SDS_HAVE_NEON
+    void bgra_tile_to_ycocgr_neon(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::int32_t *out_y,
+      std::int32_t *out_co,
+      std::int32_t *out_cg
+    ) {
+      const uint32x4_t mask_ff = vdupq_n_u32(0xFFu);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 4 <= tile_w; x += 4) {
+          const uint32x4_t px = vreinterpretq_u32_u8(vld1q_u8(src + static_cast<std::size_t>(x) * 4u));
+          const int32x4_t b = vreinterpretq_s32_u32(vandq_u32(px, mask_ff));
+          const int32x4_t g = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 8), mask_ff));
+          const int32x4_t r = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 16), mask_ff));
+          const int32x4_t co = vsubq_s32(r, b);
+          const int32x4_t t = vaddq_s32(b, vshrq_n_s32(co, 1));
+          const int32x4_t cg = vsubq_s32(g, t);
+          const int32x4_t yv = vaddq_s32(t, vshrq_n_s32(cg, 1));
+          vst1q_s32(out_y + row_off + x, yv);
+          vst1q_s32(out_co + row_off + x, co);
+          vst1q_s32(out_cg + row_off + x, cg);
+        }
+        for (; x < tile_w; ++x) {
+          rgb8_to_ycocgr(
+            src[x * 4 + 2], src[x * 4 + 1], src[x * 4 + 0],
+            out_y[row_off + x], out_co[row_off + x], out_cg[row_off + x]
+          );
+        }
+      }
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("avx2")))
+    void bgra_tile_to_ycocgr_avx2(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::int32_t *out_y,
+      std::int32_t *out_co,
+      std::int32_t *out_cg
+    ) {
+      const __m256i mask_ff = _mm256_set1_epi32(0xFF);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 8 <= tile_w; x += 8) {
+          const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + static_cast<std::size_t>(x) * 4u));
+          const __m256i b = _mm256_and_si256(px, mask_ff);
+          const __m256i g = _mm256_and_si256(_mm256_srli_epi32(px, 8), mask_ff);
+          const __m256i r = _mm256_and_si256(_mm256_srli_epi32(px, 16), mask_ff);
+          const __m256i co = _mm256_sub_epi32(r, b);
+          const __m256i t = _mm256_add_epi32(b, _mm256_srai_epi32(co, 1));
+          const __m256i cg = _mm256_sub_epi32(g, t);
+          const __m256i yv = _mm256_add_epi32(t, _mm256_srai_epi32(cg, 1));
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_y + row_off + x), yv);
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_co + row_off + x), co);
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_cg + row_off + x), cg);
+        }
+        for (; x < tile_w; ++x) {
+          rgb8_to_ycocgr(
+            src[x * 4 + 2], src[x * 4 + 1], src[x * 4 + 0],
+            out_y[row_off + x], out_co[row_off + x], out_cg[row_off + x]
+          );
+        }
+      }
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    void bgra_tile_to_ycocgr_avx512(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::int32_t *out_y,
+      std::int32_t *out_co,
+      std::int32_t *out_cg
+    ) {
+      const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *src = bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 16 <= tile_w; x += 16) {
+          const __m512i px = _mm512_loadu_si512(src + static_cast<std::size_t>(x) * 4u);
+          const __m512i b = _mm512_and_si512(px, mask_ff);
+          const __m512i g = _mm512_and_si512(_mm512_srli_epi32(px, 8), mask_ff);
+          const __m512i r = _mm512_and_si512(_mm512_srli_epi32(px, 16), mask_ff);
+          const __m512i co = _mm512_sub_epi32(r, b);
+          const __m512i t = _mm512_add_epi32(b, _mm512_srai_epi32(co, 1));
+          const __m512i cg = _mm512_sub_epi32(g, t);
+          const __m512i yv = _mm512_add_epi32(t, _mm512_srai_epi32(cg, 1));
+          _mm512_storeu_si512(out_y + row_off + x, yv);
+          _mm512_storeu_si512(out_co + row_off + x, co);
+          _mm512_storeu_si512(out_cg + row_off + x, cg);
+        }
+        for (; x < tile_w; ++x) {
+          rgb8_to_ycocgr(
+            src[x * 4 + 2], src[x * 4 + 1], src[x * 4 + 0],
+            out_y[row_off + x], out_co[row_off + x], out_cg[row_off + x]
+          );
+        }
+      }
+    }
+#endif
+
+    /**
+     * @brief Batch-convert a BGRA tile region into reversible YCoCg-R planes.
+     */
+    void bgra_tile_to_ycocgr(
+      const std::uint8_t *bgra,
+      int stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      std::int32_t *out_y,
+      std::int32_t *out_co,
+      std::int32_t *out_cg
+    ) {
+#ifdef SDS_HAVE_NEON
+      bgra_tile_to_ycocgr_neon(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        bgra_tile_to_ycocgr_avx512(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
+        return;
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
+      if (cpu_has_avx2()) {
+        bgra_tile_to_ycocgr_avx2(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
+        return;
+      }
+#endif
+      bgra_tile_to_ycocgr_scalar(bgra, stride, tile_x, tile_y, tile_w, tile_h, out_y, out_co, out_cg);
+#endif
+    }
+
+    [[maybe_unused]] inline void compute_temporal_residuals_scalar(
+      const std::uint8_t *pred_bgra,
+      int pred_stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      const std::int32_t *curr_y,
+      const std::int32_t *curr_co,
+      const std::int32_t *curr_cg,
+      std::uint16_t *sym_y,
+      std::uint16_t *sym_co,
+      std::uint16_t *sym_cg
+    ) {
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *psrc = pred_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(pred_stride) + x_off;
+        const int row_off = y * tile_w;
+        for (int x = 0; x < tile_w; ++x) {
+          const int i = row_off + x;
+          std::int32_t py = 0, pco = 0, pcg = 0;
+          rgb8_to_ycocgr(psrc[x * 4 + 2], psrc[x * 4 + 1], psrc[x * 4 + 0], py, pco, pcg);
+          const std::int8_t dy = static_cast<std::int8_t>(static_cast<std::uint8_t>(curr_y[i]) - static_cast<std::uint8_t>(py));
+          sym_y[i] = static_cast<std::uint16_t>(zigzag_encode(dy));
+          sym_co[i] = static_cast<std::uint16_t>(zigzag_encode(curr_co[i] - pco));
+          sym_cg[i] = static_cast<std::uint16_t>(zigzag_encode(curr_cg[i] - pcg));
+        }
+      }
+    }
+
+#ifdef SDS_HAVE_NEON
+    inline uint16x4_t zigzag_s32_to_u16_neon(int32x4_t v) {
+      const uint32x4_t zz = veorq_u32(
+        vshlq_n_u32(vreinterpretq_u32_s32(v), 1),
+        vreinterpretq_u32_s32(vshrq_n_s32(v, 31))
+      );
+      return vmovn_u32(zz);
+    }
+
+    void compute_temporal_residuals_neon(
+      const std::uint8_t *pred_bgra,
+      int pred_stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      const std::int32_t *curr_y,
+      const std::int32_t *curr_co,
+      const std::int32_t *curr_cg,
+      std::uint16_t *sym_y,
+      std::uint16_t *sym_co,
+      std::uint16_t *sym_cg
+    ) {
+      const uint32x4_t mask_ff = vdupq_n_u32(0xFFu);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *psrc = pred_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(pred_stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 4 <= tile_w; x += 4) {
+          const int i = row_off + x;
+          const uint32x4_t px = vreinterpretq_u32_u8(vld1q_u8(psrc + static_cast<std::size_t>(x) * 4u));
+          const int32x4_t pb = vreinterpretq_s32_u32(vandq_u32(px, mask_ff));
+          const int32x4_t pg = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 8), mask_ff));
+          const int32x4_t pr = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 16), mask_ff));
+          const int32x4_t pco = vsubq_s32(pr, pb);
+          const int32x4_t pt = vaddq_s32(pb, vshrq_n_s32(pco, 1));
+          const int32x4_t pcg = vsubq_s32(pg, pt);
+          const int32x4_t py = vaddq_s32(pt, vshrq_n_s32(pcg, 1));
+
+          const int32x4_t cy = vld1q_s32(curr_y + i);
+          const int32x4_t cco = vld1q_s32(curr_co + i);
+          const int32x4_t ccg = vld1q_s32(curr_cg + i);
+
+          const int32x4_t dy = vshrq_n_s32(
+            vreinterpretq_s32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vsubq_s32(cy, py)), 24)),
+            24
+          );
+          const int32x4_t dco = vsubq_s32(cco, pco);
+          const int32x4_t dcg = vsubq_s32(ccg, pcg);
+
+          vst1_u16(sym_y + i, zigzag_s32_to_u16_neon(dy));
+          vst1_u16(sym_co + i, zigzag_s32_to_u16_neon(dco));
+          vst1_u16(sym_cg + i, zigzag_s32_to_u16_neon(dcg));
+        }
+        for (; x < tile_w; ++x) {
+          const int i = row_off + x;
+          std::int32_t py = 0, pco = 0, pcg = 0;
+          rgb8_to_ycocgr(psrc[x * 4 + 2], psrc[x * 4 + 1], psrc[x * 4 + 0], py, pco, pcg);
+          const std::int8_t dy = static_cast<std::int8_t>(static_cast<std::uint8_t>(curr_y[i]) - static_cast<std::uint8_t>(py));
+          sym_y[i] = static_cast<std::uint16_t>(zigzag_encode(dy));
+          sym_co[i] = static_cast<std::uint16_t>(zigzag_encode(curr_co[i] - pco));
+          sym_cg[i] = static_cast<std::uint16_t>(zigzag_encode(curr_cg[i] - pcg));
+        }
+      }
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX2
+    __attribute__((target("avx2")))
+    inline __m128i zigzag_s32_to_u16_avx2(__m256i v, __m256i zeros) {
+      const __m256i zz = _mm256_xor_si256(_mm256_slli_epi32(v, 1), _mm256_srai_epi32(v, 31));
+      const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(zz, zeros), 0xD8);
+      return _mm256_castsi256_si128(packed);
+    }
+
+    __attribute__((target("avx2")))
+    void compute_temporal_residuals_avx2(
+      const std::uint8_t *pred_bgra,
+      int pred_stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      const std::int32_t *curr_y,
+      const std::int32_t *curr_co,
+      const std::int32_t *curr_cg,
+      std::uint16_t *sym_y,
+      std::uint16_t *sym_co,
+      std::uint16_t *sym_cg
+    ) {
+      const __m256i mask_ff = _mm256_set1_epi32(0xFF);
+      const __m256i zeros = _mm256_setzero_si256();
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *psrc = pred_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(pred_stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 8 <= tile_w; x += 8) {
+          const int i = row_off + x;
+          const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(psrc + static_cast<std::size_t>(x) * 4u));
+          const __m256i pb = _mm256_and_si256(px, mask_ff);
+          const __m256i pg = _mm256_and_si256(_mm256_srli_epi32(px, 8), mask_ff);
+          const __m256i pr = _mm256_and_si256(_mm256_srli_epi32(px, 16), mask_ff);
+          const __m256i pco = _mm256_sub_epi32(pr, pb);
+          const __m256i pt = _mm256_add_epi32(pb, _mm256_srai_epi32(pco, 1));
+          const __m256i pcg = _mm256_sub_epi32(pg, pt);
+          const __m256i py = _mm256_add_epi32(pt, _mm256_srai_epi32(pcg, 1));
+
+          const __m256i cy = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(curr_y + i));
+          const __m256i cco = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(curr_co + i));
+          const __m256i ccg = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(curr_cg + i));
+
+          const __m256i dy = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_sub_epi32(cy, py), 24), 24);
+          const __m256i dco = _mm256_sub_epi32(cco, pco);
+          const __m256i dcg = _mm256_sub_epi32(ccg, pcg);
+
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(sym_y + i), zigzag_s32_to_u16_avx2(dy, zeros));
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(sym_co + i), zigzag_s32_to_u16_avx2(dco, zeros));
+          _mm_storeu_si128(reinterpret_cast<__m128i *>(sym_cg + i), zigzag_s32_to_u16_avx2(dcg, zeros));
+        }
+        for (; x < tile_w; ++x) {
+          const int i = row_off + x;
+          std::int32_t py = 0, pco = 0, pcg = 0;
+          rgb8_to_ycocgr(psrc[x * 4 + 2], psrc[x * 4 + 1], psrc[x * 4 + 0], py, pco, pcg);
+          const std::int8_t dy = static_cast<std::int8_t>(static_cast<std::uint8_t>(curr_y[i]) - static_cast<std::uint8_t>(py));
+          sym_y[i] = static_cast<std::uint16_t>(zigzag_encode(dy));
+          sym_co[i] = static_cast<std::uint16_t>(zigzag_encode(curr_co[i] - pco));
+          sym_cg[i] = static_cast<std::uint16_t>(zigzag_encode(curr_cg[i] - pcg));
+        }
+      }
+    }
+#endif
+
+#ifdef SDS_HAVE_X86_AVX512
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    inline __m256i zigzag_s32_to_u16_avx512(__m512i v) {
+      const __m512i zz = _mm512_xor_si512(_mm512_slli_epi32(v, 1), _mm512_srai_epi32(v, 31));
+      return _mm512_cvtepi32_epi16(zz);
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    void compute_temporal_residuals_avx512(
+      const std::uint8_t *pred_bgra,
+      int pred_stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      const std::int32_t *curr_y,
+      const std::int32_t *curr_co,
+      const std::int32_t *curr_cg,
+      std::uint16_t *sym_y,
+      std::uint16_t *sym_co,
+      std::uint16_t *sym_cg
+    ) {
+      const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+      const std::size_t x_off = static_cast<std::size_t>(tile_x) * 4u;
+      for (int y = 0; y < tile_h; ++y) {
+        const std::uint8_t *psrc = pred_bgra + static_cast<std::size_t>(tile_y + y) * static_cast<std::size_t>(pred_stride) + x_off;
+        const int row_off = y * tile_w;
+        int x = 0;
+        for (; x + 16 <= tile_w; x += 16) {
+          const int i = row_off + x;
+          const __m512i px = _mm512_loadu_si512(psrc + static_cast<std::size_t>(x) * 4u);
+          const __m512i pb = _mm512_and_si512(px, mask_ff);
+          const __m512i pg = _mm512_and_si512(_mm512_srli_epi32(px, 8), mask_ff);
+          const __m512i pr = _mm512_and_si512(_mm512_srli_epi32(px, 16), mask_ff);
+          const __m512i pco = _mm512_sub_epi32(pr, pb);
+          const __m512i pt = _mm512_add_epi32(pb, _mm512_srai_epi32(pco, 1));
+          const __m512i pcg = _mm512_sub_epi32(pg, pt);
+          const __m512i py = _mm512_add_epi32(pt, _mm512_srai_epi32(pcg, 1));
+
+          const __m512i cy = _mm512_loadu_si512(curr_y + i);
+          const __m512i cco = _mm512_loadu_si512(curr_co + i);
+          const __m512i ccg = _mm512_loadu_si512(curr_cg + i);
+
+          const __m512i dy = _mm512_srai_epi32(_mm512_slli_epi32(_mm512_sub_epi32(cy, py), 24), 24);
+          const __m512i dco = _mm512_sub_epi32(cco, pco);
+          const __m512i dcg = _mm512_sub_epi32(ccg, pcg);
+
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(sym_y + i), zigzag_s32_to_u16_avx512(dy));
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(sym_co + i), zigzag_s32_to_u16_avx512(dco));
+          _mm256_storeu_si256(reinterpret_cast<__m256i *>(sym_cg + i), zigzag_s32_to_u16_avx512(dcg));
+        }
+        for (; x < tile_w; ++x) {
+          const int i = row_off + x;
+          std::int32_t py = 0, pco = 0, pcg = 0;
+          rgb8_to_ycocgr(psrc[x * 4 + 2], psrc[x * 4 + 1], psrc[x * 4 + 0], py, pco, pcg);
+          const std::int8_t dy = static_cast<std::int8_t>(static_cast<std::uint8_t>(curr_y[i]) - static_cast<std::uint8_t>(py));
+          sym_y[i] = static_cast<std::uint16_t>(zigzag_encode(dy));
+          sym_co[i] = static_cast<std::uint16_t>(zigzag_encode(curr_co[i] - pco));
+          sym_cg[i] = static_cast<std::uint16_t>(zigzag_encode(curr_cg[i] - pcg));
+        }
+      }
+    }
+#endif
+
+    /**
+     * @brief Compute temporal YCoCg-R predictor conversion, residual deltas, and zigzag symbols.
+     */
+    void compute_temporal_ycocgr_residuals(
+      const std::uint8_t *pred_bgra,
+      int pred_stride,
+      int tile_x,
+      int tile_y,
+      int tile_w,
+      int tile_h,
+      const std::int32_t *curr_y,
+      const std::int32_t *curr_co,
+      const std::int32_t *curr_cg,
+      std::uint16_t *sym_y,
+      std::uint16_t *sym_co,
+      std::uint16_t *sym_cg
+    ) {
+#ifdef SDS_HAVE_NEON
+      compute_temporal_residuals_neon(
+        pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
+        curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
+      );
+#else
+#ifdef SDS_HAVE_X86_AVX512
+      if (cpu_has_avx512()) {
+        compute_temporal_residuals_avx512(
+          pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
+          curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
+        );
+        return;
+      }
+#endif
+#ifdef SDS_HAVE_X86_AVX2
+      if (cpu_has_avx2()) {
+        compute_temporal_residuals_avx2(
+          pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
+          curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
+        );
+        return;
+      }
+#endif
+      compute_temporal_residuals_scalar(
+        pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
+        curr_y, curr_co, curr_cg, sym_y, sym_co, sym_cg
+      );
+#endif
+    }
+
+    inline void pack_rice_channels(
+      std::vector<std::uint8_t> &dst,
+      const std::vector<std::uint8_t> &s_y,
+      const std::vector<std::uint8_t> &s_co,
+      const std::vector<std::uint8_t> &s_cg
+    ) {
+      const std::size_t total = 6u + s_y.size() + s_co.size() + s_cg.size();
+      dst.resize(total);
+      write_u16_le(dst.data() + 0, static_cast<std::uint16_t>(s_y.size()));
+      write_u16_le(dst.data() + 2, static_cast<std::uint16_t>(s_co.size()));
+      write_u16_le(dst.data() + 4, static_cast<std::uint16_t>(s_cg.size()));
+      std::memcpy(dst.data() + 6, s_y.data(), s_y.size());
+      std::memcpy(dst.data() + 6 + s_y.size(), s_co.data(), s_co.size());
+      std::memcpy(dst.data() + 6 + s_y.size() + s_co.size(), s_cg.data(), s_cg.size());
+    }
   }  // namespace
 
   tile_mode_e encode_tile_best(
@@ -885,66 +2034,66 @@ namespace sds::lossless {
     out_payload.clear();
     const int pixels = tile_w * tile_h;
     const std::size_t raw_size = static_cast<std::size_t>(pixels) * 3u;
+    if (pixels <= 0) {
+      return tile_mode_e::raw_rgb24;
+    }
+
+    // 1) Fast SIMD solid-tile check
+    if (is_tile_solid_rgb24(curr_bgra, curr_stride, tile_x, tile_y, tile_w, tile_h)) {
+      const std::uint8_t *p0 = curr_bgra + static_cast<std::size_t>(tile_y) * curr_stride + static_cast<std::size_t>(tile_x) * 4u;
+      out_payload.resize(3);
+      out_payload[0] = p0[2];
+      out_payload[1] = p0[1];
+      out_payload[2] = p0[0];
+      return tile_mode_e::solid;
+    }
 
     thread_local tile_encode_scratch_t sc;
 
-    // 1) Check SOLID + collect up to 16 palette colors in one pass
+    // 2) Collect up to 16 palette colors (early-exit as soon as >16 colors appear)
     std::array<std::uint32_t, 16> palette {};
     int palette_count = 0;
     bool palette_overflow = false;
     auto &indices = sc.indices;
-    auto &curr_y = sc.curr_y;
-    auto &curr_co = sc.curr_co;
-    auto &curr_cg = sc.curr_cg;
-
-    for (int y = 0; y < tile_h; ++y) {
+    for (int y = 0; y < tile_h && !palette_overflow; ++y) {
       const std::uint8_t *src = curr_bgra + static_cast<std::size_t>(tile_y + y) * curr_stride + static_cast<std::size_t>(tile_x) * 4u;
+      const int row_base = y * tile_w;
       for (int x = 0; x < tile_w; ++x) {
-        const std::uint8_t b = src[x * 4 + 0];
-        const std::uint8_t g = src[x * 4 + 1];
-        const std::uint8_t r = src[x * 4 + 2];
-        const int idx_px = y * tile_w + x;
-
-        rgb8_to_ycocgr(r, g, b, curr_y[idx_px], curr_co[idx_px], curr_cg[idx_px]);
-
-        if (!palette_overflow) {
-          const std::uint32_t rgb = pack_rgb24_u32(r, g, b);
-          int found = -1;
-          for (int p = 0; p < palette_count; ++p) {
-            if (palette[p] == rgb) {
-              found = p;
-              break;
-            }
-          }
-          if (found < 0) {
-            if (palette_count < 16) {
-              found = palette_count;
-              palette[palette_count++] = rgb;
-            } else {
-              palette_overflow = true;
-            }
-          }
-          if (found >= 0) {
-            indices[idx_px] = static_cast<std::uint8_t>(found);
+        const std::uint32_t rgb = pack_rgb24_u32(src[x * 4 + 2], src[x * 4 + 1], src[x * 4 + 0]);
+        int found = -1;
+        for (int p = 0; p < palette_count; ++p) {
+          if (palette[p] == rgb) {
+            found = p;
+            break;
           }
         }
+        if (found < 0) {
+          if (palette_count < 16) {
+            found = palette_count;
+            palette[palette_count++] = rgb;
+          } else {
+            palette_overflow = true;
+            break;
+          }
+        }
+        indices[row_base + x] = static_cast<std::uint8_t>(found);
       }
     }
 
-    if (!palette_overflow && palette_count == 1) {
-      out_payload.resize(3);
-      out_payload[0] = static_cast<std::uint8_t>(palette[0] & 0xFFu);
-      out_payload[1] = static_cast<std::uint8_t>((palette[0] >> 8) & 0xFFu);
-      out_payload[2] = static_cast<std::uint8_t>((palette[0] >> 16) & 0xFFu);
-      return tile_mode_e::solid;
-    }
+    auto &curr_y = sc.curr_y;
+    auto &curr_co = sc.curr_co;
+    auto &curr_cg = sc.curr_cg;
+    bgra_tile_to_ycocgr(
+      curr_bgra, curr_stride, tile_x, tile_y, tile_w, tile_h,
+      curr_y.data(), curr_co.data(), curr_cg.data()
+    );
 
     tile_mode_e best_mode = tile_mode_e::raw_rgb24;
     std::size_t best_size = raw_size;
     auto &best_buf = sc.best_buf;
     best_buf.clear();
 
-    // 2) Candidate: PALETTE (2..16 colors)
+    // 3) Candidate: PALETTE (2..16 colors)
     if (!palette_overflow && palette_count >= 2) {
       const int bpp = (palette_count <= 2) ? 1 : (palette_count <= 4 ? 2 : 4);
       const std::size_t idx_bytes = (static_cast<std::size_t>(pixels) * static_cast<std::size_t>(bpp) + 7u) / 8u;
@@ -968,7 +2117,7 @@ namespace sds::lossless {
       }
     }
 
-    // 3) Candidate: YCOCGR_MED_RICE
+    // 4) Candidate: YCOCGR_MED_RICE
     auto &sym_y = sc.sym_y;
     auto &sym_co = sc.sym_co;
     auto &sym_cg = sc.sym_cg;
@@ -1008,29 +2157,16 @@ namespace sds::lossless {
     if (med_size < best_size) {
       best_size = med_size;
       best_mode = tile_mode_e::ycocgr_med_rice;
-      best_buf.resize(med_size);
-      write_u16_le(best_buf.data() + 0, static_cast<std::uint16_t>(s_y.size()));
-      write_u16_le(best_buf.data() + 2, static_cast<std::uint16_t>(s_co.size()));
-      write_u16_le(best_buf.data() + 4, static_cast<std::uint16_t>(s_cg.size()));
-      std::memcpy(best_buf.data() + 6, s_y.data(), s_y.size());
-      std::memcpy(best_buf.data() + 6 + s_y.size(), s_co.data(), s_co.size());
-      std::memcpy(best_buf.data() + 6 + s_y.size() + s_co.size(), s_cg.data(), s_cg.size());
+      pack_rice_channels(best_buf, s_y, s_co, s_cg);
     }
 
-    // 4) Candidate: YCOCGR_TEMPORAL_RICE (only on inter frames)
+    // 5) Candidate: YCOCGR_TEMPORAL_RICE (only on inter frames)
     if (allow_temporal && pred_bgra) {
-      for (int y = 0; y < tile_h; ++y) {
-        const std::uint8_t *psrc = pred_bgra + static_cast<std::size_t>(tile_y + y) * pred_stride + static_cast<std::size_t>(tile_x) * 4u;
-        for (int x = 0; x < tile_w; ++x) {
-          const int i = y * tile_w + x;
-          std::int32_t py = 0, pco = 0, pcg = 0;
-          rgb8_to_ycocgr(psrc[x * 4 + 2], psrc[x * 4 + 1], psrc[x * 4 + 0], py, pco, pcg);
-          const std::int8_t dy = static_cast<std::int8_t>(static_cast<std::uint8_t>(curr_y[i]) - static_cast<std::uint8_t>(py));
-          sym_y[i] = static_cast<std::uint16_t>(zigzag_encode(dy));
-          sym_co[i] = static_cast<std::uint16_t>(zigzag_encode(curr_co[i] - pco));
-          sym_cg[i] = static_cast<std::uint16_t>(zigzag_encode(curr_cg[i] - pcg));
-        }
-      }
+      compute_temporal_ycocgr_residuals(
+        pred_bgra, pred_stride, tile_x, tile_y, tile_w, tile_h,
+        curr_y.data(), curr_co.data(), curr_cg.data(),
+        sym_y.data(), sym_co.data(), sym_cg.data()
+      );
 
       encode_rice_channel(sym_y.data(), tile_w, tile_h, 8, s_y);
       encode_rice_channel(sym_co.data(), tile_w, tile_h, 10, s_co);
@@ -1040,13 +2176,7 @@ namespace sds::lossless {
       if (temp_size < best_size) {
         best_size = temp_size;
         best_mode = tile_mode_e::ycocgr_temporal_rice;
-        best_buf.resize(temp_size);
-        write_u16_le(best_buf.data() + 0, static_cast<std::uint16_t>(s_y.size()));
-        write_u16_le(best_buf.data() + 2, static_cast<std::uint16_t>(s_co.size()));
-        write_u16_le(best_buf.data() + 4, static_cast<std::uint16_t>(s_cg.size()));
-        std::memcpy(best_buf.data() + 6, s_y.data(), s_y.size());
-        std::memcpy(best_buf.data() + 6 + s_y.size(), s_co.data(), s_co.size());
-        std::memcpy(best_buf.data() + 6 + s_y.size() + s_co.size(), s_cg.data(), s_cg.size());
+        pack_rice_channels(best_buf, s_y, s_co, s_cg);
       }
     }
 

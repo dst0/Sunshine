@@ -65,7 +65,8 @@
       "max_stream_resolution": "",
       "minimum_fps_target": 0,
       "lossless_video": "enabled",
-      "lossless_encoder": "auto"
+      "lossless_encoder": "auto",
+      "lossless_hybrid_max_cpu_tiles": -1
     }
   },
   {

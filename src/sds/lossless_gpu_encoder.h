@@ -76,8 +76,12 @@ namespace sds::lossless {
   );
 
   /**
-   * @brief Select encoder backend according to preference ("auto", "gpu", "cpu").
+   * @brief Select encoder backend according to preference ("auto", "gpu", "cpu")
+   *        and hybrid dirty-tile CPU cutoff (`-1` = adaptive auto, `0` = GPU always, `>0` = CPU cap).
    */
-  std::unique_ptr<encoder_backend_t> select_encoder_backend(std::string_view preference);
+  std::unique_ptr<encoder_backend_t> select_encoder_backend(
+    std::string_view preference,
+    int hybrid_max_cpu_tiles = -1
+  );
 
 }  // namespace sds::lossless

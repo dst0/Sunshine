@@ -154,6 +154,8 @@ set(SDS_SOURCES
         "${CMAKE_SOURCE_DIR}/src/sds/lossless_hash.h"
         "${CMAKE_SOURCE_DIR}/src/sds/lossless_stream.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/lossless_stream.h"
+        "${CMAKE_SOURCE_DIR}/src/sds/metrics.cpp"
+        "${CMAKE_SOURCE_DIR}/src/sds/metrics.h"
         "${CMAKE_SOURCE_DIR}/src/sds/nfc_data.h"
         "${CMAKE_SOURCE_DIR}/src/sds/permissions.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/permissions.h"

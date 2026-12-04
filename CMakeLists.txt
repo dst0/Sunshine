@@ -65,6 +65,15 @@ include(${CMAKE_MODULE_PATH}/prep/build_version.cmake)
 # cmake build flags
 include(${CMAKE_MODULE_PATH}/prep/options.cmake)
 include(${CMAKE_MODULE_PATH}/prep/static_qt.cmake)
+if(SUNSHINE_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _sunshine_ipo_supported OUTPUT _sunshine_ipo_error)
+    if(_sunshine_ipo_supported)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+    else()
+        message(WARNING "SUNSHINE_ENABLE_LTO requested but IPO is not supported: ${_sunshine_ipo_error}")
+    endif()
+endif()
 
 # initial prep
 include(${CMAKE_MODULE_PATH}/prep/init.cmake)
