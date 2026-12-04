@@ -1661,7 +1661,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Select the host-side encoder backend used when a client negotiates bit-exact SDLL v1 lossless video mode. Clients can override this per session from Moonlight preferences.
+            Select the host-side encoder backend used when a client negotiates bit-exact SDLL v1 lossless video mode. Clients can select a backend per session from Moonlight preferences when the host is set to <code>auto</code>, or always force <code>cpu</code>; host <code>gpu</code> and <code>cpu</code> settings otherwise take precedence.
         </td>
     </tr>
     <tr>
@@ -1673,7 +1673,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td rowspan="3">Choices</td>
         <td>auto</td>
-        <td>Prefer the native GPU compute encoder (Metal, D3D11, or Vulkan) and fall back to multi-threaded CPU SIMD automatically.</td>
+        <td>Adaptive hybrid GPU+CPU mode controlled by <code>lossless_hybrid_max_cpu_tiles</code> (CPU SIMD for small dirty-tile edits, GPU compute for keyframes and large damage, with automatic CPU fallback when no GPU backend is available).</td>
     </tr>
     <tr>
         <td>gpu</td>
@@ -1846,7 +1846,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
     <tr>
         <td>Range</td>
-        <td colspan="2">1029-65514</td>
+        <td colspan="2">1019-65514</td>
     </tr>
     <tr>
         <td>Example</td>
@@ -1902,10 +1902,10 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td colspan="2">
             Comma-separated list of additional allowed origins for CSRF protection. These origins will be
             appended to the default allowed origins (localhost variants and the configured web UI port).
-            Requests from allowed origins can access state-changing API endpoints without CSRF tokens.
+            When a state-changing request carries an <code>Origin</code> or <code>Referer</code> header, it must match an allowed origin in addition to presenting a valid <code>X-CSRF-Token</code> header (<code>Origin</code>/<code>Referer</code> headers never bypass CSRF token verification).
             <br><br>
-            @attention{Only add origins you trust. Each origin must be a complete URL prefix
-            including protocol and host (e.g., https://example.com). Port numbers are optional.}
+            @attention{Only add origins you trust. Each origin must begin with <code>https://</code> and specify a complete URL prefix
+            including host (e.g., https://example.com). Port numbers are optional.}
         </td>
     </tr>
     <tr>
@@ -1929,12 +1929,12 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            If no external IP address is given, Sunshine will attempt to automatically detect external ip-address.
+            Optional external IP address advertised in <code>/serverinfo</code>. When left empty, no external IP is detected or advertised (Sunshine makes no outbound network requests).
         </td>
     </tr>
     <tr>
         <td>Default</td>
-        <td colspan="2">Automatic</td>
+        <td colspan="2">Empty (not advertised)</td>
     </tr>
     <tr>
         <td>Example</td>
@@ -2297,7 +2297,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Largest single file a client may upload. Accepts a byte count or a binary suffix.
+            Largest single file a client may upload. Accepts a byte count or a binary suffix. Also caps the aggregate size of a multi-file drop or lazy clipboard offer. Range: 1 to 16T.
         </td>
     </tr>
     <tr>
@@ -2366,7 +2366,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Uploads that would leave less free space than this on the inbox drive are refused with 507.
+            Uploads that would leave less free space than this on the inbox drive are refused with 507. Range: 0 to 16T.
         </td>
     </tr>
     <tr>

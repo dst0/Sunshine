@@ -70,7 +70,8 @@ Further protections of the Web UI:
 * **Login rate limiting.** After 5 failed logins from one address within 15 minutes, that address is
   locked out for 15 minutes; after 50 failed logins from all addresses within 15 minutes, every login
   is locked for 5 minutes. While locked, the Web UI answers `429 Too Many Requests` with a
-  `Retry-After` header and does not check the password. IPv6 addresses are grouped by /64 prefix.
+  `Retry-After` header and does not check the password. Non-loopback IPv6 addresses are grouped by /64
+  prefix (IPv4-mapped IPv6 addresses normalize to IPv4, and `::1` is tracked individually).
   Through an SSH tunnel every request comes from 127.0.0.1, so a local user who keeps guessing can lock
   the tunnel out; the lockout ends on its own.
 * **CSRF protection.** Every state-changing request (`POST`, `DELETE`) **unconditionally requires**
@@ -78,8 +79,8 @@ Further protections of the Web UI:
   parameters are not accepted and `Origin`/`Referer` headers never bypass the token). When `Origin`
   (or `Referer`) is present, it must also match an allowed origin (`https://localhost`,
   `https://127.0.0.1`, `https://[::1]`, or `csrf_allowed_origins`); see the [API documentation](api.md).
-* **Content-Security-Policy.** Every response carries `X-Frame-Options: DENY` and
-  `default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';`.
+* **Content-Security-Policy.** Standard Web UI responses carry `X-Frame-Options: DENY` and
+  `default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`.
 * **Request size & memory limits.** Headers are capped at 64 KiB under a single 5-second deadline,
   and `Transfer-Encoding` is rejected. The Web UI accepts bodies up to 4 MiB, the GameStream HTTP
   server (`47989`) and non-`/sds` GameStream HTTPS routes (`47984`) accept up to 64 KiB, and `/sds*`
@@ -110,7 +111,10 @@ available. Choose a capture method that works without privileges:
 
 | Desktop | Capture | Notes |
 | --- | --- | --- |
+| wlroots Wayland (`labwc`, Sway, etc.) | `capture = wlr` | Zero-copy DMA-BUF capture over `wlr-screencopy`/`ext-image-copy-capture`, works without privileges (including headless `labwc`). |
+| KDE Plasma on Wayland | `capture = kwin` | Unprivileged KWin ScreenCast DBus/PipeWire capture inside Plasma Wayland sessions. |
 | GNOME on Wayland | `capture = portal` | Uses the XDG Desktop Portal and PipeWire. GNOME asks once for permission to share the screen. |
+| Virtual Portal session | `capture = portal-virtual` | Creates a virtual monitor via XDG Desktop Portal (`monitor_mode = virtual`). |
 | LXQt or another X11 desktop | `capture = x11` | Works without privileges. |
 
 The trade-off: KMS capture keeps frames on the GPU and scans out whatever is on screen (including the
