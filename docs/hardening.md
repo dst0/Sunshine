@@ -10,12 +10,25 @@ lists what differs from upstream Sunshine and what that means for setup.
 | --- | --- | --- |
 | [lan_encryption_mode](configuration.md#lan_encryption_mode) | `2` | Streams on the LAN must be encrypted; clients that cannot encrypt are rejected. |
 | [wan_encryption_mode](configuration.md#wan_encryption_mode) | `2` | The same for non-LAN addresses. |
-| [origin_web_ui_allowed](configuration.md#origin_web_ui_allowed) | `pc` | The Web UI answers only connections from the host itself. |
-| [mdns_advertise](configuration.md#mdns_advertise) | `disabled` | The host is not announced via mDNS; add it in Moonlight by IP address or host name. |
+| [origin_web_ui_allowed](configuration.md#origin_web_ui_allowed) | `pc` | The Web UI binds strictly to loopback (`127.0.0.1` / `::1`) and answers only local connections. |
+| [mdns_advertise](configuration.md#mdns_advertise) | `disabled` | The host is not announced via mDNS; add it in Moonlight by numeric LAN IP address. |
 | [upnp](configuration.md#upnp) | `disabled` | No port forwarding is requested from the router. |
 
 Pairing, streaming and the GameStream HTTPS API still listen on the LAN as before; restrict them
-with a host firewall to the client addresses you use.
+with a host firewall to the client addresses you use (and keep plain HTTP `47989/tcp` closed outside
+initial PIN pairing).
+
+## Post-quantum TLS 1.3 & mTLS transport (`sds-http-rs`)
+
+All three HTTP/HTTPS servers (`47989` HTTP, `47984` paired mTLS HTTPS, and `47990` Web UI HTTPS) run
+on the in-tree Rust `sds-http-rs` transport (`tokio` + `rustls` + `aws-lc-rs`):
+
+* **Mandatory post-quantum TLS 1.3:** Both HTTPS servers (`47984` and `47990`) enforce `TLS 1.3`
+  with the `X25519MLKEM768` hybrid post-quantum key exchange group only. TLS 1.2 and classical
+  ECDHE (`X25519`, `P-256`) handshakes are rejected, and TLS session resumption/tickets are disabled.
+* **Live keep-alive revocation:** On `47984/tcp`, every request on a kept-alive mTLS connection
+  re-verifies that the paired client certificate is still enabled; unpairing or disabling a client
+  immediately rejects subsequent requests with `401` and closes the connection.
 
 ## Web UI credentials
 
@@ -60,14 +73,19 @@ Further protections of the Web UI:
   `Retry-After` header and does not check the password. IPv6 addresses are grouped by /64 prefix.
   Through an SSH tunnel every request comes from 127.0.0.1, so a local user who keeps guessing can lock
   the tunnel out; the lockout ends on its own.
-* **CSRF protection.** State-changing requests are accepted only with an allowed `Origin` (or
-  `Referer`) or a CSRF token from `GET /api/csrf-token`. Scripts without browser headers must send the
-  token; see the [API documentation](api.md).
-* **Content-Security-Policy.** Every response carries
-  `default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`.
-* **Request size limits.** The Web UI accepts requests up to 4 MiB, the GameStream HTTPS server up to
-  4 MiB + 64 KiB and the GameStream HTTP server up to 64 KiB. Larger requests are dropped before the
-  body is read.
+* **CSRF protection.** Every state-changing request (`POST`, `DELETE`) **unconditionally requires**
+  a valid 64-hex `X-CSRF-Token` header obtained from `GET /api/csrf-token` (valid for 1 hour; query
+  parameters are not accepted and `Origin`/`Referer` headers never bypass the token). When `Origin`
+  (or `Referer`) is present, it must also match an allowed origin (`https://localhost`,
+  `https://127.0.0.1`, `https://[::1]`, or `csrf_allowed_origins`); see the [API documentation](api.md).
+* **Content-Security-Policy.** Every response carries `X-Frame-Options: DENY` and
+  `default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';`.
+* **Request size & memory limits.** Headers are capped at 64 KiB under a single 5-second deadline,
+  and `Transfer-Encoding` is rejected. The Web UI accepts bodies up to 4 MiB, the GameStream HTTP
+  server (`47989`) and non-`/sds` GameStream HTTPS routes (`47984`) accept up to 64 KiB, and `/sds*`
+  routes on `47984` accept up to `max(file_chunk_max, clipboard_image_max, clipboard_text_max, file_clipboard ? 12 MiB : 0) + 64 KiB`
+  (16 MiB + 64 KiB by default) under bounded global (`256 MiB`) and per-client (`128 MiB`) memory leases.
+  Larger requests close the connection before body allocation.
 
 ## No outbound connections
 

@@ -2320,7 +2320,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Largest upload chunk and download range per request. The paired HTTPS server buffers at most max(file_chunk_max, clipboard_image_max, clipboard_text_max) + 64K per request. Range: 64K to 32M.
+            Largest upload chunk and download range per request. The paired HTTPS server buffers at most max(file_chunk_max, clipboard_image_max, clipboard_text_max, 12M when file_clipboard is enabled) + 64K per /sds/* request (and 64K on non-/sds/* GameStream HTTPS routes). Range: 64K to 32M.
         </td>
     </tr>
     <tr>
@@ -2343,7 +2343,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Number of unfinished uploads a client may have open at the same time. Range: 1 to 16.
+            Number of unfinished inbox uploads and drag-and-drop sessions a client may have open at the same time. Range: 1 to 16.
         </td>
     </tr>
     <tr>

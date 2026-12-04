@@ -7,20 +7,10 @@ basic authentication with the admin username and password.
 
 ## CSRF Protection
 
-State-changing API endpoints (POST, DELETE) are protected against Cross-Site Request Forgery (CSRF) attacks.
+Every state-changing API request (`POST`, `DELETE`) is protected against Cross-Site Request Forgery (CSRF) attacks:
 
-**For Web Browsers:**
-- Requests whose `Origin` (or, without it, `Referer`) matches an allowed origin (`https://localhost`,
-  `https://127.0.0.1`, `https://[::1]` on any port, plus `csrf_allowed_origins`) are allowed.
-  This covers the Web UI opened through an SSH tunnel.
-- All other requests require a CSRF token.
-
-**For Non-Browser Applications:**
-- Requests without an `Origin` or `Referer` header (as is typical for `curl` and scripts) **require a
-  CSRF token**. A missing header does not prove that the request did not come from a browser.
-- Get a token from `GET /api/csrf-token` (authenticated) and send it in the `X-CSRF-Token` header
-  (or the `csrf_token` query parameter for compatibility). Tokens are valid for one hour and consist
-  of 64 hexadecimal characters. Prefer the header so the token stays out of the request URL.
+- **Mandatory `X-CSRF-Token` header:** Both Web UI browser requests and non-browser clients (`curl`, scripts, `sds-installer`) **must** fetch a 64-character hexadecimal token from authenticated `GET /api/csrf-token` (valid for 1 hour) and send it in a single `X-CSRF-Token` request header. Query-string tokens (`?csrf_token=...`) are **not** accepted, and `Origin`/`Referer` headers never bypass the token check.
+- **Additional `Origin`/`Referer` validation:** Whenever an `Origin` header (or `Referer` when `Origin` is absent) is sent, it must also match an allowed origin (`https://localhost`, `https://127.0.0.1`, `https://[::1]` on any port, plus `csrf_allowed_origins`). Duplicate `Origin`, `Referer`, or `X-CSRF-Token` headers are rejected with `400`.
 
 **Example:**
 ```bash
@@ -66,6 +56,9 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 ## POST /api/clients/update
 @copydoc confighttp::updateClient()
 
+## POST /api/clients/permissions
+Update per-client Secure Desktop Stream permissions (`clipboard_read`, `clipboard_write`, `file_upload`, `file_download`, `mic`) for a paired client UUID. Takes `{"uuid":"...","permissions":[...]}` and returns `{"status":true,"permissions":[...]}`. Changes take effect immediately for active sessions.
+
 ## GET /api/config
 @copydoc confighttp::getConfig()
 
@@ -87,8 +80,20 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 ## POST /api/password
 @copydoc confighttp::savePassword()
 
+## GET /api/permissions
+@copydoc confighttp::getPermissions()
+
+## POST /api/permissions/request
+@copydoc confighttp::requestPermission()
+
+## GET /api/pin
+@copydoc confighttp::getPendingPairings()
+
 ## POST /api/pin
 @copydoc confighttp::savePin()
+
+## DELETE /api/pin
+@copydoc confighttp::cancelPairing()
 
 ## POST /api/reset-display-device-persistence
 @copydoc confighttp::resetDisplayDevicePersistence()
@@ -98,6 +103,12 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 
 ## POST /api/restart
 @copydoc confighttp::restart()
+
+## GET /api/virtual-input/license
+@copydoc confighttp::getVirtualInputLicense()
+
+## POST /api/virtual-input/license
+@copydoc confighttp::updateVirtualInputLicense()
 
 ## GET /api/virtual-input/status
 @copydoc confighttp::getVirtualInputStatus()
