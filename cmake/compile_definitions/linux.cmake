@@ -250,17 +250,28 @@ if(WAYLAND_FOUND)
     GEN_WAYLAND("${WAYLAND_PROTOCOLS_DIR}" "unstable/xdg-output" xdg-output-unstable-v1)
     GEN_WAYLAND("${WAYLAND_PROTOCOLS_DIR}" "unstable/linux-dmabuf" linux-dmabuf-unstable-v1)
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-screencopy-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-virtual-pointer-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-data-control-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-output-management-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/src/platform/linux" "protocols" virtual-keyboard-unstable-v1)
 
     include_directories(
             SYSTEM
             ${WAYLAND_INCLUDE_DIRS}
     )
 
+    set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.cpp"
+                        "${CMAKE_SOURCE_DIR}/src/platform/linux/input/virtualhid.cpp"
+                 APPEND PROPERTY COMPILE_DEFINITIONS SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT)
+
     list(APPEND PLATFORM_LIBRARIES ${WAYLAND_LIBRARIES} gbm)
     list(APPEND PLATFORM_TARGET_FILES
             "${CMAKE_SOURCE_DIR}/src/platform/linux/wlgrab.cpp"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland.h"
-            "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland.cpp")
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland_display_mode.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland_display_mode.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/clipboard_wayland.cpp")
 endif()
 
 # x11

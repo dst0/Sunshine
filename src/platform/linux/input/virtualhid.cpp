@@ -20,7 +20,8 @@ using namespace std::literals;
 
 namespace platf {
   platform_caps::caps_t get_capabilities() {
-    if (std::getenv("SUNSHINE_PRIVATE_X11_INPUT") != nullptr) {
+    if (std::getenv("SUNSHINE_PRIVATE_X11_INPUT") != nullptr ||
+        std::getenv("SUNSHINE_PRIVATE_WAYLAND_INPUT") != nullptr) {
       return {};
     }
 
@@ -41,6 +42,9 @@ namespace platf {
   }
 
   std::optional<util::point_t> get_mouse_loc(input_t & /*input*/) {
+    if (active_display_backend() == "wayland") {
+      return std::nullopt;
+    }
 #ifdef SUNSHINE_BUILD_X11
     auto *display = XOpenDisplay(nullptr);
     if (!display) {
