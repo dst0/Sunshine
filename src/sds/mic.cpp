@@ -760,6 +760,17 @@ namespace sds::mic {
     if (datagram.size() == PING_SIZE) {
       for (auto &session : sessions) {
         if (session->ping_matches(datagram.first(PING_PAYLOAD_SIZE))) {
+          // A source endpoint belongs to at most one session: data is routed by endpoint, so a
+          // second session bound to it (another client behind the same address) could swallow
+          // the first session's packets.
+          std::scoped_lock bind_lock {_bind_mutex};
+          const bool held_elsewhere = std::ranges::any_of(sessions, [&](const auto &other) {
+            return other != session && other->bound_endpoint() == from;
+          });
+          if (held_elsewhere) {
+            BOOST_LOG(debug) << "Microphone: "sv << from.address().to_string() << ':' << from.port() << " is bound to another session"sv;
+            return result_e::ping_rejected;
+          }
           return session->handle_datagram(datagram, from, now);
         }
       }

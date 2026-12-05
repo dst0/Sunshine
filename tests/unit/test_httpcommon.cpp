@@ -6,11 +6,18 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <future>
+#include <map>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // lib includes
 #include <Simple-Web-Server/utility.hpp>
@@ -191,4 +198,387 @@ TEST_F(BaseTest, ConnectionLimiterEnforcesCapAndReleasesSlotsOnDestruction) {
   auto lease3 = limiter.try_acquire();
   ASSERT_NE(lease3, nullptr);
   EXPECT_EQ(limiter.try_acquire(), nullptr);
+}
+
+namespace {
+  /**
+   * @brief Admit a connection whose eviction is recorded under a name.
+   *
+   * @param admission Admission.
+   * @param address Peer address.
+   * @param name Name recorded in `closed` when the connection is evicted.
+   * @param closed Names of evicted connections.
+   * @return Slot.
+   */
+  std::shared_ptr<http::connection_slot_t> admit_named(http::connection_admission_t &admission, const std::string &address, const std::string &name, std::vector<std::string> &closed) {
+    return admission.try_admit(address, [&closed, name]() {
+      closed.push_back(name);
+    });
+  }
+}  // namespace
+
+TEST_F(BaseTest, ConnectionSourcesGroupMappedIpv6Prefixes64AndLoopback) {
+  EXPECT_EQ(http::connection_source_key("::ffff:203.0.113.9"), "203.0.113.9");
+  EXPECT_EQ(http::connection_source_key("203.0.113.9"), "203.0.113.9");
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2:aaaa::1"), http::connection_source_key("2001:db8:1:2:bbbb:cccc:dddd:9"));
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+  EXPECT_NE(http::connection_source_key("2001:db8:1:3::1"), http::connection_source_key("2001:db8:1:2::1"));
+  for (const auto *loopback : {"127.0.0.1", "127.0.0.2", "127.255.0.9", "::1", "::ffff:127.0.0.5"}) {
+    EXPECT_EQ(http::connection_source_key(loopback), "loopback") << loopback;
+  }
+  EXPECT_EQ(http::connection_source_key("127.0.0.2", false), "127.0.0.2");
+  EXPECT_EQ(http::connection_source_key("not an address"), "not an address");
+}
+
+TEST_F(BaseTest, ConnectionSourcesKeepOnLinkIpv6PeersApart) {
+  // Hosts on the server's own /64 are separate sources; off-link peers are grouped by /64.
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1", true, "2001:db8:1:2::ff"), "2001:db8:1:2::1");
+  EXPECT_NE(http::connection_source_key("2001:db8:1:2::1", true, "2001:db8:1:2::ff"), http::connection_source_key("2001:db8:1:2::2", true, "2001:db8:1:2::ff"));
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1", true, "2001:db8:9::1"), "2001:db8:1:2::/64");
+  EXPECT_EQ(http::connection_source_key("2001:db8:1:2::1", true, "192.0.2.1"), "2001:db8:1:2::/64");
+  // Link-local peers are always on-link: grouped by address and scope.
+  EXPECT_NE(http::connection_source_key("fe80::1"), http::connection_source_key("fe80::2"));
+  EXPECT_NE(http::connection_source_key("fe80::1%2"), http::connection_source_key("fe80::1%3"));
+  EXPECT_EQ(http::connection_source_key("fe80::1%2"), http::connection_source_key("fe80::1%2"));
+  EXPECT_EQ(http::connection_source_key("::ffff:192.0.2.1", true, "::ffff:192.0.2.2"), "192.0.2.1");
+}
+
+TEST_F(BaseTest, OnLinkIpv6SourcesShareOneCappedGroupPerPrefix) {
+  // Every address on the server's own /64 is its own source inside one capped group.
+  const auto a = http::connection_source("2001:db8:1:2::1", true, "2001:db8:1:2::ff");
+  const auto b = http::connection_source("2001:db8:1:2::2", true, "2001:db8:1:2::ff");
+  EXPECT_NE(a.key, b.key);
+  EXPECT_EQ(a.group, b.group);
+  EXPECT_TRUE(a.shared_prefix);
+  // Each interface's link-local prefix is its own group.
+  const auto l2 = http::connection_source("fe80::1%2");
+  EXPECT_TRUE(l2.shared_prefix);
+  EXPECT_EQ(l2.group, http::connection_source("fe80::9%2").group);
+  EXPECT_NE(l2.group, http::connection_source("fe80::1%3").group);
+  EXPECT_NE(l2.group, a.group);
+  // Off-link IPv6: one source per /64, one capped group per /56 (one site gets 256 /64s).
+  const auto s1 = http::connection_source("2001:db8:9:1::1", true, "2001:db8:1:2::ff");
+  const auto s2 = http::connection_source("2001:db8:9:2::1", true, "2001:db8:1:2::ff");
+  EXPECT_EQ(s1.key, "2001:db8:9:1::/64");
+  EXPECT_NE(s1.key, s2.key);
+  EXPECT_EQ(s1.group, s2.group);
+  EXPECT_EQ(s1.group, "2001:db8:9::/56");
+  EXPECT_TRUE(s1.shared_prefix);
+  EXPECT_NE(s1.group, http::connection_source("2001:db8:9:100::1", true, "2001:db8:1:2::ff").group);
+  // IPv4 and loopback are groups of their own.
+  for (const auto &other : {http::connection_source("192.0.2.1"), http::connection_source("::ffff:192.0.2.1"), http::connection_source("127.0.0.5")}) {
+    EXPECT_EQ(other.group, other.key);
+    EXPECT_FALSE(other.shared_prefix);
+  }
+}
+
+namespace {
+  /**
+   * @brief Admission driver that names slots, records evictions and lets a test mark slots protected.
+   */
+  struct named_admission_t {
+    explicit named_admission_t(http::admission_limits_t limits):
+        admission {limits} {}
+
+    /**
+     * @brief Admit a named connection.
+     *
+     * @param address Remote address.
+     * @param name Slot name.
+     * @param is_protected Whether the slot reports a running handler or parked response.
+     * @param local Local address.
+     * @return `true` when admitted.
+     */
+    bool admit(const std::string &address, const std::string &name, const bool is_protected = false, const std::string &local = {}) {
+      busy[name] = is_protected;
+      slots[name] = admission.try_admit(
+        address,
+        [this, name]() {
+          closed.push_back(name);
+        },
+        {},
+        [this, name]() {
+          return busy.at(name);
+        },
+        local
+      );
+      return slots[name] != nullptr;
+    }
+
+    /**
+     * @brief Whether a named slot was evicted.
+     *
+     * @param name Slot name.
+     * @return `true` once evicted.
+     */
+    bool was_closed(const std::string &name) const {
+      return std::ranges::count(closed, name) > 0;
+    }
+
+    http::connection_admission_t admission;  ///< Admission under test.
+    std::vector<std::string> closed;  ///< Evicted slot names, in order.
+    std::map<std::string, bool> busy;  ///< Protection flag per slot.
+    std::map<std::string, std::shared_ptr<http::connection_slot_t>> slots;  ///< Admitted slots.
+  };
+}  // namespace
+
+TEST_F(BaseTest, ConnectionAdmissionEvictsByTheDynamicFairShare) {
+  // A source at its static share loses its oldest unprotected socket before a protected one.
+  {
+    named_admission_t pool {{.pre_auth = 8, .pre_auth_per_source = 2}};
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a1", true));
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a2"));
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a3", true));
+    EXPECT_EQ(pool.closed, (std::vector<std::string> {"a2"}));
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a4"));
+    EXPECT_EQ(pool.closed.back(), "a1") << "with nothing unprotected, its oldest protected socket goes";
+  }
+
+  // The re-review attack: four addresses fill the pool with protected sockets (running
+  // handlers), a fifth connects in a loop. The admin's socket is never the victim.
+  {
+    named_admission_t pool {{.pre_auth = 16, .pre_auth_per_source = 4}};
+    for (int host = 0; host < 4; ++host) {
+      for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(pool.admit(std::format("198.51.100.{}", host + 1), std::format("h{}-{}", host, i), true));
+      }
+    }
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin"));
+    EXPECT_EQ(pool.closed, (std::vector<std::string> {"h0-0"})) << "fair share 3: an over-share host loses its oldest (protected) socket";
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_TRUE(pool.admit("203.0.113.9", std::format("loop{}", i)));
+      pool.slots.erase(std::format("loop{}", i));  // it connects and closes at once
+    }
+    EXPECT_FALSE(pool.was_closed("admin")) << "a source at or below the fair share is never a victim while others are above it";
+    EXPECT_LE(pool.admission.usage().pre_auth, 16u);
+  }
+
+  // With many groups (fair share 1), a second connection from a group at the share never
+  // kills that group's running handler: the group above the share pays. A group above the
+  // share loses its unprotected socket first.
+  {
+    named_admission_t pool {{.pre_auth = 8, .pre_auth_per_source = 8}};
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin1", true));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(pool.admit("198.51.100.9", std::format("x{}", i), true));
+    }
+    for (int host = 1; host <= 4; ++host) {
+      ASSERT_TRUE(pool.admit(std::format("203.0.113.{}", host), std::format("o{}", host), true));
+    }
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin2"));
+    EXPECT_FALSE(pool.was_closed("admin1")) << "a group at the fair share keeps its protected socket";
+    EXPECT_EQ(pool.closed, (std::vector<std::string> {"x0"})) << "the group above the share loses one";
+    ASSERT_TRUE(pool.admit("192.0.2.50", "admin3"));
+    EXPECT_EQ(pool.closed.back(), "admin2") << "above the share, its own unprotected socket goes first";
+    EXPECT_FALSE(pool.was_closed("admin1"));
+  }
+
+  // A group at or below the fair share loses nothing while another is above it, not even an
+  // unprotected socket.
+  {
+    named_admission_t pool {{.pre_auth = 4, .pre_auth_per_source = 4}};
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a1", true));
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a2", true));
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a3", true));
+    ASSERT_TRUE(pool.admit("192.0.2.2", "b1"));
+    ASSERT_TRUE(pool.admit("192.0.2.3", "c1"));
+    EXPECT_EQ(pool.closed, (std::vector<std::string> {"a1"}));
+  }
+
+  // With no group above the fair share, the heaviest group's oldest unprotected socket goes; if
+  // every socket is protected the pool grows (to twice its size) instead of refusing.
+  {
+    named_admission_t pool {{.pre_auth = 4, .pre_auth_per_source = 4}};
+    ASSERT_TRUE(pool.admit("192.0.2.1", "a1", true));
+    ASSERT_TRUE(pool.admit("192.0.2.2", "b1"));
+    ASSERT_TRUE(pool.admit("192.0.2.3", "c1", true));
+    ASSERT_TRUE(pool.admit("192.0.2.4", "d1", true));
+    ASSERT_TRUE(pool.admit("192.0.2.5", "e1", true));
+    EXPECT_EQ(pool.closed, (std::vector<std::string> {"b1"}));
+    for (int i = 0; i < 8; ++i) {
+      ASSERT_TRUE(pool.admit(std::format("198.51.100.{}", i + 1), std::format("p{}", i), true));
+      EXPECT_LE(pool.admission.usage().pre_auth, 8u);
+    }
+    EXPECT_TRUE(pool.was_closed("a1")) << "at twice the pool size the oldest socket goes regardless";
+  }
+
+  // Stalled TLS handshakes are never protected, so a flood from many sources is displaced and
+  // every newcomer gets in.
+  {
+    http::connection_admission_t pool {{.pre_auth = 4, .pre_auth_per_source = 2}};
+    std::vector<std::shared_ptr<http::connection_slot_t>> held;
+    for (int i = 0; i < 64; ++i) {
+      held.push_back(pool.try_admit(std::format("203.0.113.{}", i % 8)));
+      ASSERT_NE(held.back(), nullptr) << i;
+    }
+    EXPECT_EQ(pool.usage().pre_auth, 4u);
+    EXPECT_NE(pool.try_admit("192.0.2.200"), nullptr);
+  }
+}
+
+TEST_F(BaseTest, ConnectionAdmissionCapsOffLinkIpv6SitesAtHalfThePool) {
+  named_admission_t pool {{.pre_auth = 8, .pre_auth_per_source = 4}};
+  ASSERT_TRUE(pool.admit("192.0.2.1", "user"));
+  // One remote site uses 40 of the 256 /64s of its /56: the /56 never holds more than half the pool.
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_TRUE(pool.admit(std::format("2001:db8:9:{:x}::1", i), std::format("site{}", i)));
+  }
+  int alive = 0;
+  for (int i = 0; i < 40; ++i) {
+    alive += !pool.was_closed(std::format("site{}", i));
+  }
+  EXPECT_LE(alive, 4);
+  EXPECT_FALSE(pool.was_closed("user"));
+}
+
+TEST_F(BaseTest, ConnectionAdmissionCapsOnLinkIpv6GroupsAtHalfThePool) {
+  named_admission_t pool {{.pre_auth = 8, .pre_auth_per_source = 4}};
+  ASSERT_TRUE(pool.admit("192.0.2.1", "user"));
+  // One LAN host takes 32 addresses on the server's own /64: its group never holds more than
+  // half the pool, and the other half stays with everyone else.
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(pool.admit(std::format("2001:db8:1:2::{:x}", i + 1), std::format("lan{}", i), false, "2001:db8:1:2::ff"));
+  }
+  const auto alive = [&pool](const std::string &prefix, const int count) {
+    int n = 0;
+    for (int i = 0; i < count; ++i) {
+      n += !pool.was_closed(std::format("{}{}", prefix, i));
+    }
+    return n;
+  };
+  EXPECT_LE(alive("lan", 32), 4);
+  EXPECT_FALSE(pool.was_closed("user"));
+  // The same for each link-local prefix.
+  for (int i = 0; i < 12; ++i) {
+    ASSERT_TRUE(pool.admit(std::format("fe80::{:x}%2", i + 1), std::format("ll{}", i)));
+  }
+  EXPECT_LE(alive("ll", 12), 4);
+  EXPECT_FALSE(pool.was_closed("user"));
+}
+
+TEST_F(BaseTest, ConnectionAdmissionEvictsInsteadOfRefusingNewcomers) {
+  http::connection_admission_t admission {{.pre_auth = 6, .pre_auth_per_source = 2, .authenticated = 3}};
+  std::vector<std::string> closed;
+  std::map<std::string, std::shared_ptr<http::connection_slot_t>> slots;
+  const auto admit = [&](const std::string &address, const std::string &name) {
+    slots[name] = admit_named(admission, address, name, closed);
+    ASSERT_NE(slots[name], nullptr) << name;
+  };
+
+  // A source over its share displaces only its own oldest socket.
+  admit("192.0.2.1", "a1");
+  admit("::ffff:192.0.2.1", "a2");
+  admit("192.0.2.1", "a3");
+  EXPECT_EQ(closed, (std::vector<std::string> {"a1"}));
+  EXPECT_FALSE(slots["a1"]->promote()) << "an evicted socket cannot authenticate";
+
+  admit("192.0.2.2", "b1");
+  admit("192.0.2.2", "b2");
+  admit("2001:db8::1", "c1");
+  admit("2001:db8::2", "c2");  // Same /64 as c1.
+  EXPECT_EQ(admission.usage().pre_auth, 6u);
+
+  // A full pool displaces the oldest socket of the heaviest source (all tied here: a2 is oldest).
+  admit("198.51.100.7", "d1");
+  EXPECT_EQ(closed.back(), "a2");
+  // More addresses in one /64 do not add slots: c1 makes way for c3.
+  admit("2001:db8::3", "c3");
+  EXPECT_EQ(closed.back(), "c1");
+  // A light newcomer displaces the oldest socket among the heaviest sources (b and c, 2 each).
+  admit("203.0.113.5", "e1");
+  EXPECT_EQ(closed.back(), "b1");
+  EXPECT_EQ(admission.usage().pre_auth, 6u);
+  EXPECT_EQ(admission.usage().evicted, 4u);
+
+  // A flood from one source never displaces the light sources' sockets.
+  for (int i = 0; i < 20; ++i) {
+    admit("192.0.2.9", "flood" + std::to_string(i));
+  }
+  for (const auto *survivor : {"d1", "e1"}) {
+    EXPECT_EQ(std::ranges::count(closed, std::string {survivor}), 0) << survivor;
+  }
+  EXPECT_EQ(admission.usage().pre_auth, 6u);
+
+  // Closing a pre-auth socket returns its slot; nothing is ever refused.
+  const auto before = admission.usage().evicted;
+  slots.erase("d1");
+  admit("198.51.100.8", "f1");
+  EXPECT_EQ(admission.usage().evicted, before);
+  EXPECT_NE(admission.try_admit("198.51.100.9"), nullptr);
+}
+
+TEST_F(BaseTest, ConnectionAdmissionChargesTheAuthenticatedBudgetOnlyAfterPromotion) {
+  http::connection_admission_t admission {{.pre_auth = 2, .pre_auth_per_source = 2, .authenticated = 2}};
+  int notified = 0;
+  auto first = admission.try_admit("192.0.2.1", {}, [&notified]() {
+    ++notified;
+  });
+  auto second = admission.try_admit("192.0.2.1");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+
+  // Promotion frees the pre-auth slot and tells the transport once.
+  EXPECT_TRUE(first->promote());
+  EXPECT_TRUE(first->authenticated());
+  EXPECT_TRUE(first->promote()) << "promotion is idempotent";
+  EXPECT_EQ(notified, 1);
+  EXPECT_EQ(admission.usage().pre_auth, 1u);
+  EXPECT_EQ(admission.usage().authenticated, 1u);
+  auto third = admission.try_admit("192.0.2.1");
+  ASSERT_NE(third, nullptr);
+  EXPECT_EQ(admission.usage().evicted, 0u) << "authenticated connections never count against the pool";
+
+  // The authenticated budget is enforced at promotion; a refused socket keeps its pre-auth slot.
+  EXPECT_TRUE(second->promote());
+  EXPECT_FALSE(third->promote());
+  EXPECT_FALSE(third->authenticated());
+  EXPECT_EQ(admission.usage().authenticated, 2u);
+  EXPECT_EQ(admission.usage().pre_auth, 1u);
+
+  first.reset();
+  EXPECT_TRUE(third->promote());
+  second.reset();
+  third.reset();
+  EXPECT_EQ(admission.usage().pre_auth, 0u);
+  EXPECT_EQ(admission.usage().authenticated, 0u);
+
+  http::connection_slot_t detached;
+  EXPECT_FALSE(detached.promote());
+  EXPECT_FALSE(detached.authenticated());
+  EXPECT_TRUE(detached.admit_request());
+}
+
+TEST_F(BaseTest, ConnectionAdmissionCapsRequestsOfUnauthenticatedConnections) {
+  http::connection_admission_t capped {{.pre_auth_requests = 2}};
+  auto slot = capped.try_admit("192.0.2.1");
+  ASSERT_NE(slot, nullptr);
+  EXPECT_TRUE(slot->admit_request());
+  EXPECT_TRUE(slot->admit_request());
+  EXPECT_FALSE(slot->admit_request()) << "a third request on an unauthenticated connection is refused";
+  ASSERT_TRUE(slot->promote());
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_TRUE(slot->admit_request());
+  }
+
+  http::connection_admission_t unlimited {{}};
+  auto other = unlimited.try_admit("192.0.2.1");
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_TRUE(other->admit_request());
+  }
+
+  http::connection_admission_t none {{.pre_auth = 0}};
+  EXPECT_EQ(none.try_admit("192.0.2.1"), nullptr);
+}
+
+TEST_F(BaseTest, HostStateLockIsOneProcessWideMutex) {
+  EXPECT_EQ(http::host_state_mutex(), http::host_state_mutex());
+  auto held = http::lock_host_state();
+  ASSERT_TRUE(held.owns_lock());
+  auto contender = std::async(std::launch::async, []() {
+    return http::lock_host_state().owns_lock();
+  });
+  EXPECT_EQ(contender.wait_for(std::chrono::milliseconds {100}), std::future_status::timeout);
+  held.unlock();
+  ASSERT_EQ(contender.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  EXPECT_TRUE(contender.get());
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <optional>
 
 // local includes
@@ -74,6 +75,31 @@ namespace platf::x11 {
 
     cursor_ctx_t ctx;  ///< X11 cursor context used to track and blend cursor images.
   };
+
+  /**
+   * @brief Convert an XFixes ARGB cursor image into a bounded straight-alpha BGRA8 shape.
+   *
+   * Sprites larger than `cursor_shape_t::max_dim` are cropped, the hotspot is clamped inside
+   * the result, premultiplied colour is un-premultiplied, and a sprite with no visible pixel
+   * becomes a hidden shape without pixels.
+   *
+   * @param pixels Source pixels (one ARGB value per `unsigned long`, `raw_w` per row), or null.
+   * @param raw_w Source width.
+   * @param raw_h Source height.
+   * @param xhot Source hotspot X.
+   * @param yhot Source hotspot Y.
+   * @param serial Native cursor serial.
+   * @param out Replaced with the converted shape.
+   */
+  void cursor_shape_from_argb(
+    const unsigned long *pixels,
+    int raw_w,
+    int raw_h,
+    int xhot,
+    int yhot,
+    std::uint32_t serial,
+    cursor_shape_t &out
+  );
 
   /**
    * @brief Open and initialize the display connection used for capture.

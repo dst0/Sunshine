@@ -1163,6 +1163,31 @@ namespace sds::lossless {
     return true;
   }
 
+  bool validate_frame_analysis(const frame_analysis_t &a, int width, int height) {
+    if (!a.valid || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM || a.width != width || a.height != height) {
+      return false;
+    }
+    const std::size_t tiles_x = static_cast<std::size_t>((width + TILE_SIZE - 1) / TILE_SIZE);
+    const std::size_t tiles_y = static_cast<std::size_t>((height + TILE_SIZE - 1) / TILE_SIZE);
+    const std::size_t total_tiles = tiles_x * tiles_y;
+    if (a.dirty_tiles.size() > total_tiles || a.copy_rects.size() > static_cast<std::size_t>(MAX_COPY_RECTS)) {
+      return false;
+    }
+    if (a.is_keyframe && (!a.copy_rects.empty() || a.dirty_tiles.size() != total_tiles)) {
+      return false;
+    }
+    std::size_t next_min = 0;
+    for (const std::uint32_t idx : a.dirty_tiles) {
+      if (idx < next_min || idx >= total_tiles) {
+        return false;
+      }
+      next_min = static_cast<std::size_t>(idx) + 1u;
+    }
+    return std::all_of(a.copy_rects.begin(), a.copy_rects.end(), [&](const copy_rect_t &r) {
+      return validate_copy_rect(r, width, height);
+    });
+  }
+
   std::vector<copy_rect_t> detect_scroll_copy_rects(
     const std::uint8_t *prev_bgra,
     int prev_stride,
@@ -2735,7 +2760,9 @@ namespace sds::lossless {
     std::vector<std::uint8_t> &out_packet,
     encode_stats_t *out_stats
   ) {
-    if (!bgra || !a.valid || a.width != width_ || a.height != height_ || stride < width_ * 4) {
+    // The analysis indexes tile slots and reference rows: it must come from this encoder's
+    // analyze_frame for the same frame size.
+    if (!bgra || stride < width_ * 4 || !validate_frame_analysis(a, width_, height_) || (!a.is_keyframe && !has_prev_)) {
       return false;
     }
 
@@ -2862,18 +2889,19 @@ namespace sds::lossless {
     return true;
   }
 
-  void cpu_encoder_t::commit_analyzed(
+  bool cpu_encoder_t::commit_analyzed(
     const std::uint8_t *bgra,
     int stride,
     const frame_analysis_t &a,
     hash_algo_e hash_algo
   ) {
-    if (!bgra || !a.valid || a.width != width_ || a.height != height_ || stride < width_ * 4) {
-      return;
+    if (!bgra || stride < width_ * 4 || !validate_frame_analysis(a, width_, height_) || (!a.is_keyframe && !has_prev_)) {
+      return false;
     }
     std::array<std::uint8_t, 32> dummy_hash {};
     update_row_crcs_and_hash(bgra, stride, a, hash_algo, dummy_hash);
     commit_reference(bgra, stride, a);
+    return true;
   }
 
   bool cpu_encoder_t::encode_frame(

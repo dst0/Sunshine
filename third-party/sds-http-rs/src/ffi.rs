@@ -4,8 +4,8 @@ use crate::http::{
     percent_decode_bytes, percent_encode_bytes, validate_request_framing,
 };
 use crate::server::{
-    ErrorKind, HeaderSliceFfi, HttpServerInstance, RawStreamHandle, ResponseSenderHandle,
-    ServerCallbacks, ServerRequestHeadFfi, ServerSettings,
+    ConnectionControl, ErrorKind, HeaderSliceFfi, HttpServerInstance, RawStreamHandle,
+    ResponseSenderHandle, ServerCallbacks, ServerRequestHeadFfi, ServerSettings,
 };
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -93,6 +93,8 @@ pub struct SdsHttpServerConfig {
     pub key_file: *const c_char,
     pub verify_file: *const c_char,
     pub require_client_cert: bool,
+    pub timeout_handshake_ms: u64,
+    pub pre_auth_lifetime_ms: u64,
 }
 
 #[repr(C)]
@@ -125,7 +127,13 @@ pub struct SdsHttpServerCallbacks {
     pub on_error: Option<
         extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize),
     >,
+    pub attach_connection_control:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut SdsHttpConnectionControl)>,
 }
+
+/// Embedder-owned reference to a connection's control; release with
+/// `sds_http_connection_control_release`.
+pub struct SdsHttpConnectionControl(pub Arc<ConnectionControl>);
 
 #[repr(C)]
 pub struct SdsHttpClientConfig {
@@ -398,6 +406,8 @@ pub unsafe extern "C" fn sds_http_server_create(
             key_file: unsafe { cstr_to_opt_nonempty(cfg.key_file) },
             verify_file: unsafe { cstr_to_opt_nonempty(cfg.verify_file) },
             require_client_cert: cfg.require_client_cert,
+            timeout_handshake_ms: cfg.timeout_handshake_ms,
+            pre_auth_lifetime_ms: cfg.pre_auth_lifetime_ms,
         };
 
         let srv_callbacks = ServerCallbacks {
@@ -415,6 +425,7 @@ pub unsafe extern "C" fn sds_http_server_create(
             attach_request_body,
             dispatch_request,
             on_error: cbs.on_error,
+            attach_connection_control: cbs.attach_connection_control,
         };
 
         match HttpServerInstance::create(settings, srv_callbacks) {
@@ -628,6 +639,65 @@ pub unsafe extern "C" fn sds_http_raw_stream_release(stream: *mut SdsHttpRawStre
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !stream.is_null() {
             unsafe { drop(Box::from_raw(stream)) };
+        }
+    }));
+}
+
+/// # Safety
+/// `control` must be null or a handle passed to `attach_connection_control` not yet released.
+#[no_mangle]
+pub unsafe extern "C" fn sds_http_connection_control_close(control: *const SdsHttpConnectionControl) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !control.is_null() {
+            unsafe { (&*control).0.close() };
+        }
+    }));
+}
+
+/// # Safety
+/// `control` must be null or a handle passed to `attach_connection_control` not yet released.
+#[no_mangle]
+pub unsafe extern "C" fn sds_http_connection_control_is_busy(control: *const SdsHttpConnectionControl) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if control.is_null() {
+            return false;
+        }
+        unsafe { (&*control).0.is_busy() }
+    }))
+    .unwrap_or(false)
+}
+
+/// # Safety
+/// `sender` must be a live sender passed to `dispatch_request`, before the handler returns.
+#[no_mangle]
+pub unsafe extern "C" fn sds_http_response_set_wait_limit(sender: *const ResponseSenderHandle, wait_ms: u64) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !sender.is_null() {
+            unsafe { (&*sender).set_wait_limit_ms(wait_ms) };
+        }
+    }));
+}
+
+/// # Safety
+/// `control` must be null or a handle passed to `attach_connection_control` not yet released.
+#[no_mangle]
+pub unsafe extern "C" fn sds_http_connection_control_mark_authenticated(
+    control: *const SdsHttpConnectionControl,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !control.is_null() {
+            unsafe { (&*control).0.mark_authenticated() };
+        }
+    }));
+}
+
+/// # Safety
+/// `control` must be null or a handle passed to `attach_connection_control`, released only once.
+#[no_mangle]
+pub unsafe extern "C" fn sds_http_connection_control_release(control: *mut SdsHttpConnectionControl) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !control.is_null() {
+            unsafe { drop(Box::from_raw(control)) };
         }
     }));
 }

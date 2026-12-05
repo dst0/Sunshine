@@ -5,6 +5,7 @@
 
 // test includes
 #include "../tests_common.h"
+#include "../tests_log_checker.h"
 
 // standard includes
 #include <array>
@@ -61,6 +62,11 @@ TEST(ConfigParsingTest, DuplicateKeysPreserveFirstValueAfterIgnoredEmptyEntry) {
 
 TEST(ConfigDefaultsTest, UsesAutomaticGamepadSelection) {
   EXPECT_EQ(config::input.gamepad, "auto");
+}
+
+TEST(ConfigDefaultsTest, AddressFamilyDefaultsToIpv4) {
+  // IPv6 is not reachable unless configured: address-based fairness has a known IPv6 limit.
+  EXPECT_EQ(config::sunshine.address_family, "ipv4");
 }
 
 TEST(ConfigDefaultsTest, RequiresStreamEncryptionOnLanAndWan) {
@@ -221,6 +227,23 @@ TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurati
     config::apply_config_for_test(std::string {"gamepad = "} + std::string {profile} + "\n");
     EXPECT_EQ(config::input.gamepad, profile);
   }
+}
+
+TEST_F(ConfigPersistenceTest, DualStackLogsTheIpv6FairnessWarning) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+  const auto saved_family = config::sunshine.address_family;
+  const auto saved_bind = config::sunshine.bind_address;
+  const auto restore = util::fail_guard([&]() {
+    config::sunshine.address_family = saved_family;
+    config::sunshine.bind_address = saved_bind;
+  });
+
+  config::sunshine.bind_address.clear();
+  config::apply_config_for_test("address_family = both\n");
+  EXPECT_EQ(config::sunshine.address_family, "both");
+  EXPECT_TRUE(log_checker::line_contains("test_sunshine.log", "address-based connection and pairing fairness cannot defend"));
 }
 
 TEST_F(ConfigPersistenceTest, ParsesFp16SdrGammaEncodedOption) {

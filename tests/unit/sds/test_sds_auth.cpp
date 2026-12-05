@@ -479,3 +479,57 @@ TEST_F(SdsAuthorizeTest, LosslessStreamRequiresCertFeatureAndActiveStream) {
   bad_req.cert_pem.reset();
   EXPECT_EQ(sds::authorize(context, bad_req, sds::op_e::lossless_stream).status, 401);
 }
+
+TEST_F(SdsAuthorizeTest, MetricsNeedAPairedStreamingClientAndTheirOwnRateLimit) {
+  // Steps 1-5 pass, but without a limiter the endpoint fails closed instead of going unlimited.
+  EXPECT_EQ(check(sds::op_e::metrics).status, 500);
+
+  sds::rate_limiter_t metrics_rate {1};
+  context.metrics_rate = &metrics_rate;
+
+  // Steps 1 and 2: a verified certificate of a paired client.
+  sds::request_view_t anonymous;
+  EXPECT_EQ(sds::authorize(context, anonymous, sds::op_e::metrics).status, 401);
+  sds::request_view_t stranger;
+  stranger.cert_pem = "unpaired";
+  EXPECT_EQ(sds::authorize(context, stranger, sds::op_e::metrics).status, 401);
+
+  // Step 4: an active stream of this certificate.
+  streaming.clear();
+  const auto inactive = check(sds::op_e::metrics);
+  EXPECT_EQ(inactive.status, 409);
+  EXPECT_EQ(inactive.error, "no_active_stream");
+  streaming.insert(PAIRED);
+
+  // Step 7: a small body only (checked here without charging the bucket).
+  sds::request_view_t big;
+  big.cert_pem = PAIRED;
+  big.body_size = sds::SMALL_BODY_MAX + 1;
+  EXPECT_EQ(sds::authorize(context, big, sds::op_e::metrics, false).status, 413);
+  EXPECT_FALSE(metrics_rate.tracked(PAIRED));
+
+  // No feature switch or permission: the endpoint reports only Sunshine's own usage.
+  features.clear();
+  clients[PAIRED].permissions.reset();
+  EXPECT_TRUE(check(sds::op_e::metrics).ok());
+
+  // Step 6: its own bucket, charged once at admission.
+  const auto limited = check(sds::op_e::metrics);
+  EXPECT_EQ(limited.status, 429);
+  EXPECT_EQ(limited.error, "rate_limited");
+  ASSERT_TRUE(limited.retry_after.has_value());
+  EXPECT_GE(*limited.retry_after, 1u);
+  sds::request_view_t deferred;
+  deferred.cert_pem = PAIRED;
+  EXPECT_TRUE(sds::authorize(context, deferred, sds::op_e::metrics, false).ok()) << "execution-time checks do not charge again";
+  EXPECT_FALSE(rate->tracked(PAIRED)) << "metrics polling does not use the clipboard bucket";
+  features = {sds::feature_e::clipboard};
+  grant_all();
+  EXPECT_TRUE(check(sds::op_e::clipboard_get).ok()) << "an exhausted metrics bucket does not block the clipboard";
+
+  // Live checks still apply when queued work runs.
+  streaming.clear();
+  EXPECT_EQ(sds::authorize(context, deferred, sds::op_e::metrics, false).status, 409);
+  clients.clear();
+  EXPECT_EQ(sds::authorize(context, deferred, sds::op_e::metrics, false).status, 401);
+}

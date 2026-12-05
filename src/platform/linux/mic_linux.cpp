@@ -5,8 +5,10 @@
  */
 // standard includes
 #include <chrono>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -95,12 +97,12 @@ namespace sds::mic::linux_sinks {
             pa_stream_unref(_stream);
             _stream = nullptr;
           }
-          if (_context && pa_context_get_state(_context) == PA_CONTEXT_READY) {
-            for (auto it = _modules.rbegin(); it != _modules.rend(); ++it) {
-              wait_operation(pa_context_unload_module(_context, *it, &on_success, this));
-            }
+          if (_holds_modules) {
+            _holds_modules = false;
+            pulse_modules().release([this](const std::vector<std::uint32_t> &modules) {
+              unload_modules(modules);
+            });
           }
-          _modules.clear();
           if (_context) {
             pa_context_set_state_callback(_context, nullptr, nullptr);
             pa_context_disconnect(_context);
@@ -147,7 +149,19 @@ namespace sds::mic::linux_sinks {
                                        " channels=1 channel_map=mono"
                                        " source_properties='device.description=\"" +
                                        NODE_DESCRIPTION + "\"'";
-        if (load_module("module-null-sink", null_args) != 0 || load_module("module-remap-source", remap_args) != 0) {
+        _holds_modules = pulse_modules().acquire([&]() -> std::optional<std::vector<std::uint32_t>> {
+          std::vector<std::uint32_t> modules;
+          for (const auto &[module, args] : {std::pair {"module-null-sink", &null_args}, std::pair {"module-remap-source", &remap_args}}) {
+            const auto index = load_module(module, *args);
+            if (index == PA_INVALID_INDEX) {
+              unload_modules(modules);
+              return std::nullopt;
+            }
+            modules.push_back(index);
+          }
+          return modules;
+        });
+        if (!_holds_modules) {
           BOOST_LOG(error) << "Microphone: couldn't load PulseAudio virtual microphone modules"sv;
           return -1;
         }
@@ -168,7 +182,7 @@ namespace sds::mic::linux_sinks {
         attr.prebuf = static_cast<std::uint32_t>(-1);
         attr.minreq = static_cast<std::uint32_t>(-1);
         attr.fragsize = static_cast<std::uint32_t>(-1);
-        if (pa_stream_connect_playback(_stream, NULL_SINK_NAME, &attr, PA_STREAM_ADJUST_LATENCY, nullptr, nullptr) < 0) {
+        if (pa_stream_connect_playback(_stream, NULL_SINK_NAME, &attr, static_cast<pa_stream_flags_t>(pulse_playback_stream_flags()), nullptr, nullptr) < 0) {
           return -1;
         }
         for (;;) {
@@ -183,14 +197,19 @@ namespace sds::mic::linux_sinks {
         }
       }
 
-      int load_module(const char *module, const std::string &args) {
+      std::uint32_t load_module(const char *module, const std::string &args) {
         _last_index = PA_INVALID_INDEX;
         wait_operation(pa_context_load_module(_context, module, args.c_str(), &on_index, this));
-        if (_last_index == PA_INVALID_INDEX) {
-          return -1;
+        return _last_index;
+      }
+
+      void unload_modules(const std::vector<std::uint32_t> &modules) {
+        if (!_context || pa_context_get_state(_context) != PA_CONTEXT_READY) {
+          return;
         }
-        _modules.push_back(_last_index);
-        return 0;
+        for (auto it = modules.rbegin(); it != modules.rend(); ++it) {
+          wait_operation(pa_context_unload_module(_context, *it, &on_success, this));
+        }
       }
 
       void wait_operation(pa_operation *op) {
@@ -235,7 +254,7 @@ namespace sds::mic::linux_sinks {
       pa_threaded_mainloop *_mainloop = nullptr;  ///< Dedicated PulseAudio thread.
       pa_context *_context = nullptr;  ///< Server connection.
       pa_stream *_stream = nullptr;  ///< Playback stream into the null sink.
-      std::vector<std::uint32_t> _modules;  ///< Loaded module indices, unloaded in reverse order.
+      bool _holds_modules = false;  ///< Registered with pulse_modules().
       std::uint32_t _last_index = PA_INVALID_INDEX;  ///< Result of the last module load.
     };
   }  // namespace
@@ -274,5 +293,41 @@ namespace sds::mic::linux_sinks {
 
   std::unique_ptr<sink_t> make_pulse_sink() {
     return std::make_unique<pulse_sink_t>();
+  }
+
+  unsigned pulse_playback_stream_flags() {
+    return PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE;
+  }
+
+  bool shared_modules_t::acquire(const load_fn &load) {
+    std::scoped_lock lock {_mutex};
+    if (_users == 0) {
+      auto modules = load();
+      if (!modules) {
+        return false;
+      }
+      _modules = std::move(*modules);
+    }
+    ++_users;
+    return true;
+  }
+
+  void shared_modules_t::release(const unload_fn &unload) {
+    std::scoped_lock lock {_mutex};
+    if (_users == 0 || --_users > 0) {
+      return;
+    }
+    unload(_modules);
+    _modules.clear();
+  }
+
+  std::size_t shared_modules_t::users() const {
+    std::scoped_lock lock {_mutex};
+    return _users;
+  }
+
+  shared_modules_t &pulse_modules() {
+    static shared_modules_t registry;
+    return registry;
   }
 }  // namespace sds::mic::linux_sinks
