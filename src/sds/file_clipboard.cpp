@@ -290,11 +290,11 @@ namespace sds::file_clipboard {
     }
 
     std::optional<std::uint64_t> available_space(int dir_fd) {
-#ifdef SUNSHINE_TESTS
+  #ifdef SUNSHINE_TESTS
       if (const auto simulated = reported_free_space(std::nullopt)) {
         return simulated;
       }
-#endif
+  #endif
       struct statvfs vfs {};
       if (fstatvfs(dir_fd, &vfs) != 0 || vfs.f_frsize == 0) {
         return std::nullopt;

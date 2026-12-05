@@ -2424,7 +2424,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Default</td>
         <td colspan="2">@code{}
-            
+
             @endcode</td>
     </tr>
     <tr>
@@ -2447,7 +2447,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Default</td>
         <td colspan="2">@code{}
-            
+
             @endcode</td>
     </tr>
     <tr>
@@ -2470,7 +2470,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Default</td>
         <td colspan="2">@code{}
-            
+
             @endcode</td>
     </tr>
     <tr>

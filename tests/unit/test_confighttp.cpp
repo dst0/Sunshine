@@ -3034,6 +3034,7 @@ TEST_F(ConfigHttpTest, HardeningRejectsSmugglingNonCanonicalHeadsAndOversizedHea
 // authentication and CSRF checks, and readers never wait for it.
 TEST_F(ConfigHttpTest, StateChangingHandlersRunUnderTheHostStateLockAfterAuthentication) {
   const auto headers = authenticated_json_headers();
+
   struct writer_t {
     const char *method;  ///< HTTP method.
     const char *path;  ///< Route.

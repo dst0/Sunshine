@@ -405,14 +405,11 @@ namespace http {
       const std::size_t fair = std::max<std::size_t>(1, limits.pre_auth / active);
       // A newcomer's own group above the fair share may lose a protected socket; at the share
       // only an unprotected one (a group at the share keeps its running handlers).
-      if (const auto own = groups.find(group); own != groups.end() && own->second >= fair &&
-                                               evict_locked(
-                                                 [&group](const connection_slot_t &slot) {
-                                                   return slot.group_ == group;
-                                                 },
-                                                 own->second > fair,
-                                                 closes
-                                               )) {
+      if (const auto own = groups.find(group); own != groups.end() && own->second >= fair && evict_locked([&group](const connection_slot_t &slot) {
+                                                 return slot.group_ == group;
+                                               },
+                                                                                                          own->second > fair,
+                                                                                                          closes)) {
         return true;
       }
       std::map<std::string, std::uint64_t, std::less<>> oldest;

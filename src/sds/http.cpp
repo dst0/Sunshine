@@ -31,6 +31,7 @@ namespace sds::http {
       std::size_t requests = 0;  ///< Requests may legally outlive their weak connection reference.
       std::size_t bytes = 0;  ///< Request and output reservations.
     };
+
     /** @brief Accepted socket lease: a pre-authentication slot until TLS verifies the client, then its certificate's share. */
     struct connection_t {
       std::shared_ptr<state_t> state;  ///< Accounting owner.
@@ -90,6 +91,7 @@ namespace sds::http {
         return true;
       }
     };
+
     /** @brief Create the connection pools for the given limits. @param transport Limits. */
     explicit state_t(const transport_limits_t &transport):
         limits(transport),
@@ -107,7 +109,8 @@ namespace sds::http {
     std::map<std::string, client_t> clients;  ///< Bounded by accepted connections/requests.
   };
 
-  transport_budget_t::transport_budget_t(transport_limits_t limits): state(std::make_shared<state_t>(limits)) {
+  transport_budget_t::transport_budget_t(transport_limits_t limits):
+      state(std::make_shared<state_t>(limits)) {
   }
 
   transport_usage_t transport_budget_t::usage() const {

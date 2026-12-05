@@ -688,6 +688,7 @@ namespace {
       transport_limits.client_bytes = 64 * 1024;
       transport_limits.content_timeout = 5;
     }
+
     void configure_transport_server() override {
       // These tests keep verified sockets idle before their first request.
       https_server->config.timeout_handshake_ms = 10000;
@@ -807,16 +808,19 @@ namespace {
         response->write(SimpleWeb::StatusCode::success_ok, "probe");
       };
     }
+
     void TearDown() override {
       release_hold();
       SdsHttpTest::TearDown();
     }
+
     /** @brief Let `/test-hold` return. */
     void release_hold() {
       std::call_once(release_once, [this]() {
         release.set_value();
       });
     }
+
     std::promise<void> entered;  ///< Set when `/test-hold` runs.
     std::promise<void> release;  ///< Ends `/test-hold`.
     std::shared_future<void> released = release.get_future().share();  ///< Waited on by `/test-hold`.
@@ -835,6 +839,7 @@ namespace {
       transport_limits.pre_auth_lifetime = 1500ms;
       transport_limits.pre_auth_loopback_is_one_source = false;
     }
+
     void configure_transport_server() override {
       https_server->config.timeout_handshake_ms = 1000;
     }
@@ -951,7 +956,9 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   raw_peer_t first(https_port, client_a);
   raw_peer_t second(https_port, client_a);
   raw_peer_t third(https_port, client_a);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 3 && usage.pre_auth_connections == 0; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 3 && usage.pre_auth_connections == 0;
+  }));
   raw_peer_t denied_client(https_port, client_a);
   denied_client.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_EQ(denied_client.drain(), 0u);
@@ -966,7 +973,9 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   EXPECT_EQ(denied_global.drain(), 0u);
   EXPECT_NE(denied_global.error, boost::asio::error::timed_out);
   first.reset(); second.reset(); third.reset(); other.reset();
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 0 && usage.pre_auth_connections == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.pre_auth_connections == 0;
+  }));
 }
 
 TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
@@ -975,7 +984,9 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
   attacker.open("127.0.0.2", https_port, 80);
   // Loopback is one source (like the paired clients here): let every accept callback run, so
   // the newest sockets of that source are the clients' own.
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 72; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 72;
+  }));
 
   // Paired clients still connect and complete requests.
   auto a = client(&client_a);
@@ -993,23 +1004,35 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
 TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
   silent_peers_t peers;
   peers.open("127.0.0.2", https_port, 10);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 4 && usage.pre_auth_evicted == 6; })) << "per-source cap";
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 4 && usage.pre_auth_evicted == 6;
+  }))
+    << "per-source cap";
   peers.open("127.0.0.3", https_port, 10);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 8;
+  }));
   for (const auto *source : {"127.0.0.4", "127.0.0.5", "127.0.0.6"}) {
     peers.open(source, https_port, 10);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; })) << "pool cap across sources";
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 16;
+  }))
+    << "pool cap across sources";
   EXPECT_EQ(transport->usage().connections, 0u) << "unverified sockets never charge the verified budget";
 
   // The handshake deadline releases every admitted silent socket.
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 0; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 0;
+  }));
   EXPECT_TRUE(peers.wait_all_closed(3s));
 
   // A verified socket moves to the verified budget and frees its pre-auth slot.
   raw_peer_t verified(https_port, client_a);
   ASSERT_FALSE(verified.error);
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 1 && usage.pre_auth_connections == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 1 && usage.pre_auth_connections == 0;
+  }));
 }
 
 TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
@@ -1019,7 +1042,9 @@ TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
   for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
     peers.open(source, https_port, 6);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 16; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 16;
+  }));
   connect_flood_t flood {https_port, {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}, 5ms};
 
   for (int round = 0; round < 5; ++round) {
@@ -1060,7 +1085,9 @@ TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {
   for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
     peers.open(source, https_port, 10);
   }
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 32; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 32;
+  }));
   EXPECT_LE(transport->usage().pre_auth_connections, 8u);
   auto a = client(&client_a);
   EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);

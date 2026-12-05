@@ -1164,8 +1164,7 @@ namespace sds::lossless {
   }
 
   bool validate_frame_analysis(const frame_analysis_t &a, int width, int height) {
-    if (!a.valid || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM ||
-        a.width != width || a.height != height) {
+    if (!a.valid || width <= 0 || height <= 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM || a.width != width || a.height != height) {
       return false;
     }
     const std::size_t tiles_x = static_cast<std::size_t>((width + TILE_SIZE - 1) / TILE_SIZE);
