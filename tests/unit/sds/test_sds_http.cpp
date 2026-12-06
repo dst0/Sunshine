@@ -6,6 +6,7 @@
 
 // test includes
 #include "../../tests_common.h"
+#include "../../tls_test_utils.h"
 #include "fake_clipboard_backend.h"
 #include "sds_test_utils.h"
 
@@ -924,6 +925,7 @@ namespace {
 }  // namespace
 
 TEST_F(SdsBoundedBodyHttpTest, PartialBodiesReserveBeforeBufferingAndReleaseOnReset) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const auto header = std::format("PUT /sds/v1/files/uploads/00000000000000000000000000000000 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\nx", 24 * 1024);
   raw_peer_t first(https_port, client_a);
   ASSERT_FALSE(first.error);
@@ -981,6 +983,7 @@ TEST_F(SdsRetainedRequestHttpTest, ZeroBodyRequestCanOutliveItsDisconnectedSocke
 }
 
 TEST_F(SdsBodyTimeoutHttpTest, IncompleteBodyTimeoutReturnsTheReservation) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   raw_peer_t peer(https_port, client_a);
   peer.send("PUT /sds/v1/clipboard HTTP/1.1\r\nHost: localhost\r\nContent-Length: 24576\r\n\r\nx");
   ASSERT_TRUE(wait_usage([](auto usage) {
@@ -994,6 +997,7 @@ TEST_F(SdsBodyTimeoutHttpTest, IncompleteBodyTimeoutReturnsTheReservation) {
 }
 
 TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   raw_peer_t first(https_port, client_a);
   raw_peer_t second(https_port, client_a);
   raw_peer_t third(https_port, client_a);
@@ -1048,6 +1052,7 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
 }
 
 TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   silent_peers_t peers;
   peers.open("127.0.0.2", https_port, 10);
   ASSERT_TRUE(wait_usage([](auto usage) {
@@ -1205,6 +1210,7 @@ TEST_F(SdsHttpTest, AmbiguousFramingAndOversizedHeadersCloseBeforeDispatch) {
 }
 
 TEST_F(SdsBoundedOutputHttpTest, SlowTlsReaderKeepsOutputChargedUntilSendCompletion) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const std::string payload(5 * 1024 * 1024, 's');
   {
     auto writer = client(&client_a);
@@ -1233,6 +1239,7 @@ TEST_F(SdsBoundedOutputHttpTest, SlowTlsReaderKeepsOutputChargedUntilSendComplet
 }
 
 TEST_F(SdsBoundedOutputHttpTest, ResetDuringTlsSendReleasesOutputReservation) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const std::string payload(5 * 1024 * 1024, 'r');
   {
     auto writer = client(&client_a);
@@ -1435,6 +1442,7 @@ TEST_F(SdsHttpTest, ParkedLongPollDoesNotBlockOtherRequestsAndEndsWithTheStream)
 }
 
 TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   // Missing or invalid Upgrade / Connection headers must fail with 400.
   {
     auto a = client(&client_a);
@@ -1665,6 +1673,7 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
 }
 
 TEST_F(SdsHttpTest, LosslessZeroCopyPipelineKeepsFramesInFlightAndRetainedFramesBounded) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   using sds::lossless::control_msg_e;
   // "auto" selects the hybrid encoder (CPU for small damage, GPU if one exists).
   set_lossless_session(client_a.cert_pem, true, sds::lossless::hash_algo_e::crc32c, "auto");
@@ -1777,6 +1786,7 @@ TEST_F(SdsHttpTest, LosslessZeroCopyPipelineKeepsFramesInFlightAndRetainedFrames
 }
 
 TEST_F(SdsHttpTest, LosslessCursorPacketsGoOnlyToTheStreamThatNegotiatedThemAndAreRateLimited) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   using sds::lossless::control_msg_e;
   sds::lossless::cursor_packet_t hidden;
   hidden.serial = 1;
@@ -1892,6 +1902,7 @@ TEST_F(SdsHttpTest, LosslessCursorPacketsGoOnlyToTheStreamThatNegotiatedThemAndA
 }
 
 TEST_F(SdsBoundedBodyHttpTest, LosslessUpgradesKeepTheirConnectionSlotAndFreeItWhenReplaced) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   set_lossless_session(client_a.cert_pem, true);
   auto current = std::make_unique<lossless_peer_t>(https_port, client_a);
   ASSERT_FALSE(current->error);
@@ -1939,6 +1950,7 @@ TEST_F(SdsBoundedBodyHttpTest, LosslessUpgradesKeepTheirConnectionSlotAndFreeItW
 }
 
 TEST_F(SdsHttpTest, ALosslessSessionThatEndsDuringItsUpgradeLeavesNoStreamAttached) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   set_lossless_session(client_a.cert_pem, true);
   // The session ends after the handler's first check, before the stream is attached; its
   // refresh (on the control worker) has nothing to detach yet.

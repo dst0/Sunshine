@@ -10,6 +10,7 @@
 // test includes
 #include "../tests_common.h"
 #include "../tests_log_checker.h"
+#include "../tls_test_utils.h"
 
 // standard includes
 #include <array>
@@ -2647,6 +2648,7 @@ TEST(ConfigHttpCoverValidationTest, RejectsOversizedAndUnknownImages) {
 
 // Test: the Web UI refuses oversized requests before buffering their body
 TEST_F(ConfigHttpTest, OversizedRequestIsRejectedBeforeBuffering) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const SimpleWeb::CaseInsensitiveMultimap headers = authenticated_json_headers();
   const std::string accepted_body(1024 * 1024, ' ');
   EXPECT_EQ(client->request("POST", "/content-type-test", accepted_body, headers)->status_code, "200 OK");
@@ -2892,6 +2894,7 @@ namespace {
 // Test: four addresses fill the pool with running handlers and unread large responses while a
 // fifth connects and closes in a loop; the admin still gets through every time.
 TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   std::vector<std::unique_ptr<unread_request_t>> held;
   for (int host = 0; host < 4; ++host) {
     const auto source = std::format("127.0.0.{}", host + 2);
@@ -3002,6 +3005,7 @@ TEST_F(ConfigHttpTest, UnpairAndUnpairAllRevokePairedClients) {
 
 // Test: Web UI HTTPS server rejects smuggling, non-canonical framing, and >64 KiB headers
 TEST_F(ConfigHttpTest, HardeningRejectsSmugglingNonCanonicalHeadsAndOversizedHeaders) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   auto send_and_expect_drop = [this](const std::string &raw_request) {
     boost::asio::io_context io;
     boost::asio::ssl::context context {boost::asio::ssl::context::tls_client};
