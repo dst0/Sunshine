@@ -67,7 +67,8 @@ namespace sds::lossless {
              (static_cast<std::uint32_t>(p[3]) << 24);
     }
 
-    inline std::uint64_t read_u64_le(const std::uint8_t *p) {
+    // Used only by the hardware CRC32 paths, which clangarm64 (no __ARM_FEATURE_CRC32) does not build.
+    [[maybe_unused]] inline std::uint64_t read_u64_le(const std::uint8_t *p) {
       return static_cast<std::uint64_t>(read_u32_le(p)) |
              (static_cast<std::uint64_t>(read_u32_le(p + 4)) << 32);
     }
