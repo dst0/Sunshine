@@ -149,7 +149,7 @@ case "$scenario" in
     [[ "$output" == *"rustc 1.85.0"* ]] || fail "did not report the toolchain: $output"
     ;;
   rustup-default-quirk)
-    # Ubuntu's packaged rustup sets the default toolchain and then exits non-zero.
+    # Ubuntu's packaged rustup installs the toolchain and sets the default, then exits non-zero.
     cat > "$bin/rustup" <<'EOF'
 #!/bin/bash
 echo "rustup $*" >> "$TEST_ROOT/calls"
@@ -158,7 +158,9 @@ if [[ "$1" == "toolchain" && "$2" == "install" ]]; then
   printf '#!/bin/sh\necho "cargo %s (stub)"\n' "$3" > "$TEST_ROOT/bin/cargo"
   printf '#!/bin/sh\necho "rustc %s (stub)"\n' "$3" > "$TEST_ROOT/bin/rustc"
   chmod +x "$TEST_ROOT/bin/cargo" "$TEST_ROOT/bin/rustc"
-  exit 0
+  echo "info: default toolchain set to '$3'"
+  echo "error: rustup is not installed at '$HOME/.cargo'" >&2
+  exit 1
 fi
 if [[ "$1" == "default" ]]; then
   echo "info: default toolchain set to '$2'"

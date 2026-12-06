@@ -647,9 +647,9 @@ function ensure_rust_toolchain() {
   }
 
   install_with_rustup() {
-    rustup toolchain install "${rust_toolchain}" --profile minimal
-    # Ubuntu's packaged rustup (1.26) sets the default and then exits non-zero because it does not live
-    # under ~/.cargo. check_rust_ready decides whether the toolchain works.
+    # Ubuntu's packaged rustup (1.26) installs the toolchain and sets the default, then exits non-zero
+    # because it does not live under ~/.cargo. check_rust_ready decides whether the toolchain works.
+    rustup toolchain install "${rust_toolchain}" --profile minimal || true
     rustup default "${rust_toolchain}" || true
   }
 
@@ -685,7 +685,9 @@ function ensure_rust_toolchain() {
       return 1
     fi
     chmod +x "${rustup_dir}/rustup-init"
-    "${rustup_dir}/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "${rust_toolchain}"
+    # The distribution's older cargo/rustc stay installed; ~/.cargo/bin goes first on PATH instead.
+    RUSTUP_INIT_SKIP_PATH_CHECK=yes \
+      "${rustup_dir}/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "${rust_toolchain}"
     rm -rf "${rustup_dir}"
   }
 
