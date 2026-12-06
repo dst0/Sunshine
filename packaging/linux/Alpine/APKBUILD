@@ -30,6 +30,7 @@ makedepends="
 	appstream
 	appstream-glib
 	build-base
+	cargo
 	cmake
 	desktop-file-utils
 	eudev-dev

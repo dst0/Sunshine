@@ -80,6 +80,7 @@ jobs:
               graphics/vulkan-loader \
               graphics/wayland \
               lang/python314 \
+              lang/rust \
               multimedia/libva \
               multimedia/pipewire \
               net/miniupnpc \

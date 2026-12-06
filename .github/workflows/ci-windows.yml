@@ -110,6 +110,7 @@ jobs:
             "mingw-w64-${TOOLCHAIN}-opus"
             "mingw-w64-${TOOLCHAIN}-toolchain"
             "mingw-w64-${TOOLCHAIN}-qt6-static"
+            "mingw-w64-${TOOLCHAIN}-rust"  # sds-http-rs (cargo/rustc >= 1.82; checked at configure time)
           )
 
           if [[ "${MATRIX_MSYSTEM}" == "ucrt64" ]]; then

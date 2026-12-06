@@ -117,6 +117,16 @@ jobs:
           # uv.lock pins external artifacts; the reviewed local lizardbyte-common build hook is required.
           uv sync "${uv_sync_args[@]}"  # NOSONAR(githubactions:S8541, githubactions:S8544)
 
+      - name: Setup Rust
+        env:
+          # sds-http-rs needs Rust >= 1.82; matches SDS_RUST_TOOLCHAIN_DEFAULT in scripts/linux_build.sh.
+          RUST_TOOLCHAIN: '1.100.1'
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+          cargo --version
+          rustc --version
+
       - name: Configure
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}

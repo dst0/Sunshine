@@ -54,6 +54,7 @@ class Sunshine < Formula
   depends_on "graphviz" => :build if build.with? "docs"
   depends_on "node" => :build
   depends_on "pkgconf" => :build
+  depends_on "rust" => :build # sds-http-rs (cargo/rustc >= 1.82)
   depends_on "boost"
   depends_on "curl"
   depends_on "icu4c@79"
