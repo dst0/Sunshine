@@ -28,6 +28,8 @@ class Sunshine < Formula
 
   # https://docs.brew.sh/Brew-Livecheck#githublatest-strategy-block
   livecheck do
+    # Only the upstream repository publishes GitHub releases; on a fork the github_latest lookup returns 404.
+    skip "No GitHub releases outside the upstream repository" unless IS_UPSTREAM_REPO
     url :stable
     regex(/^v?(\d+\.\d+\.\d+)$/i)
     strategy :github_latest do |json, regex|
@@ -242,6 +244,7 @@ class Sunshine < Formula
           "--exclude-noncode-lines",
           "--exclude-throw-branches",
           "--exclude-unreachable-branches",
+          "--gcov-ignore-parse-errors=negative_hits.warn_once_per_file",
           "--xml-pretty",
           "-o=#{coverage_report}"
       end

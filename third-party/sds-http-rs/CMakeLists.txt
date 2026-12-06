@@ -48,6 +48,13 @@ set(_sds_cargo_env
 set(_sds_cargo_unset "")
 set(_sds_rust_target_subdir "")
 
+# Homebrew's make shim adds "O" to HOMEBREW_CCCFG, and its compiler shim then replaces every -O flag with -Os.
+# aws-lc-sys compiles jitterentropy with -O0 and refuses optimisation, so cargo gets the value without "O".
+if(DEFINED ENV{HOMEBREW_CCCFG})
+    string(REPLACE "O" "" _sds_homebrew_cccfg "$ENV{HOMEBREW_CCCFG}")
+    list(APPEND _sds_cargo_env "HOMEBREW_CCCFG=${_sds_homebrew_cccfg}")
+endif()
+
 if(WIN32 AND MINGW)
     # Rust has no aarch64-pc-windows-gnu; LLVM MinGW toolchains (MSYS2 clangarm64/clang64) use the gnullvm targets.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")

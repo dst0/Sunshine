@@ -19,6 +19,9 @@ arch=('x86_64' 'aarch64')
 url=@PROJECT_HOMEPAGE_URL@
 license=('GPL-3.0-only')
 install=sunshine.install
+# makepkg's default LTO flags leak into the aws-lc C objects that cargo bundles into sds-http-rs, and the
+# resulting static library links with undefined aws_lc_* symbols.
+options=('!lto')
 
 # this variable remains for future cases where we need an older version of gcc for cuda compatibility
 _gcc_version=15
@@ -225,6 +228,7 @@ check() {
         --exclude-noncode-lines \
         --exclude-throw-branches \
         --exclude-unreachable-branches \
+        --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
         --verbose \
         --xml-pretty \
         -o coverage.xml
