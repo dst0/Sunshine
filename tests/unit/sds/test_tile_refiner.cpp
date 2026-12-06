@@ -220,6 +220,8 @@ TEST(TileQoiTest, RejectsMalformedTruncatedOversizedAndRgbaStreams) {
   // Corrupt end marker
   {
     auto bad = encoded;
+    // Also tells GCC 15/16 the copy is non-empty; otherwise -Warray-bounds flags back() as index -1.
+    ASSERT_FALSE(bad.empty());
     bad.back() = 0x02;
     EXPECT_FALSE(sds::tile_qoi::qoi_decode_rgb24(bad.data(), bad.size(), 64, 64, out));
   }
