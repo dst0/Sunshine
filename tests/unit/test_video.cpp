@@ -8,9 +8,17 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -662,4 +670,277 @@ TEST_F(FrameTimestampQueueTest, ConsumesEntriesOnce) {
 
   EXPECT_EQ(ts(1), video::match_frame_timestamp(queue, 1));
   EXPECT_EQ(std::nullopt, video::match_frame_timestamp(queue, 1));
+}
+
+namespace {
+  /**
+   * @brief One-pixel image that counts its destruction.
+   */
+  struct counted_img_t: platf::img_t {
+    /**
+     * @brief Point `data` at the image's own pixel.
+     *
+     * @param counter Counter bumped by the destructor.
+     */
+    explicit counted_img_t(std::atomic_int &counter):
+        destroyed {counter} {
+      data = storage.data();
+      width = 1;
+      height = 1;
+      pixel_pitch = 4;
+      row_pitch = 4;
+    }
+
+    /**
+     * @brief Count the destruction.
+     */
+    ~counted_img_t() override {
+      ++destroyed;
+    }
+
+    std::array<std::uint8_t, 4> storage {};  ///< Pixel bytes: [0] frame number, [1] marker written by a holder.
+    std::atomic_int &destroyed;  ///< Destruction counter.
+  };
+
+  /**
+   * @brief Capture backend stand-in that drives the pull/push callbacks like a real display.
+   */
+  class pool_display_t: public platf::display_t {
+  public:
+    /**
+     * @brief Capture `frames` frames per capture call.
+     *
+     * @param frames Frames to capture.
+     */
+    explicit pool_display_t(int frames):
+        frames_ {frames} {}
+
+    /**
+     * @brief Pull an image, record the holder's marker, stamp the frame number and push it.
+     *
+     * @param push Push callback.
+     * @param pull Pull callback.
+     * @return `interrupted` when pull stops, `reinit` when push asks for it, `ok` otherwise.
+     */
+    platf::capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *) override {
+      for (int i = 0; i < frames_; ++i) {
+        std::shared_ptr<platf::img_t> img;
+        if (!pull(img) || !img) {
+          return platf::capture_e::interrupted;
+        }
+        seen_marker = img->data[1];
+        img->data[0] = static_cast<std::uint8_t>(i);
+        ++pushed;
+        if (!push(std::move(img), true)) {
+          return platf::capture_e::reinit;
+        }
+      }
+      return platf::capture_e::ok;
+    }
+
+    /**
+     * @brief Allocate a counted image.
+     *
+     * @return New image.
+     */
+    std::shared_ptr<platf::img_t> alloc_img() override {
+      ++allocations;
+      return std::make_shared<counted_img_t>(destroyed);
+    }
+
+    /**
+     * @brief Leave the image untouched.
+     *
+     * @return Always 0.
+     */
+    int dummy_img(platf::img_t *) override {
+      return 0;
+    }
+
+    std::atomic_int allocations {0};  ///< alloc_img calls.
+    std::atomic_int pushed {0};  ///< Frames pushed.
+    std::atomic_int destroyed {0};  ///< Images destroyed.
+    std::atomic_int seen_marker {0};  ///< Marker byte found in the last pulled image.
+
+  private:
+    int frames_;  ///< Frames per capture call.
+  };
+
+  /**
+   * @brief Poll a condition for up to three seconds.
+   *
+   * @param predicate Condition.
+   * @return Whether it held in time.
+   */
+  bool eventually(const std::function<bool()> &predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (predicate()) {
+        return true;
+      }
+      std::this_thread::sleep_for(2ms);
+    }
+    return predicate();
+  }
+}  // namespace
+
+TEST(LosslessImagePoolTest, ReusesOnlyImagesNobodyElseHoldsAndNeverOverwritesAHeldFrame) {
+  pool_display_t disp {60};
+  video::lossless_image_pool_t pool;
+  // Like the lossless stream: the pending, the encoding and the last sent frame stay referenced.
+  std::deque<std::shared_ptr<platf::img_t>> held;
+  std::deque<std::uint8_t> numbers;
+  int frame = 0;
+  bool handed_out_a_held_image = false;
+  bool held_frame_overwritten = false;
+  const auto push = [&](std::shared_ptr<platf::img_t> &&img, bool) {
+    handed_out_a_held_image = handed_out_a_held_image || std::find(held.begin(), held.end(), img) != held.end();
+    held.push_back(std::move(img));
+    numbers.push_back(static_cast<std::uint8_t>(frame++));
+    if (held.size() > 3) {
+      held.pop_front();
+      numbers.pop_front();
+    }
+    for (std::size_t k = 0; k < held.size(); ++k) {
+      held_frame_overwritten = held_frame_overwritten || held[k]->data[0] != numbers[k];
+    }
+    return true;
+  };
+  const auto pull = [&](std::shared_ptr<platf::img_t> &img) {
+    return pool.pull(disp, img, []() {
+      return false;
+    });
+  };
+
+  EXPECT_EQ(disp.capture(push, pull, nullptr), platf::capture_e::ok);
+  EXPECT_EQ(disp.pushed.load(), 60);
+  EXPECT_FALSE(handed_out_a_held_image);
+  EXPECT_FALSE(held_frame_overwritten);
+  EXPECT_EQ(disp.allocations.load(), 4) << "three held frames plus the one being captured";
+  EXPECT_EQ(pool.allocated(), 4u);
+
+  held.clear();
+  pool.clear();
+  EXPECT_EQ(disp.destroyed.load(), 4);
+  EXPECT_EQ(pool.allocated(), 0u);
+}
+
+TEST(LosslessImagePoolTest, WaitsWhenEveryImageIsHeldInsteadOfAllocatingMore) {
+  pool_display_t disp {100};
+  video::lossless_image_pool_t pool;
+  std::shared_ptr<platf::img_t> none;
+  EXPECT_FALSE(pool.pull(disp, none, []() {
+    return true;
+  }))
+    << "a stopped pull returns at once";
+  EXPECT_EQ(none, nullptr);
+  EXPECT_EQ(disp.allocations.load(), 0);
+
+  std::mutex mutex;
+  std::vector<std::shared_ptr<platf::img_t>> held;
+  std::atomic_bool stop {false};
+  const auto push = [&](std::shared_ptr<platf::img_t> &&img, bool) {
+    std::lock_guard lock {mutex};
+    held.push_back(std::move(img));
+    return true;
+  };
+  const auto pull = [&](std::shared_ptr<platf::img_t> &img) {
+    return pool.pull(disp, img, [&]() {
+      return stop.load();
+    });
+  };
+  platf::capture_e result = platf::capture_e::ok;
+  std::thread backend([&]() {
+    result = disp.capture(push, pull, nullptr);
+  });
+
+  ASSERT_TRUE(eventually([&]() {
+    return disp.pushed.load() == static_cast<int>(video::lossless_image_pool_t::capacity);
+  }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(disp.pushed.load(), 6) << "every image is held: the capture waits";
+  EXPECT_EQ(disp.allocations.load(), 6) << "and never allocates past the pool";
+
+  // A holder writes into its frame and then lets it go: the capture reuses exactly that image
+  // and sees the holder's write.
+  platf::img_t *released = nullptr;
+  {
+    std::lock_guard lock {mutex};
+    held[2]->data[1] = 0xABu;
+    released = held[2].get();
+    held.erase(held.begin() + 2);
+  }
+  ASSERT_TRUE(eventually([&]() {
+    std::lock_guard lock {mutex};
+    return held.size() == video::lossless_image_pool_t::capacity;
+  }));
+  EXPECT_EQ(disp.pushed.load(), 7);
+  {
+    std::lock_guard lock {mutex};
+    EXPECT_EQ(held.back().get(), released);
+  }
+  EXPECT_EQ(disp.seen_marker.load(), 0xAB);
+  EXPECT_EQ(disp.allocations.load(), 6);
+
+  stop = true;
+  backend.join();
+  EXPECT_EQ(result, platf::capture_e::interrupted);
+  EXPECT_EQ(pool.allocated(), 6u);
+  held.clear();
+  pool.clear();
+  EXPECT_EQ(disp.destroyed.load(), 6);
+}
+
+TEST(LosslessImagePoolTest, AReinitDropsThePoolButHeldFramesStayValidUntilReleased) {
+  pool_display_t first {5};
+  pool_display_t second {5};
+  std::vector<std::shared_ptr<platf::img_t>> held;
+
+  // The first session keeps the last two frames, then asks for a reinit (as a display switch does).
+  {
+    video::lossless_image_pool_t pool;
+    int pushes = 0;
+    const auto push = [&](std::shared_ptr<platf::img_t> &&img, bool) {
+      held.push_back(std::move(img));
+      if (held.size() > 2) {
+        held.erase(held.begin());
+      }
+      return ++pushes < 4;
+    };
+    const auto pull = [&](std::shared_ptr<platf::img_t> &img) {
+      return pool.pull(first, img, []() {
+        return false;
+      });
+    };
+    EXPECT_EQ(first.capture(push, pull, nullptr), platf::capture_e::reinit);
+    EXPECT_EQ(first.allocations.load(), 3);
+    pool.clear();  // as capture_lossless does before it drops the display
+  }
+  EXPECT_EQ(first.destroyed.load(), first.allocations.load() - 2) << "only the two held frames outlive the reinit";
+  ASSERT_EQ(held.size(), 2u);
+  EXPECT_EQ(held[0]->data[0], 2u);
+  EXPECT_EQ(held[1]->data[0], 3u);
+
+  // The next session allocates from its own display and never hands out the old frames.
+  {
+    video::lossless_image_pool_t pool;
+    bool reused_old = false;
+    const auto push = [&](std::shared_ptr<platf::img_t> &&img, bool) {
+      reused_old = reused_old || std::find(held.begin(), held.end(), img) != held.end();
+      return true;
+    };
+    const auto pull = [&](std::shared_ptr<platf::img_t> &img) {
+      return pool.pull(second, img, []() {
+        return false;
+      });
+    };
+    EXPECT_EQ(second.capture(push, pull, nullptr), platf::capture_e::ok);
+    EXPECT_FALSE(reused_old);
+    EXPECT_EQ(second.allocations.load(), 1) << "a frame nobody keeps is reused at once";
+    pool.clear();
+  }
+
+  held.clear();
+  EXPECT_EQ(first.destroyed.load(), first.allocations.load());
+  EXPECT_EQ(second.destroyed.load(), second.allocations.load());
 }

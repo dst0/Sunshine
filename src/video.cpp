@@ -3376,6 +3376,49 @@ namespace video {
     }
   }
 
+  static_assert(platf::cursor_shape_t::max_dim == sds::lossless::MAX_CURSOR_DIM, "cursor sources must never report a sprite the SDCU packet rejects");
+
+  bool lossless_image_pool_t::pull(platf::display_t &disp, std::shared_ptr<platf::img_t> &img_out, const std::function<bool()> &stopped) {
+    img_out.reset();
+    while (!stopped()) {
+      for (auto &slot : slots_) {
+        if (slot && slot.use_count() == 1) {
+          // use_count() is a relaxed read. The last other holder dropped its reference with a
+          // release decrement; this fence makes its reads of the pixels happen before the
+          // capture backend overwrites them.
+          std::atomic_thread_fence(std::memory_order_acquire);
+          img_out = slot;
+          img_out->frame_timestamp.reset();
+          return true;
+        }
+      }
+      for (auto &slot : slots_) {
+        if (!slot) {
+          slot = disp.alloc_img();
+          if (slot) {
+            img_out = slot;
+            img_out->frame_timestamp.reset();
+            return true;
+          }
+        }
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+    return false;
+  }
+
+  void lossless_image_pool_t::clear() {
+    for (auto &slot : slots_) {
+      slot.reset();
+    }
+  }
+
+  std::size_t lossless_image_pool_t::allocated() const {
+    return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.end(), [](const auto &slot) {
+      return slot != nullptr;
+    }));
+  }
+
   /**
    * @brief Dedicated CPU-accessible BGRA capture loop for SDLL v1 lossless video mode.
    */
@@ -3426,32 +3469,11 @@ namespace video {
       }
       touch_port_event->raise(make_port(disp.get(), port_config));
 
-      constexpr std::size_t kPoolSize = 6;
-      std::array<std::shared_ptr<platf::img_t>, kPoolSize> pool;
-
+      lossless_image_pool_t pool;
       auto pull_cb = [&](std::shared_ptr<platf::img_t> &img_out) -> bool {
-        img_out.reset();
-        while (!shutdown_event->peek()) {
-          for (auto &slot : pool) {
-            if (slot && slot.use_count() == 1) {
-              img_out = slot;
-              img_out->frame_timestamp.reset();
-              return true;
-            }
-          }
-          for (auto &slot : pool) {
-            if (!slot) {
-              slot = disp->alloc_img();
-              img_out = slot;
-              if (img_out) {
-                img_out->frame_timestamp.reset();
-                return true;
-              }
-            }
-          }
-          std::this_thread::sleep_for(1ms);
-        }
-        return false;
+        return pool.pull(*disp, img_out, [&]() {
+          return shutdown_event->peek();
+        });
       };
 
       bool artificial_reinit = false;
@@ -3523,9 +3545,7 @@ namespace video {
       };
 
       auto status = disp->capture(push_cb, pull_cb, &display_cursor);
-      for (auto &slot : pool) {
-        slot.reset();
-      }
+      pool.clear();
       disp.reset();
 
       if (artificial_reinit && status != platf::capture_e::capture_error) {

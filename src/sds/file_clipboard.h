@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -97,7 +99,111 @@ namespace sds::file_clipboard {
     virtual std::error_code create_part(std::string_view part_name, std::unique_ptr<fs::file_t> &out) = 0;
     virtual std::error_code commit_part(std::string_view part_name, std::string_view final_name) = 0;
     virtual void remove_file(std::string_view name) = 0;
+    /**
+     * @brief Free bytes on the stage's filesystem, re-read on every call.
+     *
+     * @return Free bytes, or no value when they cannot be determined.
+     */
+    [[nodiscard]] virtual std::optional<std::uint64_t> free_space() const = 0;
   };
+
+  /**
+   * @brief Free-space floor kept on the staging filesystem (S11).
+   * @details `file_min_free_space`, but never below the 64 MiB staging headroom, so a zero floor
+   *          still cannot fill a RAM-backed `$XDG_RUNTIME_DIR`.
+   *
+   * @param min_free_bytes Configured `file_min_free_space`.
+   * @return Bytes that must stay free after every staged write.
+   */
+  std::uint64_t staging_floor(std::uint64_t min_free_bytes);
+
+  class staging_budget_t;
+
+  /**
+   * @brief Declared bytes of one XDND drop or client clipboard offer, charged to the staging budget.
+   * @details Held by the drop or offer and released when it completes, is cancelled or retired, or
+   *          its stream ends. Bytes not yet written also count against the staging filesystem's
+   *          free space for later stages.
+   */
+  class staging_reservation_t {
+  public:
+    /**
+     * @brief Return the reservation to the budget.
+     */
+    ~staging_reservation_t();
+
+    /**
+     * @brief Record staged bytes that are now on disk (and visible in free space).
+     *
+     * @param bytes Bytes just written.
+     */
+    void written(std::uint64_t bytes);
+
+  private:
+    friend class staging_budget_t;
+    struct state_t;  ///< Counters shared with the budget.
+    std::shared_ptr<state_t> state_;  ///< Accounting owner.
+    std::string client_;  ///< Charged client.
+    std::uint64_t bytes_ = 0;  ///< Declared bytes charged to the budgets.
+    std::uint64_t unwritten_ = 0;  ///< Declared bytes not written yet.
+  };
+
+  /**
+   * @brief Global and per-client budget for declared staging bytes of drops and client offers.
+   */
+  class staging_budget_t {
+  public:
+    /**
+     * @brief Create a budget.
+     *
+     * @param global_max Declared bytes across all clients.
+     * @param client_max Declared bytes per client.
+     */
+    staging_budget_t(std::uint64_t global_max, std::uint64_t client_max);
+
+    /**
+     * @brief Reserve the declared size of a drop or offer.
+     *
+     * @param client Client certificate.
+     * @param bytes Declared total size.
+     * @return Reservation, or null when either budget would be exceeded.
+     */
+    std::shared_ptr<staging_reservation_t> reserve(const std::string &client, std::uint64_t bytes);
+
+    /**
+     * @brief Declared bytes currently reserved.
+     *
+     * @return Bytes across all clients.
+     */
+    [[nodiscard]] std::uint64_t reserved() const;
+
+    /**
+     * @brief Declared bytes currently reserved by one client.
+     *
+     * @param client Client certificate.
+     * @return Bytes.
+     */
+    [[nodiscard]] std::uint64_t reserved(const std::string &client) const;
+
+    /**
+     * @brief Reserved bytes that are not on disk yet (the free space new stages must leave for them).
+     *
+     * @return Bytes across all clients.
+     */
+    [[nodiscard]] std::uint64_t unwritten() const;
+
+  private:
+    std::shared_ptr<staging_reservation_t::state_t> state_;  ///< Counters outliving the budget.
+  };
+
+#ifdef SUNSHINE_TESTS
+  /**
+   * @brief Report this many free bytes for every staging filesystem (no value restores real values).
+   *
+   * @param bytes Simulated free space.
+   */
+  void set_free_space_override_for_testing(std::optional<std::uint64_t> bytes);
+#endif
 
   /**
    * @brief Capture metadata and pinned descriptors for copied files without reading bytes eagerly.

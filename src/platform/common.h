@@ -564,6 +564,8 @@ namespace platf {
    * @brief Host cursor sprite metadata and straight-alpha BGRA8 pixels.
    */
   struct cursor_shape_t {
+    static constexpr std::uint16_t max_dim = 256;  ///< Largest width or height a source reports (larger sprites are cropped); matches the SDCU limit.
+
     bool visible {false};  ///< True when the cursor is visible (at least one pixel has alpha > 0).
     std::uint32_t serial {0};  ///< Native cursor shape serial for change detection.
     std::uint16_t width {0};  ///< Cursor width in pixels.

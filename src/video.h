@@ -5,8 +5,12 @@
 #pragma once
 
 // standard includes
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -811,6 +815,43 @@ namespace video {
    * @param encoder Encoder whose probed codec capabilities should be published.
    */
   void record_encoder_probe_results(const encoder_t &encoder);
+
+  /**
+   * @brief Fixed pool of capture images for the SDLL lossless capture loop.
+   *
+   * The lossless stream keeps references to captured images (pending, being encoded, last
+   * sent), so an image is handed out again only once nobody else references it. The pool never
+   * holds more than `capacity` images: when every image is in use, `pull` waits.
+   */
+  class lossless_image_pool_t {
+  public:
+    static constexpr std::size_t capacity = 6;  ///< Images per capture session.
+
+    /**
+     * @brief Hand out a free image, allocating from `disp` until the pool is full; wait while every image is in use.
+     *
+     * @param disp Display that allocates the images.
+     * @param img_out Receives the image, or null when stopped.
+     * @param stopped Polled while waiting; `true` ends the wait.
+     * @return `true` with an image, `false` when stopped.
+     */
+    bool pull(platf::display_t &disp, std::shared_ptr<platf::img_t> &img_out, const std::function<bool()> &stopped);
+
+    /**
+     * @brief Drop the pool's references; images still held elsewhere stay valid until released.
+     */
+    void clear();
+
+    /**
+     * @brief Count the images the pool holds.
+     *
+     * @return Allocated images (at most `capacity`).
+     */
+    [[nodiscard]] std::size_t allocated() const;
+
+  private:
+    std::array<std::shared_ptr<platf::img_t>, capacity> slots_;  ///< Pool images.
+  };
 
   /**
    * @brief Capture and encode video for a streaming session.
