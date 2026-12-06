@@ -108,7 +108,7 @@ namespace sds {
     return chroma_error_threshold_.load(std::memory_order_acquire);
   }
 
-  void tile_refiner_t::submit_bgra_frame(
+  bool tile_refiner_t::submit_bgra_frame(
     const std::uint8_t *bgra,
     int stride,
     int width,
@@ -116,19 +116,19 @@ namespace sds {
     std::optional<cursor_rect_t> cursor_rect
   ) {
     if (!active_.load(std::memory_order_acquire)) {
-      return;
+      return false;
     }
     if (!bgra || width <= 0 || height <= 0 || width > 16384 || height > 16384) {
-      return;
+      return false;
     }
     const std::size_t row_bytes = static_cast<std::size_t>(width) * 4u;
     if (stride < static_cast<int>(row_bytes)) {
-      return;
+      return false;
     }
 
     std::unique_lock slot_lock {slot_mutex_, std::try_to_lock};
     if (!slot_lock.owns_lock() || stopping_) {
-      return;
+      return false;
     }
 
     const std::size_t total_bytes = row_bytes * static_cast<std::size_t>(height);
@@ -152,6 +152,7 @@ namespace sds {
     has_pending_ = true;
     slot_lock.unlock();
     slot_cv_.notify_one();
+    return true;
   }
 
   void tile_refiner_t::worker_loop() {

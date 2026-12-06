@@ -121,8 +121,11 @@ namespace sds {
      * @param stride Row pitch in bytes (`>= width * 4`).
      * @param width Frame width in pixels (`1..16384`).
      * @param height Frame height in pixels (`1..16384`).
+     * @param cursor_rect Optional cursor rectangle to exclude from refinement.
+     * @return `true` when the frame was copied into the slot; `false` when it was rejected or dropped because the
+     *         refiner is inactive or stopping, the arguments are invalid, or the worker held the slot lock.
      */
-    void submit_bgra_frame(
+    bool submit_bgra_frame(
       const std::uint8_t *bgra,
       int stride,
       int width,

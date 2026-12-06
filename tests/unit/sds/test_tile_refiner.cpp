@@ -18,6 +18,7 @@
 #include <cstring>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 // local includes
@@ -496,6 +497,41 @@ TEST(TileRefinerTest, EnforcesBatchCapsAndBandwidthTokenBucket) {
   EXPECT_GT(b2.tiles.size(), 0u);
 }
 
+namespace {
+  /**
+   * @brief Submit a frame the way a capture loop would, until the worker's slot accepts it.
+   *
+   * submit_bgra_frame() never blocks: it drops the frame while the worker holds the slot lock, even just to check
+   * its wait condition. A single submission can therefore vanish, so tests resubmit until exactly one is accepted.
+   */
+  bool submit_until_accepted(sds::tile_refiner_t &refiner, const std::vector<std::uint8_t> &frame, int width, int height) {
+    const auto give_up = std::chrono::steady_clock::now() + 2s;
+    while (!refiner.submit_bgra_frame(frame.data(), width * 4, width, height)) {
+      if (std::chrono::steady_clock::now() >= give_up) {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  }
+}  // namespace
+
+TEST(TileRefinerTest, SubmitReportsWhetherTheFrameWasAccepted) {
+  std::vector<std::uint8_t> frame;
+  fill_bgra(frame, 64, 64, 30, 30, 34);
+
+  sds::tile_refiner_t refiner(false);
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));  // inactive
+  refiner.set_active(true);
+  EXPECT_TRUE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));
+  EXPECT_TRUE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));  // replaces the unconsumed frame
+  EXPECT_FALSE(refiner.submit_bgra_frame(nullptr, 64 * 4, 64, 64));
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4 - 1, 64, 64));
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 0, 64));
+  refiner.shutdown();
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));  // stopping
+}
+
 TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
   sds::tile_refiner_t refiner(true);
   refiner.set_active(true);
@@ -514,7 +550,7 @@ TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
   draw_colored_text_glyph(frame, 128, 64, 64);
 
   // First submission emits initial reset_all batch immediately to the parked poll
-  refiner.submit_bgra_frame(frame.data(), 128 * 4, 128, 128);
+  ASSERT_TRUE(submit_until_accepted(refiner, frame, 128, 128));
   ASSERT_EQ(poll_future.wait_for(2s), std::future_status::ready);
   const auto [s0, b0] = poll_future.get();
   EXPECT_EQ(s0, 200);
@@ -530,9 +566,9 @@ TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
   }));
 
   refiner.drain_for_test();
-  refiner.submit_bgra_frame(frame.data(), 128 * 4, 128, 128);
+  ASSERT_TRUE(submit_until_accepted(refiner, frame, 128, 128));
   refiner.drain_for_test();
-  refiner.submit_bgra_frame(frame.data(), 128 * 4, 128, 128);
+  ASSERT_TRUE(submit_until_accepted(refiner, frame, 128, 128));
   refiner.drain_for_test();
 
   ASSERT_EQ(tile_future.wait_for(2s), std::future_status::ready);
