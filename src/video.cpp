@@ -1599,8 +1599,10 @@ namespace video {
       last_probed_config_av1_mode = default_probe_snapshot.config_av1_mode;
     }
 
-    bool linux_has_nvidia_adapter() {
 #if defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
+    // Only called from the Linux/FreeBSD branch of available_encoders(); defining it on other
+    // platforms trips -Werror=unused-function.
+    bool linux_has_nvidia_adapter() {
       std::error_code ec;
       if (std::filesystem::exists("/dev/nvidiactl", ec)) {
         return true;
@@ -1611,10 +1613,8 @@ namespace video {
         }
       }
       return false;
-#else
-      return true;
-#endif
     }
+#endif
   }  // namespace
 
   std::vector<std::string> available_encoders() {
