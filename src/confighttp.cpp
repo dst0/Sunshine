@@ -47,7 +47,6 @@
   #include <CoreFoundation/CoreFoundation.h>
 #endif
 
-
 // local includes
 #include "config.h"
 #include "crypto.h"
@@ -2828,9 +2827,7 @@ namespace confighttp {
     server.config.port = port_https;
     configure_server_limits(server);
 
-    const auto display_addr = net::from_enum_string(config::nvhttp.origin_web_ui_allowed) == net::PC
-      ? (server.config.address == "::1" ? "[::1]"s : "127.0.0.1"s)
-      : net::get_bind_address_url_host();
+    const auto display_addr = net::from_enum_string(config::nvhttp.origin_web_ui_allowed) == net::PC ? (server.config.address == "::1" ? "[::1]"s : "127.0.0.1"s) : net::get_bind_address_url_host();
 
     auto accept_and_run = [&](auto *https_server) {
       try {

@@ -316,8 +316,7 @@ namespace sds::clipboard::x11 {
         return {};
       }
       property_t prop_val;
-      if (XGetWindowProperty(dpy, win, prop, 0, 1024, False, AnyPropertyType, &prop_val.type, &prop_val.format, &prop_val.items, &prop_val.bytes_after, &prop_val.data) != Success ||
-          prop_val.format != 8 || !prop_val.data || prop_val.items == 0) {
+      if (XGetWindowProperty(dpy, win, prop, 0, 1024, False, AnyPropertyType, &prop_val.type, &prop_val.format, &prop_val.items, &prop_val.bytes_after, &prop_val.data) != Success || prop_val.format != 8 || !prop_val.data || prop_val.items == 0) {
         return {};
       }
       return std::string(reinterpret_cast<const char *>(prop_val.data), prop_val.items);
@@ -345,18 +344,13 @@ namespace sds::clipboard::x11 {
       }
       Window cur = requestor;
       for (int depth = 0; depth < 4 && cur != None; ++depth) {
-        if (is_clipboard_manager_name(read_window_text_prop(dpy, cur, atoms.wm_name)) ||
-            is_clipboard_manager_name(read_window_text_prop(dpy, cur, atoms.net_wm_name)) ||
-            is_clipboard_manager_name(read_window_text_prop(dpy, cur, atoms.wm_class))) {
+        if (is_clipboard_manager_name(read_window_text_prop(dpy, cur, atoms.wm_name)) || is_clipboard_manager_name(read_window_text_prop(dpy, cur, atoms.net_wm_name)) || is_clipboard_manager_name(read_window_text_prop(dpy, cur, atoms.wm_class))) {
           return true;
         }
         property_t pid_prop;
-        if (atoms.net_wm_pid != None &&
-            XGetWindowProperty(dpy, cur, atoms.net_wm_pid, 0, 1, False, XA_CARDINAL, &pid_prop.type, &pid_prop.format, &pid_prop.items, &pid_prop.bytes_after, &pid_prop.data) == Success &&
-            pid_prop.format == 32 && pid_prop.items == 1 && pid_prop.data) {
+        if (atoms.net_wm_pid != None && XGetWindowProperty(dpy, cur, atoms.net_wm_pid, 0, 1, False, XA_CARDINAL, &pid_prop.type, &pid_prop.format, &pid_prop.items, &pid_prop.bytes_after, &pid_prop.data) == Success && pid_prop.format == 32 && pid_prop.items == 1 && pid_prop.data) {
           const auto pid = static_cast<std::uint64_t>(*reinterpret_cast<const unsigned long *>(pid_prop.data));
-          if (pid > 0 && (is_clipboard_manager_name(read_proc_file(pid, "comm")) ||
-                          is_clipboard_manager_name(read_proc_file(pid, "cmdline")))) {
+          if (pid > 0 && (is_clipboard_manager_name(read_proc_file(pid, "comm")) || is_clipboard_manager_name(read_proc_file(pid, "cmdline")))) {
             return true;
           }
         }
@@ -477,9 +471,24 @@ namespace sds::clipboard::x11 {
           return fail("Cannot intern atoms"sv);
         }
         atoms_ = {
-          atoms[0], atoms[1], atoms[2], atoms[3], atoms[4], atoms[5],
-          atoms[6], atoms[7], atoms[8], atoms[9], atoms[10], atoms[11],
-          atoms[12], atoms[13], atoms[14], atoms[15], atoms[16], {}
+          atoms[0],
+          atoms[1],
+          atoms[2],
+          atoms[3],
+          atoms[4],
+          atoms[5],
+          atoms[6],
+          atoms[7],
+          atoms[8],
+          atoms[9],
+          atoms[10],
+          atoms[11],
+          atoms[12],
+          atoms[13],
+          atoms[14],
+          atoms[15],
+          atoms[16],
+          {}
         };
         std::copy(atoms.begin() + 17, atoms.end(), atoms_.properties.begin());
 
@@ -580,20 +589,28 @@ namespace sds::clipboard::x11 {
         return future.get();
       }
 
-      [[nodiscard]] bool supports_file_clipboard() const override { return true; }
+      [[nodiscard]] bool supports_file_clipboard() const override {
+        return true;
+      }
 
       std::optional<std::uint64_t> file_clipboard_generation() override {
-        return file_transaction([](x11_backend_t &self, file_transaction_t &) { return std::optional {self.generation_}; });
+        return file_transaction([](x11_backend_t &self, file_transaction_t &) {
+          return std::optional {self.generation_};
+        });
       }
 
       std::optional<std::uint64_t> publish_file_clipboard(std::uint64_t expected, std::string offer, std::function<bool()> allowed) override {
-        if (!offer.starts_with("copy\n") || offer.size() > file_clipboard::offer_max) return {};
+        if (!offer.starts_with("copy\n") || offer.size() > file_clipboard::offer_max) {
+          return {};
+        }
         const auto deadline = steady::now() + write_wait;
         auto owned = std::make_shared<owned_t>();
         owned->uri_list = derive_uri_list(offer);
         owned->item.file_offer = std::move(offer);
         return file_transaction([expected, owned = std::move(owned), allowed = std::move(allowed), deadline](x11_backend_t &self, file_transaction_t &transaction) {
-          if (self.generation_ != expected || steady::now() >= deadline || !allowed()) return std::optional<std::uint64_t> {};
+          if (self.generation_ != expected || steady::now() >= deadline || !allowed()) {
+            return std::optional<std::uint64_t> {};
+          }
           const auto time = self.server_time();
           if (time == CurrentTime || !allowed() || !transaction.claim(deadline) || self.take_ownership(owned, time) != 0) {
             return std::optional<std::uint64_t> {};
@@ -700,7 +717,8 @@ namespace sds::clipboard::x11 {
               reject_pending_lazy_requests();
             }
           },
-          []() {},
+          []() {
+          },
         });
       }
 
@@ -713,7 +731,11 @@ namespace sds::clipboard::x11 {
       // be issued, wait for the actual result so it cannot succeed after a failed
       // response drops the private staging lease.
       struct file_transaction_t {
-        enum class state_e { pending, canceled, committing };
+        enum class state_e {
+          pending,
+          canceled,
+          committing
+        };
         std::atomic<state_e> state {state_e::pending};
 
         bool claim(steady::time_point deadline) {
@@ -735,22 +757,28 @@ namespace sds::clipboard::x11 {
         auto future = result->get_future();
         const auto deadline = steady::now() + write_wait;
         if (!post({[this, result, transaction, fn = std::move(fn), deadline]() {
-              if (steady::now() >= deadline) {
-                result->set_value(std::nullopt);
-                return;
-              }
-              XGrabServer(dpy_);
-              struct ungrab_t {
-                Display *display;
-                ~ungrab_t() { XUngrabServer(display); XFlush(display); }
-              } ungrab {dpy_};
-              XSync(dpy_, False);
-              XEvent event;
-              while (XCheckTypedEvent(dpy_, xfixes_event_base_ + XFixesSelectionNotify, &event)) {
-                handle_event(event);
-              }
-              result->set_value(steady::now() < deadline ? fn(*this, *transaction) : std::nullopt);
-            }, [result]() { result->set_value(std::nullopt); }})) {
+                     if (steady::now() >= deadline) {
+                       result->set_value(std::nullopt);
+                       return;
+                     }
+                     XGrabServer(dpy_);
+                     struct ungrab_t {
+                       Display *display;
+                       ~ungrab_t() {
+                         XUngrabServer(display);
+                         XFlush(display);
+                       }
+                     } ungrab {dpy_};
+                     XSync(dpy_, False);
+                     XEvent event;
+                     while (XCheckTypedEvent(dpy_, xfixes_event_base_ + XFixesSelectionNotify, &event)) {
+                       handle_event(event);
+                     }
+                     result->set_value(steady::now() < deadline ? fn(*this, *transaction) : std::nullopt);
+                   },
+                   [result]() {
+                     result->set_value(std::nullopt);
+                   }})) {
           return std::nullopt;
         }
         if (future.wait_until(deadline) != std::future_status::ready && transaction->cancel()) {
@@ -996,8 +1024,7 @@ namespace sds::clipboard::x11 {
             serve(event.xselectionrequest);
             break;
           case SelectionClear:
-            if (event.xselectionclear.window == window_ && event.xselectionclear.selection == atoms_.clipboard &&
-                XGetSelectionOwner(dpy_, atoms_.clipboard) != window_) {
+            if (event.xselectionclear.window == window_ && event.xselectionclear.selection == atoms_.clipboard && XGetSelectionOwner(dpy_, atoms_.clipboard) != window_) {
               reject_pending_lazy_requests();
               owning_ = false;
               owned_.reset();
@@ -1101,9 +1128,15 @@ namespace sds::clipboard::x11 {
       bool request_needs_lazy_pull(Window requestor, Atom target, Atom property, std::vector<std::string> &target_names) const {
         target_names.clear();
         auto describe_target = [&](Atom a) {
-          if (a == atoms_.file_offer) return "x-special/gnome-copied-files"s;
-          if (a == atoms_.uri_list) return "text/uri-list"s;
-          if (a == atoms_.image_png) return "image/png"s;
+          if (a == atoms_.file_offer) {
+            return "x-special/gnome-copied-files"s;
+          }
+          if (a == atoms_.uri_list) {
+            return "text/uri-list"s;
+          }
+          if (a == atoms_.image_png) {
+            return "image/png"s;
+          }
           return std::string {};
         };
         if (target == atoms_.multiple) {
@@ -1111,8 +1144,7 @@ namespace sds::clipboard::x11 {
             return false;
           }
           property_t pairs;
-          if (XGetWindowProperty(dpy_, requestor, property, 0, 4096, False, AnyPropertyType, &pairs.type, &pairs.format, &pairs.items, &pairs.bytes_after, &pairs.data) != Success ||
-              pairs.format != 32 || pairs.items % 2 != 0) {
+          if (XGetWindowProperty(dpy_, requestor, property, 0, 4096, False, AnyPropertyType, &pairs.type, &pairs.format, &pairs.items, &pairs.bytes_after, &pairs.data) != Success || pairs.format != 32 || pairs.items % 2 != 0) {
             return false;
           }
           const auto *atoms = reinterpret_cast<const unsigned long *>(pairs.data);
@@ -1308,8 +1340,7 @@ namespace sds::clipboard::x11 {
         const bool time_ok = request.time == CurrentTime || request.time >= own_time_;
         if (owning_ && owned_ && request.selection == atoms_.clipboard && request.owner == window_ && time_ok) {
           const bool protected_offer = owned_->lazy || owned_->item.file_offer.has_value();
-          if (protected_offer && request.target != atoms_.targets && request.target != atoms_.timestamp &&
-              is_clipboard_manager_window(dpy_, atoms_, request.requestor)) {
+          if (protected_offer && request.target != atoms_.targets && request.target != atoms_.timestamp && is_clipboard_manager_window(dpy_, atoms_, request.requestor)) {
             XSendEvent(dpy_, request.requestor, False, NoEventMask, reinterpret_cast<XEvent *>(&reply));
             XFlush(dpy_);
             return;

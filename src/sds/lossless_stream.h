@@ -7,8 +7,6 @@
 #include "lossless_codec.h"
 #include "lossless_gpu_encoder.h"
 
-#include <sds_http_rs/ffi.h>
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <sds_http_rs/ffi.h>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -101,6 +100,7 @@ namespace sds::lossless {
     );
 
     void set_active(bool active);
+
     [[nodiscard]] bool active() const {
       return active_.load(std::memory_order_acquire);
     }
@@ -229,7 +229,8 @@ namespace sds::lossless {
     struct raw_stream_handle_t {
       SdsHttpRawStream *raw = nullptr;
 
-      explicit raw_stream_handle_t(SdsHttpRawStream *r) : raw(r) {}
+      explicit raw_stream_handle_t(SdsHttpRawStream *r):
+          raw(r) {}
 
       ~raw_stream_handle_t() {
         if (raw) {
@@ -272,6 +273,7 @@ namespace sds::lossless {
 
     // Pre-encode latest-frame-wins staging slot & end-to-end ACK pacing
     static constexpr std::size_t kMaxInFlightFrames = 2;
+
     struct frame_ref_t {
       std::shared_ptr<const void> owner;
       const std::uint8_t *bgra = nullptr;

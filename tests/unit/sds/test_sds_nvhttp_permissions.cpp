@@ -219,17 +219,22 @@ TEST_F(SdsNvhttpPermissionsTest, OnClientChangedImmediatelyDeactivatesActiveMicS
     probe_sink_t(std::atomic_int &starts_ref, std::atomic_int &stops_ref):
         starts_ref(starts_ref),
         stops_ref(stops_ref) {}
+
     int start() override {
       ++starts_ref;
       return 0;
     }
+
     void write(std::span<const std::int16_t>) override {}
+
     void stop() override {
       ++stops_ref;
     }
+
     std::string_view name() const override {
       return "probe";
     }
+
     std::atomic_int &starts_ref;
     std::atomic_int &stops_ref;
   };

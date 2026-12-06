@@ -781,10 +781,16 @@ TEST_F(X11ClipboardTest, NativeFileSelectionUsesAtomicGenerationAndDoesNotEcho) 
   ASSERT_TRUE(selection);
   EXPECT_EQ(selection->file_offer, local);
   EXPECT_FALSE(backend_->read(big_limits, 3s));
-  EXPECT_FALSE(backend_->publish_file_clipboard(*baseline, remote, [] { return true; }));
-  EXPECT_FALSE(backend_->publish_file_clipboard(*latest, remote, [] { return false; }));
+  EXPECT_FALSE(backend_->publish_file_clipboard(*baseline, remote, [] {
+    return true;
+  }));
+  EXPECT_FALSE(backend_->publish_file_clipboard(*latest, remote, [] {
+    return false;
+  }));
   EXPECT_EQ(peer_.owner(), peer_.window());
-  const auto applied = backend_->publish_file_clipboard(*latest, remote, [] { return true; });
+  const auto applied = backend_->publish_file_clipboard(*latest, remote, [] {
+    return true;
+  });
   ASSERT_TRUE(applied);
   EXPECT_GT(*applied, *latest);
   const auto native = peer_.convert(target);
@@ -1039,7 +1045,9 @@ TEST_F(X11ClipboardTest, LazyOfferBlocksClipboardManagersAndHoldsNonManagersUnti
   EXPECT_EQ(pulled_fut.get(), "lazy_x11_1");
   EXPECT_EQ(pull_count.load(), 1);
 
-  backend_->complete_lazy_offer("lazy_x11_1", "copy\nfile:///tmp/staged_x11.txt", "", [] { return true; });
+  backend_->complete_lazy_offer("lazy_x11_1", "copy\nfile:///tmp/staged_x11.txt", "", [] {
+    return true;
+  });
   const auto pasted = paste_future.get();
   ASSERT_TRUE(pasted);
   EXPECT_EQ(to_string(pasted->first), "file:///tmp/staged_x11.txt\r\n");

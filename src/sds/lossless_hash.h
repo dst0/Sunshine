@@ -4,11 +4,11 @@
  */
 #pragma once
 #ifndef SDS_LOSSLESS_HASH_H
-#define SDS_LOSSLESS_HASH_H
+  #define SDS_LOSSLESS_HASH_H
 
-#include <array>
-#include <cstddef>
-#include <cstdint>
+  #include <array>
+  #include <cstddef>
+  #include <cstdint>
 
 namespace sds::lossless {
 

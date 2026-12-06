@@ -63,24 +63,38 @@ namespace sds::clipboard {
 
     // X11 backend implements native file selections and lazy on-demand offers.
     // All operations share that backend’s X11 event thread and native change counter.
-    [[nodiscard]] virtual bool supports_file_clipboard() const { return false; }
-    virtual std::optional<std::uint64_t> file_clipboard_generation() { return std::nullopt; }
-    virtual std::optional<std::uint64_t> publish_file_clipboard(std::uint64_t, std::string, std::function<bool()>) { return std::nullopt; }
+    [[nodiscard]] virtual bool supports_file_clipboard() const {
+      return false;
+    }
+
+    virtual std::optional<std::uint64_t> file_clipboard_generation() {
+      return std::nullopt;
+    }
+
+    virtual std::optional<std::uint64_t> publish_file_clipboard(std::uint64_t, std::string, std::function<bool()>) {
+      return std::nullopt;
+    }
+
     virtual void retire_file_clipboard(std::uint64_t) {}
 
     using lazy_pull_callback_t = std::function<void(std::string offer_id, std::vector<std::string> targets)>;
+
     virtual std::optional<std::uint64_t> publish_lazy_offer(
       std::uint64_t,
       std::string,
       std::string,
       lazy_pull_callback_t
-    ) { return std::nullopt; }
+    ) {
+      return std::nullopt;
+    }
+
     virtual void complete_lazy_offer(
       std::string_view,
       std::string,
       std::string,
       std::function<bool()>
     ) {}
+
     virtual void fail_lazy_offer(std::string_view) {}
 
     [[nodiscard]] virtual std::string_view name() const = 0;

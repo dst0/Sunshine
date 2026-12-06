@@ -470,7 +470,9 @@ TEST_F(SdsModuleTest, ResetFileClipboardReleasesRetiredLeasesAfterGracePeriod) {
 
 #ifdef __linux__
 TEST_F(SdsModuleTest, NativeFileClipboardReadsCompleteLocalCopyAndRejectsNonFiles) {
-  const auto allowed = [] { return true; };
+  const auto allowed = [] {
+    return true;
+  };
   const auto path = base / "synthetic.bin";
   ASSERT_TRUE(std::ofstream(path, std::ios::binary).write("A\0B", 3));
   const auto prefix = "copy\nfile://";
@@ -479,7 +481,9 @@ TEST_F(SdsModuleTest, NativeFileClipboardReadsCompleteLocalCopyAndRejectsNonFile
   ASSERT_TRUE(bundle);
   const auto expected = nlohmann::json::parse(R"({"files":[{"name":"synthetic.bin","data":"QQBC"}]})");
   EXPECT_EQ(*bundle, expected);
-  EXPECT_FALSE(sds::file_clipboard::read_offer(native, [] { return false; }));
+  EXPECT_FALSE(sds::file_clipboard::read_offer(native, [] {
+    return false;
+  }));
   EXPECT_FALSE(sds::file_clipboard::read_offer("cut\nfile://" + path.string(), allowed));
   EXPECT_FALSE(sds::file_clipboard::read_offer("copy\nfile://localhost" + path.string(), allowed));
   fs::create_symlink(path, base / "symlink.bin");
@@ -496,7 +500,9 @@ TEST_F(SdsModuleTest, NativeFileClipboardStagesPrivateFilesAndRejectsUnsafeBundl
     GTEST_SKIP() << "Needs the non-root user's actual private Linux runtime directory";
   }
   constexpr auto bundle = R"({"files":[{"name":"synthetic.bin","data":"QQBC"},{"name":"empty.txt","data":""}]})";
-  const auto allowed = [] { return true; };
+  const auto allowed = [] {
+    return true;
+  };
   auto staged = sds::file_clipboard::stage(bundle, allowed);
   ASSERT_TRUE(staged);
   const auto offer = sds::file_clipboard::native_offer(*staged);
@@ -510,7 +516,9 @@ TEST_F(SdsModuleTest, NativeFileClipboardStagesPrivateFilesAndRejectsUnsafeBundl
   EXPECT_EQ(file.st_size, 3);
   EXPECT_FALSE(sds::file_clipboard::read_offer(offer, allowed)) << "receiving then recopying a staged path never echoes";
   auto stop = std::atomic_int {0};
-  EXPECT_FALSE(sds::file_clipboard::stage(bundle, [&] { return stop++ < 3; }));
+  EXPECT_FALSE(sds::file_clipboard::stage(bundle, [&] {
+    return stop++ < 3;
+  }));
   for (const auto invalid : {
          R"({"files":[{"name":"../escape","data":"QQBC"}]})",
          R"({"files":[{"name":"a","data":"YR=="}]})",
@@ -527,7 +535,9 @@ TEST_F(SdsModuleTest, NativeFileClipboardStagesPrivateFilesAndRejectsUnsafeBundl
 }
 
 TEST_F(SdsModuleTest, NativeFileClipboardRejectsCredentialAndSunshineConfigPaths) {
-  const auto allowed = [] { return true; };
+  const auto allowed = [] {
+    return true;
+  };
   const auto offer_for = [](const fs::path &p) {
     return "copy\nfile://" + p.string();
   };
@@ -1019,8 +1029,14 @@ TEST_F(SdsModuleTest, ObservedZeroActiveTransitionCannotBeErasedByAFreshReconnec
   std::promise<void> release;
   auto released = release.get_future().share();
   bool opened = false;
-  auto cleanup = util::fail_guard([&]() { if (!opened) release.set_value(); });
-  ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() { released.wait(); }));
+  auto cleanup = util::fail_guard([&]() {
+    if (!opened) {
+      release.set_value();
+    }
+  });
+  ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() {
+    released.wait();
+  }));
   auto stale = call_async(sds::op_e::outbox_list, req(CERT_A));
   // The observer already captured an all-streams-ended event. A newer stream is visible
   // by the time the callback receives it, so consulting stream_active() here loses history.
@@ -1043,8 +1059,15 @@ TEST_F(SdsModuleTest, ReconnectedUploadSurvivesDelayedCleanupOfTheOldStream) {
   std::promise<void> release;
   auto released = release.get_future().share();
   bool opened = false;
-  auto cleanup = util::fail_guard([&]() { if (!opened) release.set_value(); });
-  ASSERT_TRUE(sds::post_to_control_worker_for_test([&entered, released]() { entered.set_value(); released.wait(); }));
+  auto cleanup = util::fail_guard([&]() {
+    if (!opened) {
+      release.set_value();
+    }
+  });
+  ASSERT_TRUE(sds::post_to_control_worker_for_test([&entered, released]() {
+    entered.set_value();
+    released.wait();
+  }));
   EXPECT_EQ(started.wait_for(5s), std::future_status::ready);
   set_streaming(CERT_A, false);
   sds::on_stream_state(CERT_A, false);

@@ -271,8 +271,14 @@ namespace sds::lossless {
     // Self-contained BLAKE3-256 implementation (per official spec)
     // -------------------------------------------------------------------------
     constexpr std::array<std::uint32_t, 8> BLAKE3_IV {
-      0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-      0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+      0x6A09E667u,
+      0xBB67AE85u,
+      0x3C6EF372u,
+      0xA54FF53Au,
+      0x510E527Fu,
+      0x9B05688Cu,
+      0x1F83D9ABu,
+      0x5BE0CD19u,
     };
 
     constexpr std::uint32_t CHUNK_START = 1u << 0;
@@ -284,7 +290,22 @@ namespace sds::lossless {
     constexpr std::size_t BLAKE3_CHUNK_LEN = 1024;
 
     constexpr std::array<std::uint8_t, 16> MSG_PERMUTATION {
-      2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
+      2,
+      6,
+      3,
+      10,
+      7,
+      0,
+      4,
+      13,
+      1,
+      11,
+      12,
+      5,
+      9,
+      14,
+      15,
+      8
     };
 
     inline std::uint32_t rotr32(std::uint32_t x, int n) {
@@ -334,9 +355,18 @@ namespace sds::lossless {
       }
 
       std::array<std::uint32_t, 16> state {
-        cv[0], cv[1], cv[2], cv[3],
-        cv[4], cv[5], cv[6], cv[7],
-        BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
         static_cast<std::uint32_t>(counter),
         static_cast<std::uint32_t>(counter >> 32),
         static_cast<std::uint32_t>(block_len),
@@ -362,12 +392,12 @@ namespace sds::lossless {
     }
 
 #ifdef SDS_HAVE_NEON
-    template <int N>
+    template<int N>
     inline uint32x4_t rotr32_neon(uint32x4_t x) {
       return vsriq_n_u32(vshlq_n_u32(x, 32 - N), x, N);
     }
 
-    template <>
+    template<>
     inline uint32x4_t rotr32_neon<16>(uint32x4_t x) {
       return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
     }
@@ -448,10 +478,22 @@ namespace sds::lossless {
 
         const std::uint32_t flags = (blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u);
         uint32x4_t s[16] {
-          cv[0], cv[1], cv[2], cv[3],
-          cv[4], cv[5], cv[6], cv[7],
-          iv0, iv1, iv2, iv3,
-          s12_init, s13_init, s14_init, vdupq_n_u32(flags),
+          cv[0],
+          cv[1],
+          cv[2],
+          cv[3],
+          cv[4],
+          cv[5],
+          cv[6],
+          cv[7],
+          iv0,
+          iv1,
+          iv2,
+          iv3,
+          s12_init,
+          s13_init,
+          s14_init,
+          vdupq_n_u32(flags),
         };
 
         for (int r = 0; r < 7; ++r) {
@@ -517,14 +559,12 @@ namespace sds::lossless {
       return supported;
     }
 
-    template <int N>
-    __attribute__((target("avx2")))
-    inline __m256i rotr32_avx2(__m256i x) {
+    template<int N>
+    __attribute__((target("avx2"))) inline __m256i rotr32_avx2(__m256i x) {
       return _mm256_or_si256(_mm256_srli_epi32(x, N), _mm256_slli_epi32(x, 32 - N));
     }
 
-    __attribute__((target("avx2")))
-    inline void g_avx2(
+    __attribute__((target("avx2"))) inline void g_avx2(
       __m256i s[16],
       std::size_t a,
       std::size_t b,
@@ -545,8 +585,7 @@ namespace sds::lossless {
       s[b] = rotr32_avx2<7>(_mm256_xor_si256(s[b], s[c]));
     }
 
-    __attribute__((target("avx2")))
-    inline __m256i load_pair_avx2(const std::uint8_t *lo_p, const std::uint8_t *hi_p) {
+    __attribute__((target("avx2"))) inline __m256i load_pair_avx2(const std::uint8_t *lo_p, const std::uint8_t *hi_p) {
       const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(lo_p));
       const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(hi_p));
       return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
@@ -555,8 +594,7 @@ namespace sds::lossless {
     /**
      * @brief Compress 8 contiguous 1024-byte BLAKE3 chunks in parallel across 8 AVX2 lanes.
      */
-    __attribute__((target("avx2")))
-    void blake3_compress_8x_avx2(
+    __attribute__((target("avx2"))) void blake3_compress_8x_avx2(
       const std::uint8_t *input,
       std::uint64_t counter_base,
       std::array<std::array<std::uint32_t, 8>, 8> &out_cvs
@@ -581,12 +619,72 @@ namespace sds::lossless {
       const __m256i iv2 = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[2]));
       const __m256i iv3 = _mm256_set1_epi32(static_cast<int>(BLAKE3_IV[3]));
       const __m256i shuf16 = _mm256_set_epi8(
-        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
-        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2
+        13,
+        12,
+        15,
+        14,
+        9,
+        8,
+        11,
+        10,
+        5,
+        4,
+        7,
+        6,
+        1,
+        0,
+        3,
+        2,
+        13,
+        12,
+        15,
+        14,
+        9,
+        8,
+        11,
+        10,
+        5,
+        4,
+        7,
+        6,
+        1,
+        0,
+        3,
+        2
       );
       const __m256i shuf8 = _mm256_set_epi8(
-        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
-        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1
+        12,
+        15,
+        14,
+        13,
+        8,
+        11,
+        10,
+        9,
+        4,
+        7,
+        6,
+        5,
+        0,
+        3,
+        2,
+        1,
+        12,
+        15,
+        14,
+        13,
+        8,
+        11,
+        10,
+        9,
+        4,
+        7,
+        6,
+        5,
+        0,
+        3,
+        2,
+        1
       );
 
       for (std::size_t blk = 0; blk < 16; ++blk) {
@@ -619,10 +717,22 @@ namespace sds::lossless {
 
         const std::uint32_t flags = (blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u);
         __m256i s[16] {
-          cv[0], cv[1], cv[2], cv[3],
-          cv[4], cv[5], cv[6], cv[7],
-          iv0, iv1, iv2, iv3,
-          s12_init, s13_init, s14_init, _mm256_set1_epi32(static_cast<int>(flags)),
+          cv[0],
+          cv[1],
+          cv[2],
+          cv[3],
+          cv[4],
+          cv[5],
+          cv[6],
+          cv[7],
+          iv0,
+          iv1,
+          iv2,
+          iv3,
+          s12_init,
+          s13_init,
+          s14_init,
+          _mm256_set1_epi32(static_cast<int>(flags)),
         };
 
         for (int r = 0; r < 7; ++r) {
@@ -688,8 +798,7 @@ namespace sds::lossless {
       return supported;
     }
 
-    __attribute__((target("avx512f,avx512bw,avx512vl")))
-    inline void g_avx512(
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) inline void g_avx512(
       __m512i s[16],
       std::size_t a,
       std::size_t b,
@@ -708,8 +817,7 @@ namespace sds::lossless {
       s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 7);
     }
 
-    __attribute__((target("avx512f,avx512bw,avx512vl")))
-    inline __m512i load_quad_avx512(
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) inline __m512i load_quad_avx512(
       const std::uint8_t *p0,
       const std::uint8_t *p1,
       const std::uint8_t *p2,
@@ -725,8 +833,7 @@ namespace sds::lossless {
     /**
      * @brief Compress 16 contiguous 1024-byte BLAKE3 chunks in parallel across 16 AVX-512 lanes.
      */
-    __attribute__((target("avx512f,avx512bw,avx512vl")))
-    void blake3_compress_16x_avx512(
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) void blake3_compress_16x_avx512(
       const std::uint8_t *input,
       std::uint64_t counter_base,
       std::array<std::array<std::uint32_t, 8>, 16> &out_cvs
@@ -777,10 +884,22 @@ namespace sds::lossless {
 
         const std::uint32_t flags = (blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u);
         __m512i s[16] {
-          cv[0], cv[1], cv[2], cv[3],
-          cv[4], cv[5], cv[6], cv[7],
-          iv0, iv1, iv2, iv3,
-          s12_init, s13_init, s14_init, _mm512_set1_epi32(static_cast<int>(flags)),
+          cv[0],
+          cv[1],
+          cv[2],
+          cv[3],
+          cv[4],
+          cv[5],
+          cv[6],
+          cv[7],
+          iv0,
+          iv1,
+          iv2,
+          iv3,
+          s12_init,
+          s13_init,
+          s14_init,
+          _mm512_set1_epi32(static_cast<int>(flags)),
         };
 
         for (int r = 0; r < 7; ++r) {
@@ -956,7 +1075,7 @@ namespace sds::lossless {
             continue;
           }
 #else
-#ifdef SDS_HAVE_X86_AVX512
+  #ifdef SDS_HAVE_X86_AVX512
           if (use_avx512 && chunk_state_.len() == 0 && input_len >= 16u * BLAKE3_CHUNK_LEN) {
             std::array<std::array<std::uint32_t, 8>, 16> cvs {};
             const std::uint64_t base_counter = chunk_state_.chunk_counter;
@@ -966,8 +1085,8 @@ namespace sds::lossless {
             input_len -= 16u * BLAKE3_CHUNK_LEN;
             continue;
           }
-#endif
-#ifdef SDS_HAVE_X86_AVX2
+  #endif
+  #ifdef SDS_HAVE_X86_AVX2
           if (use_avx2 && chunk_state_.len() == 0 && input_len >= 8u * BLAKE3_CHUNK_LEN) {
             std::array<std::array<std::uint32_t, 8>, 8> cvs {};
             const std::uint64_t base_counter = chunk_state_.chunk_counter;
@@ -977,7 +1096,7 @@ namespace sds::lossless {
             input_len -= 8u * BLAKE3_CHUNK_LEN;
             continue;
           }
-#endif
+  #endif
 #endif
 
           const std::size_t want = BLAKE3_CHUNK_LEN - chunk_state_.len();
@@ -999,7 +1118,7 @@ namespace sds::lossless {
       }
 
     private:
-      template <std::size_t N>
+      template<std::size_t N>
       void commit_simd_batch(
         const std::array<std::array<std::uint32_t, 8>, N> &cvs,
         std::uint64_t base_counter,
@@ -1140,10 +1259,18 @@ namespace sds::lossless {
     for (; x + 4 <= width; x += 4) {
       const std::uint8_t *s = bgra + static_cast<std::size_t>(x) * 4u;
       std::uint8_t *d = dst + static_cast<std::size_t>(x) * 3u;
-      d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
-      d[3] = s[6]; d[4] = s[5]; d[5] = s[4];
-      d[6] = s[10]; d[7] = s[9]; d[8] = s[8];
-      d[9] = s[14]; d[10] = s[13]; d[11] = s[12];
+      d[0] = s[2];
+      d[1] = s[1];
+      d[2] = s[0];
+      d[3] = s[6];
+      d[4] = s[5];
+      d[5] = s[4];
+      d[6] = s[10];
+      d[7] = s[9];
+      d[8] = s[8];
+      d[9] = s[14];
+      d[10] = s[13];
+      d[11] = s[12];
     }
     for (; x < width; ++x) {
       const std::uint8_t *s = bgra + static_cast<std::size_t>(x) * 4u;
@@ -1175,10 +1302,18 @@ namespace sds::lossless {
       for (; x + 4 <= width; x += 4) {
         const std::uint8_t *s = row + static_cast<std::size_t>(x) * 4u;
         std::uint8_t *d = dst + static_cast<std::size_t>(x) * 3u;
-        d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
-        d[3] = s[6]; d[4] = s[5]; d[5] = s[4];
-        d[6] = s[10]; d[7] = s[9]; d[8] = s[8];
-        d[9] = s[14]; d[10] = s[13]; d[11] = s[12];
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[6];
+        d[4] = s[5];
+        d[5] = s[4];
+        d[6] = s[10];
+        d[7] = s[9];
+        d[8] = s[8];
+        d[9] = s[14];
+        d[10] = s[13];
+        d[11] = s[12];
       }
       for (; x < width; ++x) {
         const std::uint8_t *s = row + static_cast<std::size_t>(x) * 4u;

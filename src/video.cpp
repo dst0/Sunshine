@@ -1672,12 +1672,7 @@ namespace video {
       session_hevc_requested = false;
       session_adapter_overridden = false;
       const auto current_dev = platf::resolve_render_device();
-      if (last_probe_used_override &&
-          default_probe_snapshot.valid &&
-          default_probe_snapshot.render_device == current_dev &&
-          default_probe_snapshot.config_encoder == config::video.encoder &&
-          default_probe_snapshot.config_hevc_mode == config::video.hevc_mode &&
-          default_probe_snapshot.config_av1_mode == config::video.av1_mode) {
+      if (last_probe_used_override && default_probe_snapshot.valid && default_probe_snapshot.render_device == current_dev && default_probe_snapshot.config_encoder == config::video.encoder && default_probe_snapshot.config_hevc_mode == config::video.hevc_mode && default_probe_snapshot.config_av1_mode == config::video.av1_mode) {
         restore_default_snapshot_unlocked();
       } else if (last_probe_used_override) {
         chosen_encoder = nullptr;
@@ -2248,10 +2243,7 @@ namespace video {
       int logical_w,
       int logical_h
     ) {
-      if (encoder.name != "vaapi"sv ||
-          !encoder.hevc[encoder_t::PASSED] ||
-          !encoder.hevc[encoder_t::DYNAMIC_RANGE] ||
-          config.videoFormat != 1) {
+      if (encoder.name != "vaapi"sv || !encoder.hevc[encoder_t::PASSED] || !encoder.hevc[encoder_t::DYNAMIC_RANGE] || config.videoFormat != 1) {
         BOOST_LOG(error) << "Packed YCoCg-R P010 requires VAAPI HEVC 10-bit support"sv;
         return std::nullopt;
       }
@@ -3493,8 +3485,7 @@ namespace video {
               pkt.serial = cur_shape.serial;
               pkt.hot_x = cur_shape.hot_x;
               pkt.hot_y = cur_shape.hot_y;
-              if (cur_shape.visible && !cur_shape.bgra.empty() &&
-                  cur_shape.width > 0 && cur_shape.height > 0) {
+              if (cur_shape.visible && !cur_shape.bgra.empty() && cur_shape.width > 0 && cur_shape.height > 0) {
                 pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
                 pkt.width = cur_shape.width;
                 pkt.height = cur_shape.height;
@@ -3513,8 +3504,7 @@ namespace video {
         }
 
         if (frame_captured && img) {
-          if (!img->is_vram_only && img->data && img->pixel_pitch == 4 &&
-              img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {
+          if (!img->is_vram_only && img->data && img->pixel_pitch == 4 && img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {
             const auto tp = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
             const auto ts = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count();
             sds::submit_lossless_bgra_frame_shared(

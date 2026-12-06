@@ -8,13 +8,12 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <string>
-
 #include <src/config.h>
 #include <src/platform/common.h>
 #include <src/process.h>
 #include <src/video.h>
 #include <src/video_packed444.h>
+#include <string>
 
 #ifdef SUNSHINE_BUILD_X11
   #include <src/platform/linux/misc.h>

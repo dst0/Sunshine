@@ -1434,13 +1434,13 @@ namespace platf {
    * @brief Hardware render adapter metadata advertised to paired clients.
    */
   struct render_adapter_t {
-    std::string id;                   ///< Canonical device path (e.g. /dev/dri/by-path/pci-...-render).
-    std::string name;                 ///< Human-readable GPU name with PCI slot.
-    std::string vendor;               ///< Short vendor label or PCI vendor hex ID.
-    bool is_default;                  ///< True when matching the host default encoder render device.
-    std::string pci_slot {};          ///< Canonical PCI bus ID (e.g. "0000:02:00.0") when available.
-    std::string vendor_id {};         ///< Lowercase PCI vendor hex ID (e.g. "1002").
-    std::string device_id {};         ///< Lowercase PCI device hex ID (e.g. "73bf").
+    std::string id;  ///< Canonical device path (e.g. /dev/dri/by-path/pci-...-render).
+    std::string name;  ///< Human-readable GPU name with PCI slot.
+    std::string vendor;  ///< Short vendor label or PCI vendor hex ID.
+    bool is_default;  ///< True when matching the host default encoder render device.
+    std::string pci_slot {};  ///< Canonical PCI bus ID (e.g. "0000:02:00.0") when available.
+    std::string vendor_id {};  ///< Lowercase PCI vendor hex ID (e.g. "1002").
+    std::string device_id {};  ///< Lowercase PCI device hex ID (e.g. "73bf").
     bool is_capture_default = false;  ///< True when matching the active host display/X11 capture GPU.
   };
 

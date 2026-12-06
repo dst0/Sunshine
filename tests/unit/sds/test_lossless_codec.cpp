@@ -54,8 +54,14 @@ namespace {
   // Independent scalar reference BLAKE3-256 (per official spec) for SIMD parity verification.
   std::array<std::uint8_t, 32> ref_blake3_256_incremental(const std::uint8_t *data, std::size_t len, std::size_t slice_len) {
     constexpr std::array<std::uint32_t, 8> iv {
-      0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-      0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+      0x6A09E667u,
+      0xBB67AE85u,
+      0x3C6EF372u,
+      0xA54FF53Au,
+      0x510E527Fu,
+      0x9B05688Cu,
+      0x1F83D9ABu,
+      0x5BE0CD19u,
     };
     constexpr std::array<std::uint8_t, 16> perm {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
     constexpr std::uint32_t kChunkStart = 1u << 0;
@@ -67,12 +73,12 @@ namespace {
       return (x >> n) | (x << (32 - n));
     };
     auto compress = [&](
-      const std::array<std::uint32_t, 8> &cv,
-      const std::uint8_t blk[64],
-      std::uint8_t blk_len,
-      std::uint64_t counter,
-      std::uint32_t flags
-    ) {
+                      const std::array<std::uint32_t, 8> &cv,
+                      const std::uint8_t blk[64],
+                      std::uint8_t blk_len,
+                      std::uint64_t counter,
+                      std::uint32_t flags
+                    ) {
       std::array<std::uint32_t, 16> m {};
       for (std::size_t i = 0; i < 16; ++i) {
         m[i] = static_cast<std::uint32_t>(blk[i * 4 + 0]) |
@@ -81,8 +87,18 @@ namespace {
                (static_cast<std::uint32_t>(blk[i * 4 + 3]) << 24);
       }
       std::array<std::uint32_t, 16> s {
-        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        iv[0], iv[1], iv[2], iv[3],
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        iv[0],
+        iv[1],
+        iv[2],
+        iv[3],
         static_cast<std::uint32_t>(counter),
         static_cast<std::uint32_t>(counter >> 32),
         static_cast<std::uint32_t>(blk_len),
@@ -273,20 +289,76 @@ TEST(LosslessHash, Crc32cStandardAndCombine) {
 TEST(LosslessHash, Blake3OfficialVectors) {
   const auto empty = sds::lossless::blake3_hash(nullptr, 0);
   const std::array<std::uint8_t, 32> expected_empty {
-    0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
-    0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
-    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
-    0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+    0xaf,
+    0x13,
+    0x49,
+    0xb9,
+    0xf5,
+    0xf9,
+    0xa1,
+    0xa6,
+    0xa0,
+    0x40,
+    0x4d,
+    0xea,
+    0x36,
+    0xdc,
+    0xc9,
+    0x49,
+    0x9b,
+    0xcb,
+    0x25,
+    0xc9,
+    0xad,
+    0xc1,
+    0x12,
+    0xb7,
+    0xcc,
+    0x9a,
+    0x93,
+    0xca,
+    0xe4,
+    0x1f,
+    0x32,
+    0x62,
   };
   EXPECT_EQ(empty, expected_empty);
 
   const std::uint8_t abc[3] {'a', 'b', 'c'};
   const auto h_abc = sds::lossless::blake3_hash(abc, 3);
   const std::array<std::uint8_t, 32> expected_abc {
-    0x64, 0x37, 0xb3, 0xac, 0x38, 0x46, 0x51, 0x33,
-    0xff, 0xb6, 0x3b, 0x75, 0x27, 0x3a, 0x8d, 0xb5,
-    0x48, 0xc5, 0x58, 0x46, 0x5d, 0x79, 0xdb, 0x03,
-    0xfd, 0x35, 0x9c, 0x6c, 0xd5, 0xbd, 0x9d, 0x85,
+    0x64,
+    0x37,
+    0xb3,
+    0xac,
+    0x38,
+    0x46,
+    0x51,
+    0x33,
+    0xff,
+    0xb6,
+    0x3b,
+    0x75,
+    0x27,
+    0x3a,
+    0x8d,
+    0xb5,
+    0x48,
+    0xc5,
+    0x58,
+    0x46,
+    0x5d,
+    0x79,
+    0xdb,
+    0x03,
+    0xfd,
+    0x35,
+    0x9c,
+    0x6c,
+    0xd5,
+    0xbd,
+    0x9d,
+    0x85,
   };
   EXPECT_EQ(h_abc, expected_abc);
 }
@@ -298,9 +370,7 @@ TEST(LosslessCodec, MultiFrameScrollAndOddDimsRoundtrip) {
   auto f2 = f1;
   // Scroll up by 40 rows
   for (int y = 0; y < h - 40; ++y) {
-    std::memcpy(f2.data() + static_cast<std::size_t>(y) * w * 4u,
-                f1.data() + static_cast<std::size_t>(y + 40) * w * 4u,
-                static_cast<std::size_t>(w) * 4u);
+    std::memcpy(f2.data() + static_cast<std::size_t>(y) * w * 4u, f1.data() + static_cast<std::size_t>(y + 40) * w * 4u, static_cast<std::size_t>(w) * 4u);
   }
 
   sds::lossless::cpu_encoder_t enc(2);
@@ -347,7 +417,19 @@ TEST(LosslessHash, Blake3MultiChunkBoundarySizes) {
 
 TEST(LosslessHash, Blake3SimdMultiChunkParity) {
   const std::array<std::size_t, 13> sizes {
-    0u, 1024u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 24576u, 32768u, 32769u, 131072u, 1048577u
+    0u,
+    1024u,
+    4096u,
+    4097u,
+    8192u,
+    8193u,
+    16384u,
+    16385u,
+    24576u,
+    32768u,
+    32769u,
+    131072u,
+    1048577u
   };
   std::vector<std::uint8_t> data(sizes.back());
   std::uint32_t rng = 0x13579BDFu;
@@ -372,9 +454,7 @@ TEST(LosslessCodec, ScrollDownZeroDirtyAndMalformedKeyframeRejection) {
   auto f2 = f1;
   // Scroll down by 32 rows
   for (int y = h - 1; y >= 32; --y) {
-    std::memcpy(f2.data() + static_cast<std::size_t>(y) * w * 4u,
-                f1.data() + static_cast<std::size_t>(y - 32) * w * 4u,
-                static_cast<std::size_t>(w) * 4u);
+    std::memcpy(f2.data() + static_cast<std::size_t>(y) * w * 4u, f1.data() + static_cast<std::size_t>(y - 32) * w * 4u, static_cast<std::size_t>(w) * 4u);
   }
 
   sds::lossless::cpu_encoder_t enc(2);
@@ -427,9 +507,7 @@ TEST(LosslessCodec, IncrementalCrcMatchesFullFrameAndRoundtrips) {
   // 40-row upward scroll + dirty bottom band + extra dirty patch
   auto f3 = f2;
   for (int y = 0; y < h - 40; ++y) {
-    std::memcpy(f3.data() + static_cast<std::size_t>(y) * stride,
-                f2.data() + static_cast<std::size_t>(y + 40) * stride,
-                static_cast<std::size_t>(stride));
+    std::memcpy(f3.data() + static_cast<std::size_t>(y) * stride, f2.data() + static_cast<std::size_t>(y + 40) * stride, static_cast<std::size_t>(stride));
   }
   const auto bottom = make_pattern_bgra(w, 40, 88);
   std::memcpy(f3.data() + static_cast<std::size_t>(h - 40) * stride, bottom.data(), bottom.size());
@@ -452,8 +530,18 @@ TEST(LosslessCodec, IncrementalCrcMatchesFullFrameAndRoundtrips) {
     std::vector<std::uint8_t> pkt;
     sds::lossless::encode_stats_t estats {};
     ASSERT_TRUE(enc.encode_frame(
-      seq[i]->data(), stride, w, h, i + 1, (i + 1) * 16666,
-      sds::lossless::hash_algo_e::crc32c, i == 0, pkt, &estats)) << "frame " << i;
+      seq[i]->data(),
+      stride,
+      w,
+      h,
+      i + 1,
+      (i + 1) * 16666,
+      sds::lossless::hash_algo_e::crc32c,
+      i == 0,
+      pkt,
+      &estats
+    )) << "frame "
+       << i;
 
     sds::lossless::frame_header_t hdr {};
     ASSERT_TRUE(sds::lossless::parse_frame_header(pkt.data(), pkt.size(), hdr));
@@ -461,10 +549,15 @@ TEST(LosslessCodec, IncrementalCrcMatchesFullFrameAndRoundtrips) {
     std::vector<std::uint32_t> fresh_rows(static_cast<std::size_t>(h));
     for (int y = 0; y < h; ++y) {
       fresh_rows[static_cast<std::size_t>(y)] = sds::lossless::crc32c_rgb24_from_bgra_row(
-        seq[i]->data() + static_cast<std::size_t>(y) * stride, w);
+        seq[i]->data() + static_cast<std::size_t>(y) * stride,
+        w
+      );
     }
     const std::uint32_t fresh_crc = sds::lossless::crc32c_combine_rows(
-      fresh_rows.data(), fresh_rows.size(), static_cast<std::uint64_t>(w) * 3ULL);
+      fresh_rows.data(),
+      fresh_rows.size(),
+      static_cast<std::uint64_t>(w) * 3ULL
+    );
     const std::uint32_t hdr_crc =
       static_cast<std::uint32_t>(hdr.frame_hash[0]) |
       (static_cast<std::uint32_t>(hdr.frame_hash[1]) << 8) |
@@ -567,6 +660,7 @@ TEST(LosslessGpuEncoder, GpuVsCpuBitExactParity) {
     sds::lossless::hash_algo_e hash_algo;
     bool force_keyframe;
   };
+
   const std::array<step_t, 4> steps {{
     {&f1, 1, 1000, sds::lossless::hash_algo_e::crc32c, true},
     {&f2, 2, 2000, sds::lossless::hash_algo_e::crc32c, false},
@@ -585,11 +679,31 @@ TEST(LosslessGpuEncoder, GpuVsCpuBitExactParity) {
     sds::lossless::encode_stats_t cpu_stats {};
 
     ASSERT_TRUE(gpu_enc->encode_frame(
-      s.frame->data(), stride, w, h, s.frame_id, s.ts_us, s.hash_algo, s.force_keyframe, gpu_pkt, &gpu_stats
-    )) << "frame " << (i + 1);
+      s.frame->data(),
+      stride,
+      w,
+      h,
+      s.frame_id,
+      s.ts_us,
+      s.hash_algo,
+      s.force_keyframe,
+      gpu_pkt,
+      &gpu_stats
+    )) << "frame "
+       << (i + 1);
     ASSERT_TRUE(cpu_enc.encode_frame(
-      s.frame->data(), stride, w, h, s.frame_id, s.ts_us, s.hash_algo, s.force_keyframe, cpu_pkt, &cpu_stats
-    )) << "frame " << (i + 1);
+      s.frame->data(),
+      stride,
+      w,
+      h,
+      s.frame_id,
+      s.ts_us,
+      s.hash_algo,
+      s.force_keyframe,
+      cpu_pkt,
+      &cpu_stats
+    )) << "frame "
+       << (i + 1);
 
     if (i == 1) {
       EXPECT_EQ(gpu_stats.dirty_tiles, 0u);
@@ -726,9 +840,7 @@ TEST(LosslessCodec, ScrollDetectFastPathAndExactMatch) {
   // Actual 32-row upward scroll -> detects CopyRect
   auto f_scroll = f1;
   for (int y = 0; y < h - 32; ++y) {
-    std::memcpy(f_scroll.data() + static_cast<std::size_t>(y) * stride,
-                f1.data() + static_cast<std::size_t>(y + 32) * stride,
-                static_cast<std::size_t>(stride));
+    std::memcpy(f_scroll.data() + static_cast<std::size_t>(y) * stride, f1.data() + static_cast<std::size_t>(y + 32) * stride, static_cast<std::size_t>(stride));
   }
   const auto rects = sds::lossless::detect_scroll_copy_rects(f1.data(), stride, f_scroll.data(), stride, w, h);
   EXPECT_FALSE(rects.empty());
@@ -761,17 +873,25 @@ TEST(LosslessGpuEncoder, HybridSwitchingBitExact) {
   stamp(f_small2, 320, 120, 20, 20, 120);  // <= 8 dirty tiles
   auto f_scroll = f_small2;
   for (int y = 0; y < h - 40; ++y) {
-    std::memcpy(f_scroll.data() + static_cast<std::size_t>(y) * stride,
-                f_small2.data() + static_cast<std::size_t>(y + 40) * stride,
-                static_cast<std::size_t>(stride));
+    std::memcpy(f_scroll.data() + static_cast<std::size_t>(y) * stride, f_small2.data() + static_cast<std::size_t>(y + 40) * stride, static_cast<std::size_t>(stride));
   }
   stamp(f_scroll, 0, h - 40, w, 40, 200);
   auto f_small3 = f_scroll;
   stamp(f_small3, 96, 96, 16, 16, 33);
 
   const std::vector<const std::vector<std::uint8_t> *> seq {
-    &base, &f_small1, &f_large1, &f_static, &f_small2, &f_scroll,
-    &f_small3, &f_small3, &base, &f_small1, &f_large1, &f_small2
+    &base,
+    &f_small1,
+    &f_large1,
+    &f_static,
+    &f_small2,
+    &f_scroll,
+    &f_small3,
+    &f_small3,
+    &base,
+    &f_small1,
+    &f_large1,
+    &f_small2
   };
 
   auto run_hybrid = [&](std::unique_ptr<sds::lossless::encoder_backend_t> large) {
@@ -780,8 +900,18 @@ TEST(LosslessGpuEncoder, HybridSwitchingBitExact) {
     std::vector<std::uint8_t> pkt;
     for (std::size_t i = 0; i < seq.size(); ++i) {
       ASSERT_TRUE(hybrid->encode_frame(
-        seq[i]->data(), stride, w, h, i + 1, (i + 1) * 16666,
-        sds::lossless::hash_algo_e::crc32c, i == 0, pkt, nullptr)) << "frame " << i;
+        seq[i]->data(),
+        stride,
+        w,
+        h,
+        i + 1,
+        (i + 1) * 16666,
+        sds::lossless::hash_algo_e::crc32c,
+        i == 0,
+        pkt,
+        nullptr
+      )) << "frame "
+         << i;
       sds::lossless::decode_stats_t dstats {};
       ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats)) << "frame " << i;
       EXPECT_TRUE(dstats.hash_verified);
@@ -1221,17 +1351,37 @@ TEST(LosslessCodec, HybridAdaptiveMode) {
   auto f_full = make_pattern_bgra(w, h, 99);
 
   auto adaptive = sds::lossless::make_hybrid_encoder_backend(
-    sds::lossless::make_cpu_encoder_backend(2), -1);
+    sds::lossless::make_cpu_encoder_backend(2),
+    -1
+  );
   sds::lossless::cpu_decoder_t dec(2);
   std::vector<std::uint8_t> pkt;
 
   const std::array<const std::vector<std::uint8_t> *, 9> seq {
-    &f0, &f_full, &f_med, &f_full, &f_med, &f_full, &f_med, &f_full, &f_med
+    &f0,
+    &f_full,
+    &f_med,
+    &f_full,
+    &f_med,
+    &f_full,
+    &f_med,
+    &f_full,
+    &f_med
   };
   for (std::size_t i = 0; i < seq.size(); ++i) {
     ASSERT_TRUE(adaptive->encode_frame(
-      seq[i]->data(), stride, w, h, i + 1, (i + 1) * 16666,
-      sds::lossless::hash_algo_e::crc32c, i == 0, pkt, nullptr)) << "frame " << i;
+      seq[i]->data(),
+      stride,
+      w,
+      h,
+      i + 1,
+      (i + 1) * 16666,
+      sds::lossless::hash_algo_e::crc32c,
+      i == 0,
+      pkt,
+      nullptr
+    )) << "frame "
+       << i;
     sds::lossless::decode_stats_t dstats {};
     ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats)) << "frame " << i;
     EXPECT_TRUE(dstats.hash_verified);
@@ -1239,8 +1389,17 @@ TEST(LosslessCodec, HybridAdaptiveMode) {
   }
   adaptive->reset();
   ASSERT_TRUE(adaptive->encode_frame(
-    f0.data(), stride, w, h, 20, 20 * 16666,
-    sds::lossless::hash_algo_e::blake3, true, pkt, nullptr));
+    f0.data(),
+    stride,
+    w,
+    h,
+    20,
+    20 * 16666,
+    sds::lossless::hash_algo_e::blake3,
+    true,
+    pkt,
+    nullptr
+  ));
   sds::lossless::decode_stats_t dstats {};
   ASSERT_TRUE(dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &dstats));
   EXPECT_TRUE(dstats.hash_matched);

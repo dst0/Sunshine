@@ -89,10 +89,7 @@ namespace {
       tile.h = read_u16_le(p + off + 10);
       const std::uint32_t len = read_u32_le(p + off + 12);
       off += sds::tile_wire::TILE_HEADER_SIZE;
-      if (tile.w == 0 || tile.w > sds::tile_wire::TILE_SIZE ||
-          tile.h == 0 || tile.h > sds::tile_wire::TILE_SIZE ||
-          len > sds::tile_wire::MAX_TILE_PAYLOAD ||
-          off + len > bin.size()) {
+      if (tile.w == 0 || tile.w > sds::tile_wire::TILE_SIZE || tile.h == 0 || tile.h > sds::tile_wire::TILE_SIZE || len > sds::tile_wire::MAX_TILE_PAYLOAD || off + len > bin.size()) {
         return false;
       }
       if (len == 0) {
@@ -150,6 +147,7 @@ TEST(TileQoiTest, RoundTripsSyntheticTextAndGradients) {
     int w;
     int h;
   };
+
   const std::array<case_dim, 3> dims {{{1, 1}, {17, 13}, {64, 64}}};
 
   for (const auto &d : dims) {
@@ -234,12 +232,33 @@ TEST(TileQoiTest, RejectsMalformedTruncatedOversizedAndRgbaStreams) {
   // Explicit QOI_OP_RGBA (0xFF) stream on 1x1 must be rejected
   {
     std::vector<std::uint8_t> rgba_qoi {
-      'q', 'o', 'i', 'f',
-      0, 0, 0, 1,
-      0, 0, 0, 1,
-      3, 0,
-      0xFF, 10, 20, 30, 255,
-      0, 0, 0, 0, 0, 0, 0, 1
+      'q',
+      'o',
+      'i',
+      'f',
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      3,
+      0,
+      0xFF,
+      10,
+      20,
+      30,
+      255,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1
     };
     EXPECT_FALSE(sds::tile_qoi::qoi_decode_rgb24(rgba_qoi.data(), rgba_qoi.size(), 1, 1, out));
   }
@@ -525,17 +544,23 @@ TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
 
   // end_stream -> 409, expire -> 204, shutdown -> 503
   int status_409 = 0;
-  ASSERT_TRUE(refiner.poll_at("client-409", now + 5s, now, [&](int s, std::string) { status_409 = s; }));
+  ASSERT_TRUE(refiner.poll_at("client-409", now + 5s, now, [&](int s, std::string) {
+    status_409 = s;
+  }));
   refiner.end_stream("client-409");
   EXPECT_EQ(status_409, 409);
 
   int status_204 = 0;
-  ASSERT_TRUE(refiner.poll_at("client-204", now + 1s, now, [&](int s, std::string) { status_204 = s; }));
+  ASSERT_TRUE(refiner.poll_at("client-204", now + 1s, now, [&](int s, std::string) {
+    status_204 = s;
+  }));
   refiner.expire(now + 2s);
   EXPECT_EQ(status_204, 204);
 
   int status_503 = 0;
-  ASSERT_TRUE(refiner.poll_at("client-503", now + 5s, now, [&](int s, std::string) { status_503 = s; }));
+  ASSERT_TRUE(refiner.poll_at("client-503", now + 5s, now, [&](int s, std::string) {
+    status_503 = s;
+  }));
   refiner.shutdown();
   EXPECT_EQ(status_503, 503);
 }

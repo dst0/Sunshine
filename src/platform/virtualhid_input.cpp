@@ -1138,15 +1138,15 @@ namespace platf {
    * @brief Global libvirtualhid devices shared by clients.
    */
   struct input_raw_t {
-#ifdef __linux__
+  #ifdef __linux__
     const bool private_input = std::getenv("SUNSHINE_PRIVATE_X11_INPUT") != nullptr;  ///< Explicit service opt-in.
     virtualhid::input_context_t virtualhid = private_input ? virtualhid::input_context_t {nullptr} : virtualhid::input_context_t {};  ///< Never open host input in private mode.
-  #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
     std::unique_ptr<x11_virtual_input::session_t> x11 = private_input ? std::make_unique<x11_virtual_input::session_t>() : nullptr;  ///< Dedicated Xvfb input.
-  #endif
-#else
+    #endif
+  #else
     virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
-#endif
+  #endif
   };
 
   namespace {
@@ -1175,17 +1175,17 @@ namespace platf {
    */
   input_t input() {
     auto input = input_t {new input_raw_t {}};
-#ifdef __linux__
+  #ifdef __linux__
     if (input->private_input) {
-  #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
       if (input->x11 && *input->x11) {
         BOOST_LOG(info) << "Input is confined to the private X11 desktop"sv;
         return input;
       }
-  #endif
+    #endif
       BOOST_LOG(error) << "Private X11 input unavailable; host input remains disabled"sv;
     }
-#endif
+  #endif
     return input;
   }
 

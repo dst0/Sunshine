@@ -86,7 +86,9 @@ namespace sds {
 
   bool worker_t::wait_until_stopping(std::chrono::milliseconds timeout) {
     std::unique_lock lock {mutex_};
-    return cv_.wait_for(lock, timeout, [this]() { return stopping_; });
+    return cv_.wait_for(lock, timeout, [this]() {
+      return stopping_;
+    });
   }
 
   bool worker_t::on_worker_thread() const {

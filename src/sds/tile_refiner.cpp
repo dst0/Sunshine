@@ -252,9 +252,7 @@ namespace sds {
           const int rec_g = clamp_u8(ys[k] + dg_chroma);
           const int rec_b = clamp_u8(ys[k] + db_chroma);
 
-          if (std::abs(orig_r[k] - rec_r) >= threshold ||
-              std::abs(orig_g[k] - rec_g) >= threshold ||
-              std::abs(orig_b[k] - rec_b) >= threshold) {
+          if (std::abs(orig_r[k] - rec_r) >= threshold || std::abs(orig_g[k] - rec_g) >= threshold || std::abs(orig_b[k] - rec_b) >= threshold) {
             return true;
           }
         }
@@ -452,8 +450,7 @@ namespace sds {
               }
             }
 
-            if (tile_qoi::qoi_encode_rgb24(scratch_rgb_.data(), tile_w * 3, tile_w, tile_h, scratch_qoi_) &&
-                scratch_qoi_.size() <= tile_wire::MAX_TILE_PAYLOAD) {
+            if (tile_qoi::qoi_encode_rgb24(scratch_rgb_.data(), tile_w * 3, tile_w, tile_h, scratch_qoi_) && scratch_qoi_.size() <= tile_wire::MAX_TILE_PAYLOAD) {
               erase_invalidation_locked(key);
               enqueue_tile_locked(tx, ty, tile_w, tile_h, std::move(scratch_qoi_));
             } else if (state.client_active) {
