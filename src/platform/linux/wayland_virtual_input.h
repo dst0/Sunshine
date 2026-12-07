@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -413,10 +414,9 @@ namespace platf::wayland_virtual_input {
         return;
       }
 
-      registry_listener_state state {this};
       static constexpr wl_registry_listener reg_listener = {
         .global = [](void *data, wl_registry *reg, std::uint32_t name, const char *iface, std::uint32_t ver) {
-          auto *s = static_cast<registry_listener_state *>(data)->self;
+          auto *s = static_cast<session_t *>(data);
           const std::string_view iface_sv {iface};
           if (iface_sv == wl_seat_interface.name && !s->seat_) {
             s->seat_ = static_cast<wl_seat *>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 7u)));
@@ -438,8 +438,10 @@ namespace platf::wayland_virtual_input {
         reset_all();
         return;
       }
-      wl_registry_add_listener(registry_, &reg_listener, &state);
+      wl_registry_add_listener(registry_, &reg_listener, this);
       wl_display_roundtrip(display_.get());
+      wl_registry_destroy(registry_);
+      registry_ = nullptr;
 
       if (!seat_ || !ptr_mgr_ || !kbd_mgr_) {
         reset_all();
@@ -552,6 +554,7 @@ namespace platf::wayland_virtual_input {
             return;
           }
           last_unicode_cp_ = cp;
+          zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
         }
         const auto t = now_ms();
         zwp_virtual_keyboard_v1_key(keyboard_, t, unicode_evdev_key, WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -561,10 +564,6 @@ namespace platf::wayland_virtual_input {
     }
 
   private:
-    struct registry_listener_state {
-      session_t *self;
-    };
-
     struct wl_disconnect_t {
       void operator()(wl_display *d) const {
         if (d) wl_display_disconnect(d);

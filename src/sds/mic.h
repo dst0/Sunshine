@@ -405,6 +405,13 @@ namespace sds::mic {
   void set_sink_provider(sink_provider_t provider);
 
   /**
+   * @brief Whether a virtual microphone sink can currently be created by the active provider.
+   *
+   * @return True when the provider defines `available` and `create` and `available()` returns true.
+   */
+  bool sink_available();
+
+  /**
    * @brief Whether to advertise `SS_FF_SDS_MIC` and accept `SETUP streamid=mic` for a client.
    *
    * @param client_cert PEM certificate of the client.

@@ -192,7 +192,7 @@ namespace sds::file_clipboard {
       }
       if (part == ".ssh" || part == ".gnupg" || part == "Xauthority" ||
           (prev_part == ".config" && (part == "sunshine" || part.ends_with("-sunshine"))) ||
-          (part.starts_with("sds-") && (part.ends_with("-sunshine") || part.ends_with("-display")))) {
+          (part.starts_with("sds-") && (part.ends_with("-sunshine") || part.ends_with("-display") || part.ends_with("-wayland")))) {
         return true;
       }
       return false;

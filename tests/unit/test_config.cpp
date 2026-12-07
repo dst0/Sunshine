@@ -484,3 +484,27 @@ INSTANTIATE_TEST_SUITE_P(
     StreamResolutionCapCase {100, 100, 10000, 2, true, 100, 2}
   )
 );
+
+TEST_F(ConfigPersistenceTest, EnforcesUnprivilegedBasePortRange) {
+  const auto saved_port = config::sunshine.port;
+  const auto saved_origins = config::sunshine.csrf_allowed_origins;
+  const auto restore = util::fail_guard([&]() {
+    config::sunshine.port = saved_port;
+    config::sunshine.csrf_allowed_origins = saved_origins;
+  });
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  for (const int rejected : {1019, 1028, 65515}) {
+    config::sunshine.port = 47989;
+    config::apply_config_for_test(std::format("port = {}\n", rejected));
+    EXPECT_EQ(config::sunshine.port, 47989) << rejected;
+  }
+
+  for (const int accepted : {1029, 65514}) {
+    config::sunshine.port = 47989;
+    config::apply_config_for_test(std::format("port = {}\n", accepted));
+    EXPECT_EQ(config::sunshine.port, static_cast<std::uint16_t>(accepted)) << accepted;
+  }
+}

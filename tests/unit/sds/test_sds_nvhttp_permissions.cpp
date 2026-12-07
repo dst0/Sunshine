@@ -332,3 +332,54 @@ TEST_F(SdsNvhttpPermissionsTest, ValidatesTileRefinementThresholdQueryContract) 
   EXPECT_FALSE(nvhttp::test_support::validate_tile_refinement_params("1", std::string_view {"10"}, false, "ycocgr_p010_a1", enabled, threshold, err));
   EXPECT_EQ(err, "sdsTileRefinement cannot be combined with HDR or sdsChromaMode");
 }
+
+TEST_F(SdsNvhttpPermissionsTest, ZeroArgStartProbesMicSinkAvailability) {
+  const auto saved_sds = config::sds;
+  auto restore = util::fail_guard([&]() {
+    sds::stop();
+    sds::set_mic_available(false);
+    sds::mic::set_sink_provider({});
+    config::sds = saved_sds;
+  });
+
+  config::sds.clipboard = false;
+  config::sds.file_transfer = false;
+  config::sds.file_inbox_dir = (base / "inbox").string();
+  config::sds.file_outbox_dir = (base / "outbox").string();
+
+  std::atomic_int available_calls {0};
+  std::atomic_bool sink_ok {true};
+  sds::mic::set_sink_provider({
+    [&]() {
+      ++available_calls;
+      return sink_ok.load();
+    },
+    []() -> std::unique_ptr<sds::mic::sink_t> {
+      return nullptr;
+    },
+  });
+
+  // Enabled and sink available -> "mic" advertised.
+  config::sds.mic_passthrough = true;
+  sink_ok = true;
+  EXPECT_TRUE(sds::mic::sink_available());
+  ASSERT_EQ(sds::start(), 0);
+  EXPECT_EQ(sds::server_features(), "mic");
+  sds::stop();
+
+  // Enabled but sink unavailable -> "mic" absent.
+  sink_ok = false;
+  EXPECT_FALSE(sds::mic::sink_available());
+  ASSERT_EQ(sds::start(), 0);
+  EXPECT_EQ(sds::server_features().find("mic"), std::string::npos);
+  sds::stop();
+
+  // Disabled -> "mic" absent and provider available() is not probed at startup.
+  config::sds.mic_passthrough = false;
+  sink_ok = true;
+  const int calls_before = available_calls.load();
+  ASSERT_EQ(sds::start(), 0);
+  EXPECT_EQ(available_calls.load(), calls_before);
+  EXPECT_EQ(sds::server_features().find("mic"), std::string::npos);
+  sds::stop();
+}

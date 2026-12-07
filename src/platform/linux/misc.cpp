@@ -1360,6 +1360,11 @@ namespace platf {
       return nvfbc_display_names();
     }
 #endif
+#ifdef SUNSHINE_BUILD_DRM
+    if (sources[source::KMS]) {
+      return kms_display_names(hwdevice_type);
+    }
+#endif
     const auto backend = active_display_backend();
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11] && backend == "x11") {
@@ -1369,11 +1374,6 @@ namespace platf {
 #ifdef SUNSHINE_BUILD_WAYLAND
     if (sources[source::WAYLAND] && (backend.empty() || backend == "wayland")) {
       return wl_display_names();
-    }
-#endif
-#ifdef SUNSHINE_BUILD_DRM
-    if (sources[source::KMS]) {
-      return kms_display_names(hwdevice_type);
     }
 #endif
 #ifdef SUNSHINE_BUILD_X11
@@ -1530,7 +1530,7 @@ namespace platf {
 
     // Avoid mutating config directly if Portal needs to run in fallback capture mode.
     std::string selected_capture = config::video.capture;
-    const bool auto_capture = selected_capture.empty() || selected_capture == "auto" || selected_capture == "dual";
+    bool auto_capture = selected_capture.empty() || selected_capture == "auto" || selected_capture == "dual";
 
     // When Portal is explicitly selected, probe it first so other capture methods can be considered for fallback capture.
 #ifdef SUNSHINE_BUILD_PORTAL
@@ -1540,6 +1540,7 @@ namespace platf {
       if (!portal_available && selected_capture == "portal") {
         // Continue probing for fallback capture methods.
         selected_capture.clear();
+        auto_capture = true;
       }
     }
 #endif

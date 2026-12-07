@@ -3109,3 +3109,35 @@ TEST_F(ConfigHttpTest, SilentSocketsFromOnePeerDoNotLockOutTheWebUi) {
   EXPECT_EQ(admin.request("GET", "/auth-test", "", auth_headers)->status_code, "200 OK");
   EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {2});
 }
+
+TEST_F(ConfigHttpTest, CSRFTokenGenerationFailureReturns500WithSecurityHeaders) {
+  const auto restore = util::fail_guard([]() {
+    confighttp::reset_csrf_token_generator_for_testing();
+  });
+  confighttp::set_csrf_token_generator_for_testing([](const std::string &) -> std::optional<std::string> {
+    return std::nullopt;
+  });
+
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+
+  const auto response = client->request("GET", "/csrf-token-test", "", headers);
+  ASSERT_EQ(response->status_code, "500 Internal Server Error");
+
+  const auto content_type = response->header.find("Content-Type");
+  ASSERT_NE(content_type, response->header.end());
+  EXPECT_EQ(content_type->second, "application/json");
+
+  const auto xfo = response->header.find("X-Frame-Options");
+  ASSERT_NE(xfo, response->header.end());
+  EXPECT_EQ(xfo->second, "DENY");
+
+  const auto csp = response->header.find("Content-Security-Policy");
+  ASSERT_NE(csp, response->header.end());
+  EXPECT_EQ(csp->second, confighttp::WEB_UI_CSP);
+
+  const auto json_body = nlohmann::json::parse(response->content.string());
+  EXPECT_EQ(json_body.at("status_code").get<int>(), 500);
+  EXPECT_FALSE(json_body.at("status").get<bool>());
+  EXPECT_EQ(json_body.at("error").get<std::string>(), "Internal Server Error");
+}
