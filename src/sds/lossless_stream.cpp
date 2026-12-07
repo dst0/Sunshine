@@ -89,6 +89,14 @@ namespace sds::lossless {
         return large_ != nullptr && large_->is_gpu();
       }
 
+      std::string device_info() const override {
+        return large_ ? large_->device_info() : std::string {};
+      }
+
+      bool supports_dmabuf() const override {
+        return large_ != nullptr && large_->supports_dmabuf();
+      }
+
       void reset() override {
         cpu_.reset();
         if (large_) {
@@ -203,6 +211,34 @@ namespace sds::lossless {
           update_cpu_ema(elapsed_us / static_cast<double>(dirty_count), total_tiles);
         }
         large_ref_valid_ = false;
+        return ok;
+      }
+
+      bool encode_frame_dmabuf(
+        const dmabuf_frame_t &frame,
+        std::uint64_t frame_id,
+        std::uint64_t capture_ts_us,
+        hash_algo_e hash_algo,
+        bool force_keyframe,
+        std::vector<std::uint8_t> &out_packet,
+        encode_stats_t *out_stats
+      ) override {
+        if (!large_ || !large_->supports_dmabuf()) {
+          return false;
+        }
+        const bool need_keyframe = force_keyframe || !large_ref_valid_;
+        const bool ok = large_->encode_frame_dmabuf(
+          frame,
+          frame_id,
+          capture_ts_us,
+          hash_algo,
+          need_keyframe,
+          out_packet,
+          out_stats
+        );
+        // Reset CPU reference so any later RAM-path frame starts with a fresh keyframe.
+        cpu_.reset();
+        large_ref_valid_ = ok;
         return ok;
       }
 
@@ -395,10 +431,14 @@ namespace sds::lossless {
     }
     hash_algo_.store(static_cast<std::uint8_t>(hash_algo), std::memory_order_release);
     force_keyframe_.store(true, std::memory_order_release);
+    dmabuf_failed_.store(false, std::memory_order_release);
   }
 
   void lossless_stream_t::set_active(bool active) {
     const bool prev = active_.exchange(active, std::memory_order_acq_rel);
+    if (!prev && active) {
+      dmabuf_failed_.store(false, std::memory_order_release);
+    }
     if (prev && !active) {
       session_epoch_.fetch_add(1, std::memory_order_acq_rel);
       client_cursor_requested_.store(false, std::memory_order_release);
@@ -620,6 +660,47 @@ namespace sds::lossless {
       has_pending_ = true;
     }
     slot_cv_.notify_one();
+  }
+
+  void lossless_stream_t::submit_dmabuf_frame(
+    std::shared_ptr<const void> owner,
+    const dmabuf_frame_t &frame,
+    std::uint64_t capture_ts_us
+  ) {
+    if (!active_.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (!owner || frame.fds[0] < 0 ||
+        frame.width <= 0 || frame.height <= 0 ||
+        frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM ||
+        frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u) {
+      return;
+    }
+
+    frame_ref_t next;
+    next.owner = std::move(owner);
+    next.w = frame.width;
+    next.h = frame.height;
+    next.ts_us = capture_ts_us;
+    next.is_dmabuf = true;
+    next.dmabuf = frame;
+
+    frame_ref_t displaced;
+    {
+      std::lock_guard lock {slot_mutex_};
+      if (stopping_) {
+        return;
+      }
+      std::swap(displaced, pending_frame_);
+      pending_frame_ = std::move(next);
+      has_pending_ = true;
+    }
+    slot_cv_.notify_one();
+  }
+
+  bool lossless_stream_t::prefers_cpu() const {
+    std::lock_guard lock {config_mutex_};
+    return encoder_pref_ == "cpu";
   }
 
   void lossless_stream_t::on_client_bytes(const std::uint8_t *data, std::size_t len) {
@@ -860,6 +941,12 @@ namespace sds::lossless {
         std::lock_guard lock {config_mutex_};
         if (!encoder_) {
           encoder_ = select_encoder_backend(encoder_pref_, hybrid_max_cpu_tiles_);
+          if (encoder_ && encoder_->is_gpu()) {
+            const auto dev_info = encoder_->device_info();
+            if (!dev_info.empty()) {
+              BOOST_LOG(info) << "SDLL Vulkan device: " << dev_info;
+            }
+          }
         }
         local_enc.swap(encoder_);
       }
@@ -881,18 +968,37 @@ namespace sds::lossless {
       if (local_enc && !stale_before_encode && has_live_raw) {
         keyframe = force_keyframe_.exchange(false, std::memory_order_acq_rel);
         const auto algo = static_cast<hash_algo_e>(hash_algo_.load(std::memory_order_acquire));
-        encoded = local_enc->encode_frame(
-          work_frame_.bgra,
-          work_frame_.stride,
-          work_frame_.w,
-          work_frame_.h,
-          next_fid,
-          work_frame_.ts_us,
-          algo,
-          keyframe,
-          packet_buf_,
-          &encode_stats
-        );
+        if (work_frame_.is_dmabuf) {
+          if (local_enc->supports_dmabuf()) {
+            encoded = local_enc->encode_frame_dmabuf(
+              work_frame_.dmabuf,
+              next_fid,
+              work_frame_.ts_us,
+              algo,
+              keyframe,
+              packet_buf_,
+              &encode_stats
+            );
+          } else {
+            encoded = false;
+          }
+          if (!encoded) {
+            dmabuf_failed_.store(true, std::memory_order_release);
+          }
+        } else {
+          encoded = local_enc->encode_frame(
+            work_frame_.bgra,
+            work_frame_.stride,
+            work_frame_.w,
+            work_frame_.h,
+            next_fid,
+            work_frame_.ts_us,
+            algo,
+            keyframe,
+            packet_buf_,
+            &encode_stats
+          );
+        }
       }
 
       const bool stale_epoch = (session_epoch_.load(std::memory_order_acquire) != epoch) ||

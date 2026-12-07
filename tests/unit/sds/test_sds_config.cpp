@@ -69,6 +69,7 @@ TEST(SdsConfigDefaultsTest, MatchTheDesign) {
   EXPECT_TRUE(defaults.file_inbox_dir.empty());
   EXPECT_TRUE(defaults.file_outbox_dir.empty());
   EXPECT_TRUE(defaults.default_permissions.empty());
+  EXPECT_EQ(defaults.lossless_zero_copy, "auto");
 }
 
 TEST(SdsConfigByteSizeTest, ParsesBinarySuffixes) {
@@ -169,4 +170,15 @@ TEST_F(SdsConfigTest, ParsesAndBoundsChecksHybridCpuCutoff) {
     config::apply_config_for_test(std::string {"lossless_hybrid_max_cpu_tiles = "} + bad + "\n");
     EXPECT_EQ(config::sds.lossless_hybrid_max_cpu_tiles, -1) << "input=" << bad;
   }
+}
+
+TEST_F(SdsConfigTest, ParsesAndValidatesLosslessZeroCopy) {
+  config::apply_config_for_test("lossless_zero_copy = disabled\n");
+  EXPECT_EQ(config::sds.lossless_zero_copy, "disabled");
+
+  config::apply_config_for_test("lossless_zero_copy = auto\n");
+  EXPECT_EQ(config::sds.lossless_zero_copy, "auto");
+
+  config::apply_config_for_test("lossless_zero_copy = bogus_mode\n");
+  EXPECT_EQ(config::sds.lossless_zero_copy, "auto");
 }

@@ -139,6 +139,27 @@ namespace sds::lossless {
     );
 
     /**
+     * @brief Zero-copy latest-frame-wins Linux DMA-BUF submission holding a shared frame owner.
+     */
+    void submit_dmabuf_frame(
+      std::shared_ptr<const void> owner,
+      const dmabuf_frame_t &frame,
+      std::uint64_t capture_ts_us
+    );
+
+    /**
+     * @brief True if the session requested CPU-only lossless encoding.
+     */
+    [[nodiscard]] bool prefers_cpu() const;
+
+    /**
+     * @brief True if a DMA-BUF encode failed so capture should fall back to RAM for this session.
+     */
+    [[nodiscard]] bool dmabuf_failed() const {
+      return dmabuf_failed_.load(std::memory_order_acquire);
+    }
+
+    /**
      * @brief Apply control bytes as if they came from the attached stream (in-process callers and tests).
      *
      * Bytes received from an upgraded socket go through `on_stream_bytes`, which ignores
@@ -263,6 +284,7 @@ namespace sds::lossless {
     std::atomic_uint64_t session_epoch_ {1};
     std::atomic_bool client_cursor_requested_ {false};
     std::atomic_uint64_t cursor_generation_ {0};
+    std::atomic_bool dmabuf_failed_ {false};
 
     mutable std::mutex config_mutex_;
     std::string session_cert_;
@@ -279,8 +301,17 @@ namespace sds::lossless {
       int w = 0;
       int h = 0;
       std::uint64_t ts_us = 0;
+      bool is_dmabuf = false;
+      dmabuf_frame_t dmabuf {};
 
       [[nodiscard]] bool valid() const {
+        if (is_dmabuf) {
+          return owner != nullptr &&
+                 dmabuf.fds[0] >= 0 &&
+                 w > 0 &&
+                 h > 0 &&
+                 dmabuf.pitches[0] >= static_cast<std::uint32_t>(w) * 4u;
+        }
         return bgra != nullptr && w > 0 && h > 0 && stride >= w * 4;
       }
 
@@ -291,6 +322,8 @@ namespace sds::lossless {
         w = 0;
         h = 0;
         ts_us = 0;
+        is_dmabuf = false;
+        dmabuf = dmabuf_frame_t {};
       }
     };
 
