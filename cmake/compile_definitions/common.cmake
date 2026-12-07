@@ -134,6 +134,8 @@ list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
 set(SDS_SOURCES
         "${CMAKE_SOURCE_DIR}/src/sds/auth.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/auth.h"
+        "${CMAKE_SOURCE_DIR}/src/sds/build_info.cpp"
+        "${CMAKE_SOURCE_DIR}/src/sds/build_info.h"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard.h"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend.h"

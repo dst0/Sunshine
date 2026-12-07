@@ -1,0 +1,291 @@
+/**
+ * @file tests/unit/sds/test_sds_build_info.cpp
+ * @brief Tests for `sds::build_info` sanitization, parsing, and paired `/serverinfo` emission.
+ */
+
+// test includes
+#include "../../tests_common.h"
+#include "sds_test_utils.h"
+
+// standard includes
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#ifndef _WIN32
+  #include <sys/stat.h>
+#endif
+
+// lib includes
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
+#include <Simple-Web-Server/client_http.hpp>
+#include <Simple-Web-Server/client_https.hpp>
+
+// local includes
+#include <src/config.h>
+#include <src/crypto.h>
+#include <src/nvhttp.h>
+#include <src/sds/build_info.h>
+
+namespace fs = std::filesystem;
+namespace pt = boost::property_tree;
+using namespace std::literals;
+
+namespace {
+  using https_client_t = SimpleWeb::Client<SimpleWeb::HTTPS>;
+  using http_client_t = SimpleWeb::Client<SimpleWeb::HTTP>;
+
+  /**
+   * @brief Credentials written to disk for verifying HTTPS server and client tests.
+   */
+  struct credential_files_t {
+    std::string cert_pem;  ///< Canonical PEM certificate.
+    fs::path cert;  ///< Certificate file path.
+    fs::path key;  ///< Private key file path.
+  };
+
+  /**
+   * @brief Fixture exercising paired HTTPS vs plain HTTP `/serverinfo` build telemetry.
+   */
+  class SdsBuildInfoServerTest: public BaseTest {
+  protected:
+    void SetUp() override {
+      BaseTest::SetUp();
+      base_ = test_utils::sds::scratch_dir("sds_build_info");
+      saved_state_file_ = config::nvhttp.file_state;
+      saved_fresh_state_ = config::sunshine.flags[config::flag::FRESH_STATE];
+      config::nvhttp.file_state = (base_ / "state.json").string();
+      config::sunshine.flags[config::flag::FRESH_STATE] = false;
+      nvhttp::test_support::reset_client_state();
+
+      server_creds_ = write_creds("server", crypto::gen_creds("Sunshine BuildInfo Test Server", 2048));
+      client_creds_ = write_creds("client", crypto::gen_creds("Sunshine BuildInfo Test Client", 2048));
+      ASSERT_FALSE(nvhttp::test_support::add_client("test-client", client_creds_.cert_pem, true).empty());
+
+      https_server_ = nvhttp::test_support::make_verifying_https_server(
+        server_creds_.cert.string(),
+        server_creds_.key.string(),
+        handler_scope_
+      );
+      https_server_->config.address = "127.0.0.1";
+      https_server_->config.port = 0;
+      https_server_->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_https;
+
+      std::promise<unsigned short> https_port_promise;
+      auto https_port_future = https_port_promise.get_future();
+      https_thread_ = std::jthread([this, promise = std::move(https_port_promise)]() mutable {
+        https_server_->start([&promise](unsigned short port) {
+          promise.set_value(port);
+        });
+      });
+      ASSERT_EQ(https_port_future.wait_for(10s), std::future_status::ready);
+      https_port_ = https_port_future.get();
+
+      http_server_ = nvhttp::test_support::make_http_server();
+      http_server_->config.address = "127.0.0.1";
+      http_server_->config.port = 0;
+      http_server_->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_http;
+
+      std::promise<unsigned short> http_port_promise;
+      auto http_port_future = http_port_promise.get_future();
+      http_thread_ = std::jthread([this, promise = std::move(http_port_promise)]() mutable {
+        http_server_->start([&promise](unsigned short port) {
+          promise.set_value(port);
+        });
+      });
+      ASSERT_EQ(http_port_future.wait_for(10s), std::future_status::ready);
+      http_port_ = http_port_future.get();
+    }
+
+    void TearDown() override {
+      sds::set_build_info_override_for_test(std::nullopt);
+      if (https_server_) {
+        https_server_->stop();
+      }
+      if (https_thread_.joinable()) {
+        https_thread_.join();
+      }
+      https_server_.reset();
+
+      if (http_server_) {
+        http_server_->stop();
+      }
+      if (http_thread_.joinable()) {
+        http_thread_.join();
+      }
+      http_server_.reset();
+
+      nvhttp::test_support::reset_client_state();
+      config::nvhttp.file_state = saved_state_file_;
+      config::sunshine.flags[config::flag::FRESH_STATE] = saved_fresh_state_;
+
+      std::error_code ec;
+      fs::remove_all(base_, ec);
+      BaseTest::TearDown();
+    }
+
+    credential_files_t write_creds(const std::string &prefix, const crypto::creds_t &creds) {
+      credential_files_t out;
+      out.cert_pem = creds.x509;
+      out.cert = base_ / (prefix + ".cert.pem");
+      out.key = base_ / (prefix + ".key.pem");
+      std::ofstream(out.cert) << creds.x509;
+      std::ofstream(out.key) << creds.pkey;
+      return out;
+    }
+
+    fs::path base_;  ///< Scratch directory.
+    std::string saved_state_file_;  ///< Restored state file path.
+    bool saved_fresh_state_ = false;  ///< Restored fresh-state flag.
+    credential_files_t server_creds_;  ///< Server TLS credentials.
+    credential_files_t client_creds_;  ///< Client mTLS credentials.
+    std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope_;  ///< Handler lifetime scope.
+    std::unique_ptr<SimpleWeb::ServerBase<nvhttp::SunshineHTTPS>> https_server_;  ///< Paired HTTPS server.
+    std::jthread https_thread_;  ///< HTTPS server thread.
+    unsigned short https_port_ = 0;  ///< Bound HTTPS port.
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> http_server_;  ///< Plain HTTP server.
+    std::jthread http_thread_;  ///< HTTP server thread.
+    unsigned short http_port_ = 0;  ///< Bound HTTP port.
+  };
+
+  pt::ptree parse_xml(const std::string &xml) {
+    pt::ptree tree;
+    std::istringstream ss(xml);
+    pt::read_xml(ss, tree);
+    return tree;
+  }
+}  // namespace
+
+TEST(SdsBuildInfoTest, SanitizesCommitsAndVersions) {
+  EXPECT_EQ(sds::sanitize_build_commit("  49339115AECD34BD7BE802EF7EB6CD69D0D75A64 \n"), "49339115aecd34bd7be802ef7eb6cd69d0d75a64");
+  EXPECT_EQ(sds::sanitize_build_commit("abcdef1"), "abcdef1");
+  EXPECT_TRUE(sds::sanitize_build_commit("abc123").empty());
+  EXPECT_TRUE(sds::sanitize_build_commit("49339115-dirty").empty());
+  EXPECT_TRUE(sds::sanitize_build_commit("zzzzzzzz").empty());
+  EXPECT_TRUE(sds::sanitize_build_commit(std::string(65, 'a')).empty());
+
+  EXPECT_EQ(sds::sanitize_build_version(" 2026.1207.113000+sds "), "2026.1207.113000+sds");
+  EXPECT_TRUE(sds::sanitize_build_version("").empty());
+  EXPECT_TRUE(sds::sanitize_build_version("2026.1207 bad").empty());
+  EXPECT_TRUE(sds::sanitize_build_version("2026\n1207").empty());
+  EXPECT_TRUE(sds::sanitize_build_version(std::string(65, '1')).empty());
+}
+
+TEST(SdsBuildInfoTest, ParsesBuildInfoFileContent) {
+  const auto parsed = sds::parse_build_info_text(
+    "source=dst0/Sunshine main\n"
+    "commit=49339115AECD34BD7BE802EF7EB6CD69D0D75A64\n"
+    "pr_head=7c174e98\n"
+    "build_version=2026.1206.49339115\n"
+    "built=2026-12-05T13:39:50Z\n"
+  );
+  EXPECT_EQ(parsed.commit, "49339115aecd34bd7be802ef7eb6cd69d0d75a64");
+  EXPECT_EQ(parsed.version, "2026.1206.49339115");
+
+  const auto invalid = sds::parse_build_info_text(
+    "commit=49339115aecd34bd7be802ef7eb6cd69d0d75a64\n"
+    "commit=not-hex\n"
+    "build_version=bad version\n"
+  );
+  EXPECT_EQ(invalid.commit, "49339115aecd34bd7be802ef7eb6cd69d0d75a64");
+  EXPECT_TRUE(invalid.version.empty());
+}
+
+TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
+  const auto tmp = test_utils::sds::scratch_dir("sds_build_info_fs");
+  const auto info_path = tmp / "BUILD-INFO.txt";
+
+  // 1. Valid regular BUILD-INFO.txt
+  {
+    std::ofstream out(info_path);
+    out << "commit=abcdef0123456789abcdef0123456789abcdef01\n"
+        << "build_version=2026.1207.234500\n";
+  }
+  const auto ok = sds::read_build_info_from_dir(tmp);
+  EXPECT_EQ(ok.commit, "abcdef0123456789abcdef0123456789abcdef01");
+  EXPECT_EQ(ok.version, "2026.1207.234500");
+
+  // 2. Oversized BUILD-INFO.txt (>4096 bytes) must be rejected
+  {
+    std::ofstream out(info_path, std::ios::binary);
+    out << "commit=abcdef0123456789abcdef0123456789abcdef01\n# ";
+    out << std::string(5000, 'x') << '\n';
+  }
+  const auto big = sds::read_build_info_from_dir(tmp);
+  EXPECT_TRUE(big.commit.empty());
+
+  // 3. Symlinked BUILD-INFO.txt must be refused by O_NOFOLLOW
+  fs::remove(info_path);
+  const auto real_target = tmp / "real.txt";
+  {
+    std::ofstream out(real_target);
+    out << "commit=abcdef0123456789abcdef0123456789abcdef01\n";
+  }
+  std::error_code ec;
+  fs::create_symlink(real_target, info_path, ec);
+  if (!ec) {
+    const auto sym = sds::read_build_info_from_dir(tmp);
+    EXPECT_TRUE(sym.commit.empty());
+  }
+  fs::remove(info_path, ec);
+
+#ifndef _WIN32
+  // 3b. FIFO / special file must not block and must be refused
+  if (::mkfifo(info_path.c_str(), 0600) == 0) {
+    const auto fifo_res = sds::read_build_info_from_dir(tmp);
+    EXPECT_TRUE(fifo_res.commit.empty());
+    fs::remove(info_path, ec);
+  }
+#endif
+
+  // 4. Non-override build_info() path returns valid sanitized commit & version
+  sds::set_build_info_override_for_test(std::nullopt);
+  const auto compiled = sds::build_info();
+  if (!compiled.commit.empty()) {
+    EXPECT_EQ(sds::sanitize_build_commit(compiled.commit), compiled.commit);
+  }
+  if (!compiled.version.empty()) {
+    EXPECT_EQ(sds::sanitize_build_version(compiled.version), compiled.version);
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+TEST_F(SdsBuildInfoServerTest, EmitsBuildInfoOnlyOverPairedHttps) {
+  sds::set_build_info_override_for_test(sds::build_info_t {
+    .commit = "49339115AECD34BD7BE802EF7EB6CD69D0D75A64",
+    .version = "2026.1207.113000",
+  });
+
+  https_client_t https_client(
+    std::format("127.0.0.1:{}", https_port_),
+    false,
+    client_creds_.cert.string(),
+    client_creds_.key.string()
+  );
+  auto https_res = https_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+  ASSERT_NE(https_res, nullptr);
+  EXPECT_EQ(https_res->status_code, "200 OK");
+  const auto https_body = https_res->content.string();
+  const auto https_tree = parse_xml(https_body);
+  EXPECT_EQ(https_tree.get<std::string>("root.sdsBuildCommit", ""), "49339115aecd34bd7be802ef7eb6cd69d0d75a64");
+  EXPECT_EQ(https_tree.get<std::string>("root.sdsBuildVersion", ""), "2026.1207.113000");
+
+  http_client_t http_client(std::format("127.0.0.1:{}", http_port_));
+  auto http_res = http_client.request("GET", "/serverinfo");
+  ASSERT_NE(http_res, nullptr);
+  EXPECT_EQ(http_res->status_code, "200 OK");
+  const auto http_body = http_res->content.string();
+  const auto http_tree = parse_xml(http_body);
+  EXPECT_TRUE(http_tree.get<std::string>("root.sdsBuildCommit", "").empty());
+  EXPECT_TRUE(http_tree.get<std::string>("root.sdsBuildVersion", "").empty());
+  EXPECT_EQ(http_body.find("sdsBuildCommit"), std::string::npos);
+  EXPECT_EQ(http_body.find("sdsBuildVersion"), std::string::npos);
+}

@@ -47,6 +47,7 @@
 #include "process.h"
 #include "rtsp.h"
 #include "sds/auth.h"
+#include "sds/build_info.h"
 #include "sds/http.h"
 #include "sds/permissions.h"
 #include "sds/sds.h"
@@ -2043,6 +2044,14 @@ namespace nvhttp {
         );
       }
       tree.put("root.sdsVersion", sds::PROTOCOL_VERSION);
+      if (const auto build = sds::build_info(); !build.commit.empty() || !build.version.empty()) {
+        if (!build.commit.empty()) {
+          tree.put("root.sdsBuildCommit", build.commit);
+        }
+        if (!build.version.empty()) {
+          tree.put("root.sdsBuildVersion", build.version);
+        }
+      }
       tree.put("root.sdsFeatures", build_paired_sds_features());
       tree.put("root.sdsEncoders", join_available_encoders());
       tree.put("root.sdsSoftwareCodecModeSupport", video::software_codec_mode_flags());
@@ -2915,6 +2924,13 @@ namespace nvhttp {
 
     void serverinfo_https(resp_https_t response, req_https_t request) {
       serverinfo<SunshineHTTPS>(std::move(response), std::move(request));
+    }
+
+    void serverinfo_http(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
+    ) {
+      serverinfo<SimpleWeb::HTTP>(std::move(response), std::move(request));
     }
 
     void applist_https(resp_https_t response, req_https_t request) {

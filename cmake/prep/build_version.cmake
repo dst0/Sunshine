@@ -150,3 +150,60 @@ list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_MAJOR="${PROJECT_VERSION_MAJOR}
 list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_MINOR="${PROJECT_VERSION_MINOR}")
 list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_PATCH="${PROJECT_VERSION_PATCH}")
 list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_COMMIT="${GITHUB_COMMIT}")
+
+# Write commit/version to a dedicated header instead of SUNSHINE_DEFINITIONS so updating
+# commit metadata during incremental builds recompiles only src/sds/build_info.cpp.
+function(_sds_validate_commit out_var raw_val)
+    string(STRIP "${raw_val}" _val)
+    string(TOLOWER "${_val}" _val)
+    string(LENGTH "${_val}" _len)
+    if(_val MATCHES "^[0-9a-f]+$" AND _len GREATER_EQUAL 7 AND _len LESS_EQUAL 64)
+        set(${out_var} "${_val}" PARENT_SCOPE)
+    else()
+        set(${out_var} "" PARENT_SCOPE)
+    endif()
+endfunction()
+
+function(_sds_validate_version out_var raw_val)
+    string(STRIP "${raw_val}" _val)
+    string(LENGTH "${_val}" _len)
+    if(_val MATCHES "^[A-Za-z0-9.+_-]+$" AND _len GREATER_EQUAL 1 AND _len LESS_EQUAL 64)
+        set(${out_var} "${_val}" PARENT_SCOPE)
+    else()
+        set(${out_var} "" PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(_sds_build_commit "")
+if(DEFINED ENV{SDS_BUILD_COMMIT} AND NOT "$ENV{SDS_BUILD_COMMIT}" STREQUAL "")
+    _sds_validate_commit(_sds_build_commit "$ENV{SDS_BUILD_COMMIT}")
+elseif(DEFINED GITHUB_COMMIT AND NOT "${GITHUB_COMMIT}" STREQUAL "")
+    _sds_validate_commit(_sds_build_commit "${GITHUB_COMMIT}")
+else()
+    find_package(Git QUIET)
+    if(GIT_EXECUTABLE)
+        execute_process(
+                COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+                OUTPUT_VARIABLE _sds_git_head
+                RESULT_VARIABLE _sds_git_rc
+                ERROR_QUIET
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(_sds_git_rc EQUAL 0)
+            _sds_validate_commit(_sds_build_commit "${_sds_git_head}")
+        endif()
+    endif()
+endif()
+
+set(_sds_build_version "")
+if(DEFINED ENV{SDS_BUILD_VERSION} AND NOT "$ENV{SDS_BUILD_VERSION}" STREQUAL "")
+    _sds_validate_version(_sds_build_version "$ENV{SDS_BUILD_VERSION}")
+elseif(DEFINED PROJECT_VERSION AND NOT "${PROJECT_VERSION}" STREQUAL "")
+    _sds_validate_version(_sds_build_version "${PROJECT_VERSION}")
+endif()
+
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/sds_build_info.h"
+        CONTENT "#pragma once\n#define SDS_BUILD_COMMIT \"@_sds_build_commit@\"\n#define SDS_BUILD_VERSION \"@_sds_build_version@\"\n"
+        @ONLY)
