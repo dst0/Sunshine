@@ -31,22 +31,21 @@ namespace sds::http {
       std::size_t requests = 0;  ///< Requests may legally outlive their weak connection reference.
       std::size_t bytes = 0;  ///< Request and output reservations.
     };
-    /** @brief Accepted socket lease, extended with its verified certificate after TLS. */
+
+    /** @brief Accepted socket lease: a pre-authentication slot until TLS verifies the client, then its certificate's share. */
     struct connection_t {
       std::shared_ptr<state_t> state;  ///< Accounting owner.
+      std::shared_ptr<::http::connection_slot_t> slot;  ///< Pre-auth slot, promoted to the authenticated budget after verification.
       std::string cert;  ///< Verified certificate, empty before authentication.
-      bool counted = false;  ///< Global connection reservation was acquired.
+      bool counted = false;  ///< Per-certificate reservation was acquired.
       ~connection_t() {
         if (counted) {
           std::lock_guard lock {state->mutex};
-          --state->current.connections;
-          if (!cert.empty()) {
-            if (auto it = state->clients.find(cert); it != state->clients.end()) {
-              auto &client = it->second;
-              --client.connections;
-              if (!client.connections && !client.requests && !client.bytes) {
-                state->clients.erase(it);
-              }
+          if (auto it = state->clients.find(cert); it != state->clients.end()) {
+            auto &client = it->second;
+            --client.connections;
+            if (!client.connections && !client.requests && !client.bytes) {
+              state->clients.erase(it);
             }
           }
         }
@@ -92,19 +91,36 @@ namespace sds::http {
         return true;
       }
     };
+
+    /** @brief Create the connection pools for the given limits. @param transport Limits. */
+    explicit state_t(const transport_limits_t &transport):
+        limits(transport),
+        admission(::http::admission_limits_t {
+          .pre_auth = transport.pre_auth_connections,
+          .pre_auth_per_source = transport.pre_auth_per_source,
+          .authenticated = transport.connections,
+          .pre_auth_lifetime = transport.pre_auth_lifetime,
+          .loopback_is_one_source = transport.pre_auth_loopback_is_one_source,
+        }) {}
     transport_limits_t limits;  ///< Immutable server limits.
+    ::http::connection_admission_t admission;  ///< Pre-auth pool (per-source cap) and authenticated connection budget.
     mutable std::mutex mutex;  ///< Serializes worker/network accounting updates.
-    transport_usage_t current;  ///< Aggregate usage.
+    transport_usage_t current;  ///< Aggregate request usage; connection counts come from `admission`.
     std::map<std::string, client_t> clients;  ///< Bounded by accepted connections/requests.
   };
 
-  transport_budget_t::transport_budget_t(transport_limits_t limits): state(std::make_shared<state_t>()) {
-    state->limits = limits;
+  transport_budget_t::transport_budget_t(transport_limits_t limits):
+      state(std::make_shared<state_t>(limits)) {
   }
 
   transport_usage_t transport_budget_t::usage() const {
+    const auto connections = state->admission.usage();
     std::lock_guard lock {state->mutex};
-    return state->current;
+    auto usage = state->current;
+    usage.connections = connections.authenticated;
+    usage.pre_auth_connections = connections.pre_auth;
+    usage.pre_auth_evicted = connections.evicted;
+    return usage;
   }
 
   namespace {
@@ -408,28 +424,27 @@ namespace sds::http {
     auto budget = std::make_shared<transport_budget_t>(limits);
     auto state = budget->state;
     server.on_connection_accepted = [state](auto request) {
+      // Unverified sockets only use the pre-auth pool, where newcomers displace the oldest
+      // socket of the heaviest source, so an unpaired peer cannot lock paired clients out.
+      auto slot = state->admission.admit(*request);
+      if (!slot) {
+        return false;
+      }
       auto lease = std::make_shared<transport_budget_t::state_t::connection_t>();
       lease->state = state;
-      {
-        std::lock_guard lock {state->mutex};
-        if (state->current.connections >= state->limits.connections) {
-          return false;
-        }
-        ++state->current.connections;
-        lease->counted = true;
-      }
+      lease->slot = std::move(slot);
       request->connection_context(lease);
       return true;
     };
     server.on_connection_authenticated = [state](auto request) {
       auto lease = std::static_pointer_cast<transport_budget_t::state_t::connection_t>(request->connection_context());
       const auto cert = nvhttp::verified_client_cert(request);
-      if (!lease || !cert || cert->empty()) {
+      if (!lease || !lease->slot || !cert || cert->empty()) {
         return false;
       }
       std::lock_guard lock {state->mutex};
       auto &client = state->clients[*cert];
-      if (client.connections >= state->limits.client_connections) {
+      if (client.connections >= state->limits.client_connections || !lease->slot->promote()) {
         if (!client.connections && !client.requests && !client.bytes) {
           state->clients.erase(*cert);
         }
@@ -437,6 +452,7 @@ namespace sds::http {
       }
       ++client.connections;
       lease->cert = *cert;
+      lease->counted = true;
       return true;
     };
     server.on_request_header = [state](auto request) {
@@ -485,6 +501,7 @@ namespace sds::http {
     server.config.max_request_streambuf_size = max_request_body_size();
     server.config.max_request_header_size = 64 * 1024;
     server.config.timeout_content = std::max(1L, limits.content_timeout);
+    server.config.pre_auth_lifetime_ms = static_cast<long>(limits.pre_auth_lifetime.count());
     return budget;
   }
 

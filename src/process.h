@@ -13,6 +13,7 @@
 #endif
 
 // standard includes
+#include <chrono>
 #include <optional>
 #include <unordered_map>
 
@@ -84,6 +85,54 @@ namespace proc {
   /**
    * @brief Tracks launched child processes and terminates them during shutdown.
    */
+  /**
+   * @brief Longest time a prep or undo command may run before it is terminated.
+   * @details They run while `/launch` or `/cancel` hold the host-state lock shared by both
+   *          nvhttp servers and the Web UI writers. Long-running helpers belong in `detached`.
+   */
+  inline constexpr std::chrono::seconds PREP_COMMAND_TIMEOUT {60};
+
+  /**
+   * @brief Longest wait for a command to exit after it was killed for running too long.
+   * @details A command that still has not exited (for example stuck in the kernel) is abandoned,
+   *          so the host-state lock is released in bounded time.
+   */
+  inline constexpr std::chrono::seconds COMMAND_KILL_WAIT {5};
+
+  /**
+   * @brief Wait for a prep or undo command, terminating its process tree after a timeout.
+   * @details The command is polled without being reaped (`waitid(WNOWAIT)` on POSIX), so the
+   *          pid and process group it is killed by cannot have been reused. On timeout the
+   *          whole group (`killpg`, or the job object on Windows) is killed, falling back to the
+   *          command itself, and the wait after the kill is bounded by `COMMAND_KILL_WAIT`. The
+   *          group is detached afterwards: background helpers of a command that finished by
+   *          itself keep running, and a reaped group is never killed later.
+   *
+   * @param child Running command.
+   * @param command Command line used for logging.
+   * @param timeout Longest wait.
+   * @param ec Wait error, or `timed_out` when the command was terminated.
+   * @param group Process group (job object on Windows) the command was started in, or `nullptr`.
+   * @return `true` when the command exited by itself and its exit code can be read.
+   */
+  bool wait_for_command_exit(boost::process::v1::child &child, const std::string &command, std::chrono::milliseconds timeout, std::error_code &ec, boost::process::v1::group *group = nullptr);
+
+  /**
+   * @brief Keep a prep or undo command's whole process tree inside its group (call before launching into it).
+   * @details On POSIX the group is the command's own process group (`setpgid` at launch) and
+   *          nothing needs to change. On Windows it is a job object, on which Boost enables
+   *          `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; that would let a descendant started with
+   *          `CREATE_BREAKAWAY_FROM_JOB` leave the job and survive a timeout, so it is cleared.
+   *          Limitation: such a descendant now fails to start (`ERROR_ACCESS_DENIED`); helpers
+   *          that must break away belong in the app's `detached` commands. A failure to change
+   *          the limits is logged as a warning, and a command that exits non-zero is logged with
+   *          this hint.
+   *
+   * @param group Freshly constructed group, not used for a launch yet.
+   * @param command Command line used for logging.
+   */
+  void contain_command_tree(boost::process::v1::group &group, const std::string &command);
+
   class proc_t {
   public:
     KITTY_DEFAULT_CONSTR_MOVE_THROW(proc_t)
@@ -168,6 +217,15 @@ namespace proc {
     const boost::process::v1::environment &get_env() const {
       return _env;
     }
+
+    /**
+     * @brief Shorten the prep/undo command timeout (strictly for unit tests).
+     *
+     * @param timeout New timeout.
+     */
+    void set_command_timeout_for_testing(std::chrono::milliseconds timeout) {
+      _command_timeout = timeout;
+    }
 #endif
 
   private:
@@ -188,6 +246,7 @@ namespace proc {
     file_t _pipe;
     std::vector<cmd_t>::const_iterator _app_prep_it;
     std::vector<cmd_t>::const_iterator _app_prep_begin;
+    std::chrono::milliseconds _command_timeout {PREP_COMMAND_TIMEOUT};  ///< Prep/undo command timeout.
   };
 
   /**

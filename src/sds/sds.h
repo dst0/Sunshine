@@ -307,6 +307,7 @@ namespace sds {
     bool parked_poll = false;  ///< Parked poll of the client.
     bool event_state = false;  ///< Any event state of the client.
     bool rate_bucket = false;  ///< Rate-limit state of the client.
+    bool metrics_rate_bucket = false;  ///< Metrics rate-limit state of the client.
     bool active = false;  ///< Client tracked as streaming.
     bool clipboard_watching = false;  ///< Backend watched.
     bool clipboard_content = false;  ///< Clipboard content cached.

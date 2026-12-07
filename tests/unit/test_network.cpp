@@ -106,6 +106,25 @@ TEST_F(BindAddressTest, EmptyAddressPreservesConfiguredFamily) {
 }
 
 /**
+ * @brief Test that accepting IPv6 yields the startup warning about address-based fairness.
+ */
+TEST_F(BindAddressTest, Ipv6ReachabilityWarnsThatAddressFairnessIsLimited) {
+  config::sunshine.bind_address = "";
+  EXPECT_FALSE(net::ipv6_fairness_warning(net::af_e::IPV4));
+  const auto warning = net::ipv6_fairness_warning(net::af_e::BOTH);
+  ASSERT_TRUE(warning);
+  EXPECT_NE(warning->find("many routable IPv6 addresses"), std::string_view::npos);
+  EXPECT_NE(warning->find("address_family = ipv4"), std::string_view::npos);
+  EXPECT_NE(warning->find("firewall allowlist"), std::string_view::npos);
+
+  // An IPv4 bind address keeps dual-stack mode on IPv4 only: no warning.
+  config::sunshine.bind_address = "192.0.2.101";
+  EXPECT_FALSE(net::ipv6_fairness_warning(net::af_e::BOTH));
+  config::sunshine.bind_address = "2001:db8::1";
+  EXPECT_TRUE(net::ipv6_fairness_warning(net::af_e::BOTH));
+}
+
+/**
  * @brief Test that an explicit IPv4 bind address selects an IPv4 socket.
  */
 TEST_F(BindAddressTest, IPv4AddressSelectsIPv4Family) {

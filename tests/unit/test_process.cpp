@@ -6,6 +6,7 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -23,6 +24,7 @@
   #include <Windows.h>
 #else
   // lib includes
+  #include <csignal>
   #include <unistd.h>
 #endif
 
@@ -58,9 +60,10 @@ namespace proc {
    * @param command Command line used for logging.
    * @param ec Launch error, updated by the wait or cleared for an allowed permission denial.
    * @param allow_permission_denied Whether permission-denied launches may be skipped for Desktop access.
+   * @param timeout Longest wait before the command is terminated.
    * @return True if the command succeeded or its permission-denied launch was allowed.
    */
-  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied);
+  bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied, std::chrono::milliseconds timeout = PREP_COMMAND_TIMEOUT, boost::process::v1::group *group = nullptr);
 }  // namespace proc
 
 namespace {
@@ -154,6 +157,164 @@ TEST(ProcessTest, PrepWaitErrorsRemainFatalForDesktop) {
   EXPECT_FALSE(proc::wait_for_prep_command(child, "prep-command", ec, true));
   EXPECT_TRUE(ec);
 }
+
+#ifndef _WIN32
+TEST(ProcessTest, CommandWaitTerminatesACommandThatOutlivesTheTimeout) {
+  std::error_code ec;
+  boost::process::v1::child child("/bin/sh", "-c", "sleep 5", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_FALSE(proc::wait_for_command_exit(child, "sleep 5", std::chrono::milliseconds {200}, ec));
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {2});
+  EXPECT_EQ(ec, std::errc::timed_out);
+  EXPECT_FALSE(child.running());
+
+  ec.clear();
+  auto quick = launch_prep_test_child(3, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_TRUE(proc::wait_for_command_exit(quick, "exit 3", std::chrono::seconds {5}, ec));
+  EXPECT_FALSE(ec);
+  EXPECT_EQ(quick.exit_code(), 3);
+}
+
+TEST(ProcessTest, HungPrepAndUndoCommandsAreTerminatedSoTheLaunchLockIsReleased) {
+  boost::process::v1::environment env = boost::this_process::environment();
+  proc::ctx_t hung {};
+  hung.id = "42";
+  hung.name = "Desktop";
+  hung.working_dir = SUNSHINE_SOURCE_DIR;
+  hung.prep_cmds.emplace_back("sleep 5", "", false);
+  proc::proc_t hung_launch(boost::process::v1::environment {env}, {std::move(hung)});
+  hung_launch.set_command_timeout_for_testing(std::chrono::milliseconds {300});
+  auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(hung_launch.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), -1);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {3});
+  EXPECT_EQ(hung_launch.running(), 0);
+
+  proc::ctx_t hung_undo {};
+  hung_undo.id = "42";
+  hung_undo.name = "Desktop";
+  hung_undo.working_dir = SUNSHINE_SOURCE_DIR;
+  hung_undo.prep_cmds.emplace_back("true", "sleep 5", false);
+  proc::proc_t undo(boost::process::v1::environment {env}, {std::move(hung_undo)});
+  undo.set_command_timeout_for_testing(std::chrono::milliseconds {300});
+  ASSERT_EQ(undo.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  started = std::chrono::steady_clock::now();
+  undo.terminate();
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {3});
+  EXPECT_EQ(undo.running(), 0);
+}
+#endif
+
+#ifdef _WIN32
+TEST(ProcessTest, PrepCommandJobsDoNotAllowBreakaway) {
+  boost::process::v1::group group;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info {};
+  ASSERT_TRUE(QueryInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr));
+  EXPECT_NE(info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0u) << "Boost enables breakaway on new jobs";
+  proc::contain_command_tree(group, "prep-command");
+  ASSERT_TRUE(QueryInformationJobObject(group.native_handle(), JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr));
+  EXPECT_EQ(info.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK), 0u) << "no descendant may leave a prep command's job";
+}
+#endif
+
+#ifndef _WIN32
+namespace {
+  /**
+   * @brief Whether a process exists and has not exited (a zombie counts as exited).
+   *
+   * @param pid Process id.
+   * @return `true` while it runs.
+   */
+  bool process_alive(const pid_t pid) {
+  #ifdef __linux__
+    std::ifstream stat {std::format("/proc/{}/stat", pid)};
+    std::string line;
+    if (!std::getline(stat, line)) {
+      return false;
+    }
+    const auto state_at = line.rfind(')');
+    return state_at != std::string::npos && state_at + 2 < line.size() && line[state_at + 2] != 'Z' && line[state_at + 2] != 'X';
+  #else
+    return ::kill(pid, 0) == 0;
+  #endif
+  }
+
+  /**
+   * @brief Read the pid a test command wrote, waiting for it to appear.
+   *
+   * @param file File the command writes `$!` to.
+   * @return Pid, or 0 when it never appeared.
+   */
+  pid_t read_pid_file(const fs::path &file) {
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      std::ifstream in {file};
+      if (pid_t pid = 0; in >> pid && pid > 0) {
+        return pid;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    }
+    return 0;
+  }
+
+  /**
+   * @brief Desktop app whose single prep command is `command`.
+   *
+   * @param command Prep command.
+   * @return App definition.
+   */
+  proc::ctx_t desktop_with_prep(const std::string &command) {
+    proc::ctx_t app {};
+    app.id = "42";
+    app.name = "Desktop";
+    app.working_dir = SUNSHINE_SOURCE_DIR;
+    app.prep_cmds.emplace_back(std::string {command}, std::string {}, false);
+    return app;
+  }
+}  // namespace
+
+TEST(ProcessTest, ATimedOutPrepCommandLosesItsWholeProcessTree) {
+  const auto pid_file = fs::temp_directory_path() / std::format("sds-prep-tree-{}.pid", getpid());
+  fs::remove(pid_file);
+  const auto cleanup = util::fail_guard([&pid_file]() {
+    fs::remove(pid_file);
+  });
+  // The command starts a helper, records its pid and hangs waiting for it.
+  proc::proc_t process(boost::process::v1::environment {boost::this_process::environment()}, {desktop_with_prep(std::format("/bin/sh -c \"sleep 30 & echo $! > {}; wait\"", pid_file.string()))});
+  process.set_command_timeout_for_testing(std::chrono::milliseconds {500});
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(process.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), -1);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {7}) << "the host lock is released in bounded time";
+
+  const auto helper = read_pid_file(pid_file);
+  ASSERT_GT(helper, 0);
+  bool alive = true;
+  for (int attempt = 0; attempt < 200 && (alive = process_alive(helper)); ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  if (alive) {
+    ::kill(helper, SIGKILL);
+  }
+  EXPECT_FALSE(alive) << "the timed-out command's helper must be killed with it";
+}
+
+TEST(ProcessTest, HelpersOfAPrepCommandThatFinishedKeepRunning) {
+  const auto pid_file = fs::temp_directory_path() / std::format("sds-prep-helper-{}.pid", getpid());
+  fs::remove(pid_file);
+  const auto cleanup = util::fail_guard([&pid_file]() {
+    fs::remove(pid_file);
+  });
+  proc::proc_t process(boost::process::v1::environment {boost::this_process::environment()}, {desktop_with_prep(std::format("/bin/sh -c \"sleep 30 > /dev/null 2>&1 & echo $! > {}\"", pid_file.string()))});
+  process.set_command_timeout_for_testing(std::chrono::milliseconds {500});
+  ASSERT_EQ(process.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  const auto helper = read_pid_file(pid_file);
+  ASSERT_GT(helper, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds {200});
+  EXPECT_TRUE(process_alive(helper)) << "a command that finished by itself keeps its background helpers";
+  ::kill(helper, SIGKILL);
+  process.terminate();
+}
+#endif
 
 TEST(ProcessTest, PrepLaunchErrorsAbortDesktopLaunch) {
   proc::ctx_t app {};

@@ -3,6 +3,8 @@
  * @brief Definitions for x11 capture.
  */
 // standard includes
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -10,6 +12,7 @@
 #include <ranges>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef SUNSHINE_TESTS
   #include <gtest/gtest.h>
@@ -1173,13 +1176,77 @@ namespace platf {
       CloseDisplay((xdisplay_t::pointer) ctx);
     }
 
+    void cursor_shape_from_argb(
+      const unsigned long *pixels,
+      int raw_w,
+      int raw_h,
+      int xhot,
+      int yhot,
+      std::uint32_t serial,
+      cursor_shape_t &out
+    ) {
+      out = cursor_shape_t {};
+      out.serial = serial;
+      // Larger sprites are cropped: clients get at most max_dim x max_dim pixels.
+      const int w = std::clamp(raw_w, 0, static_cast<int>(cursor_shape_t::max_dim));
+      const int h = std::clamp(raw_h, 0, static_cast<int>(cursor_shape_t::max_dim));
+      if (w <= 0 || h <= 0 || !pixels) {
+        return;
+      }
+
+      out.width = static_cast<std::uint16_t>(w);
+      out.height = static_cast<std::uint16_t>(h);
+      out.hot_x = static_cast<std::uint16_t>(std::clamp(xhot, 0, w - 1));
+      out.hot_y = static_cast<std::uint16_t>(std::clamp(yhot, 0, h - 1));
+      out.bgra.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+
+      bool any_visible = false;
+      for (int y = 0; y < h; ++y) {
+        const unsigned long *src_row = pixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(raw_w);
+        std::uint8_t *dst_row = out.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
+        for (int x = 0; x < w; ++x) {
+          const std::uint32_t argb = static_cast<std::uint32_t>(src_row[x]);
+          const std::uint8_t a = static_cast<std::uint8_t>((argb >> 24) & 0xFFu);
+          std::uint8_t r = static_cast<std::uint8_t>((argb >> 16) & 0xFFu);
+          std::uint8_t g = static_cast<std::uint8_t>((argb >> 8) & 0xFFu);
+          std::uint8_t b = static_cast<std::uint8_t>(argb & 0xFFu);
+          if (a == 0u) {
+            r = 0u;
+            g = 0u;
+            b = 0u;
+          } else if (a < 255u) {
+            r = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(r) * 255 + (a / 2)) / a));
+            g = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(g) * 255 + (a / 2)) / a));
+            b = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(b) * 255 + (a / 2)) / a));
+          }
+          if (a > 0u) {
+            any_visible = true;
+          }
+          dst_row[x * 4 + 0] = b;
+          dst_row[x * 4 + 1] = g;
+          dst_row[x * 4 + 2] = r;
+          dst_row[x * 4 + 3] = a;
+        }
+      }
+
+      out.visible = any_visible;
+      if (!any_visible) {
+        out.width = 0;
+        out.height = 0;
+        out.hot_x = 0;
+        out.hot_y = 0;
+        out.bgra.clear();
+      }
+    }
+
     namespace {
       /**
        * @brief X11 XFixes cursor-shape poller producing straight-alpha BGRA8 sprites.
        */
       class x11_cursor_shape_source_t final: public cursor_shape_source_t {
       public:
-        explicit x11_cursor_shape_source_t(xdisplay_t dpy) : dpy_(std::move(dpy)) {}
+        explicit x11_cursor_shape_source_t(xdisplay_t dpy):
+            dpy_(std::move(dpy)) {}
 
         bool poll(cursor_shape_t &out) override {
           if (!dpy_) {
@@ -1199,75 +1266,83 @@ namespace platf {
             return true;
           }
 
-          constexpr int kMaxDim = 256;
-          const int raw_w = static_cast<int>(xcursor->width);
-          const int raw_h = static_cast<int>(xcursor->height);
-          const int w = std::clamp(raw_w, 0, kMaxDim);
-          const int h = std::clamp(raw_h, 0, kMaxDim);
-
-          last_ = cursor_shape_t {};
-          last_.serial = serial;
-
-          if (w <= 0 || h <= 0 || !xcursor->pixels) {
-            has_last_ = true;
-            out = last_;
-            return true;
-          }
-
-          last_.width = static_cast<std::uint16_t>(w);
-          last_.height = static_cast<std::uint16_t>(h);
-          last_.hot_x = static_cast<std::uint16_t>(std::clamp<int>(static_cast<int>(xcursor->xhot), 0, w - 1));
-          last_.hot_y = static_cast<std::uint16_t>(std::clamp<int>(static_cast<int>(xcursor->yhot), 0, h - 1));
-          last_.bgra.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
-
-          bool any_visible = false;
-          for (int y = 0; y < h; ++y) {
-            const unsigned long *src_row = xcursor->pixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(raw_w);
-            std::uint8_t *dst_row = last_.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
-            for (int x = 0; x < w; ++x) {
-              const std::uint32_t argb = static_cast<std::uint32_t>(src_row[x]);
-              const std::uint8_t a = static_cast<std::uint8_t>((argb >> 24) & 0xFFu);
-              std::uint8_t r = static_cast<std::uint8_t>((argb >> 16) & 0xFFu);
-              std::uint8_t g = static_cast<std::uint8_t>((argb >> 8) & 0xFFu);
-              std::uint8_t b = static_cast<std::uint8_t>(argb & 0xFFu);
-              if (a == 0u) {
-                r = 0u;
-                g = 0u;
-                b = 0u;
-              } else if (a < 255u) {
-                r = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(r) * 255 + (a / 2)) / a));
-                g = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(g) * 255 + (a / 2)) / a));
-                b = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(b) * 255 + (a / 2)) / a));
-              }
-              if (a > 0u) {
-                any_visible = true;
-              }
-              dst_row[x * 4 + 0] = b;
-              dst_row[x * 4 + 1] = g;
-              dst_row[x * 4 + 2] = r;
-              dst_row[x * 4 + 3] = a;
-            }
-          }
-
-          last_.visible = any_visible;
-          if (!any_visible) {
-            last_.width = 0;
-            last_.height = 0;
-            last_.hot_x = 0;
-            last_.hot_y = 0;
-            last_.bgra.clear();
-          }
+          cursor_shape_from_argb(
+            xcursor->pixels,
+            static_cast<int>(xcursor->width),
+            static_cast<int>(xcursor->height),
+            static_cast<int>(xcursor->xhot),
+            static_cast<int>(xcursor->yhot),
+            serial,
+            last_
+          );
           has_last_ = true;
           out = last_;
           return true;
         }
 
       private:
-        xdisplay_t dpy_;
-        bool has_last_ {false};
-        cursor_shape_t last_ {};
+        xdisplay_t dpy_;  ///< Dedicated display connection used only by this poller.
+        bool has_last_ {false};  ///< Whether `last_` holds a shape.
+        cursor_shape_t last_ {};  ///< Last converted shape, reused while the serial is unchanged.
       };
     }  // namespace
+
+#ifdef SUNSHINE_TESTS
+    TEST(X11CursorShapeTest, OversizedSpritesAreCroppedAndTheHotspotKeptInside) {
+      constexpr int raw_w = 300;
+      constexpr int raw_h = 280;
+      std::vector<unsigned long> pixels(static_cast<std::size_t>(raw_w) * raw_h);
+      for (int y = 0; y < raw_h; ++y) {
+        for (int x = 0; x < raw_w; ++x) {
+          pixels[static_cast<std::size_t>(y) * raw_w + x] = 0xFF000000ul | (static_cast<unsigned long>(x & 0xFF) << 16) | static_cast<unsigned long>(y & 0xFF);
+        }
+      }
+      cursor_shape_t shape;
+      cursor_shape_from_argb(pixels.data(), raw_w, raw_h, 290, 1000, 7u, shape);
+      ASSERT_TRUE(shape.visible);
+      EXPECT_EQ(shape.serial, 7u);
+      EXPECT_EQ(shape.width, cursor_shape_t::max_dim);
+      EXPECT_EQ(shape.height, cursor_shape_t::max_dim);
+      EXPECT_EQ(shape.hot_x, cursor_shape_t::max_dim - 1);
+      EXPECT_EQ(shape.hot_y, cursor_shape_t::max_dim - 1);
+      ASSERT_EQ(shape.bgra.size(), static_cast<std::size_t>(cursor_shape_t::max_dim) * cursor_shape_t::max_dim * 4u);
+      // The source stride is kept: row 10 starts with column 0 of source row 10.
+      const std::size_t row10 = static_cast<std::size_t>(10) * cursor_shape_t::max_dim * 4u;
+      EXPECT_EQ(shape.bgra[row10 + 0], 10u);  // B = y
+      EXPECT_EQ(shape.bgra[row10 + 2], 0u);  // R = x
+      EXPECT_EQ(shape.bgra[row10 + 4 * 200 + 2], 200u);
+      EXPECT_EQ(shape.bgra[row10 + 3], 255u);
+    }
+
+    TEST(X11CursorShapeTest, PremultipliedPixelsBecomeStraightAndHiddenSpritesCarryNoPixels) {
+      // 2x1: half-transparent premultiplied grey, then a fully transparent pixel with colour.
+      const std::array<unsigned long, 2> pixels {0x80404040ul, 0x00FFFFFFul};
+      cursor_shape_t shape;
+      cursor_shape_from_argb(pixels.data(), 2, 1, -5, 0, 3u, shape);
+      ASSERT_TRUE(shape.visible);
+      EXPECT_EQ(shape.hot_x, 0u);
+      ASSERT_EQ(shape.bgra.size(), 8u);
+      EXPECT_EQ(shape.bgra[0], 128u);  // 0x40 * 255 / 0x80, rounded
+      EXPECT_EQ(shape.bgra[3], 0x80u);
+      EXPECT_EQ(shape.bgra[4], 0u);  // transparent colour is cleared
+      EXPECT_EQ(shape.bgra[6], 0u);
+
+      const std::array<unsigned long, 4> clear {0x00FF0000ul, 0x0000FF00ul, 0u, 0u};
+      cursor_shape_from_argb(clear.data(), 2, 2, 1, 1, 4u, shape);
+      EXPECT_FALSE(shape.visible);
+      EXPECT_EQ(shape.width, 0u);
+      EXPECT_EQ(shape.height, 0u);
+      EXPECT_TRUE(shape.bgra.empty());
+
+      cursor_shape_from_argb(nullptr, 16, 16, 0, 0, 5u, shape);
+      EXPECT_FALSE(shape.visible);
+      EXPECT_TRUE(shape.bgra.empty());
+      EXPECT_EQ(shape.serial, 5u);
+      cursor_shape_from_argb(pixels.data(), 0, 1, 0, 0, 6u, shape);
+      EXPECT_FALSE(shape.visible);
+      EXPECT_TRUE(shape.bgra.empty());
+    }
+#endif
 
     std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
       if (load_x11()) {
