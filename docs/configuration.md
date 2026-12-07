@@ -238,6 +238,11 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td colspan="2">
             A list of commands to be run before/after all applications.
             If any of the prep-commands fail, starting the application is aborted.
+            Each `do` and `undo` command has a 60-second execution timeout (`PREP_COMMAND_TIMEOUT`), after which
+            its whole process tree is terminated (`killpg` / Windows Job Object, with a 5-second exit wait).
+            @note{On Windows, prep/undo descendants run in a no-breakaway Job Object so timed-out helpers are
+            always killed cleanly; tools that require `CREATE_BREAKAWAY_FROM_JOB` fail with `ERROR_ACCESS_DENIED`
+            and belong in `detached` app commands instead.}
         </td>
     </tr>
     <tr>
@@ -987,11 +992,13 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             <br>
             **Linux:** a PipeWire source named "Moonlight Microphone" (`sunshine-mic`) is created for the
             duration of the stream; on PulseAudio-only systems a null sink and a remapped source with the same
-            name are loaded instead.
+            name are loaded instead (ref-counted across concurrent sessions, with `PA_STREAM_DONT_MOVE` so client
+            audio never falls back to host speakers). Each client UDP source `(IP, port)` is bound exclusively to
+            one active session at a time.
             <br>
             **Windows:** audio is played into a virtual audio cable whose capture side applications use as a
             microphone (see [mic_device](#mic_device)). Sunshine does not install a driver.
-            @note{The feature is only offered to a client when a virtual microphone can be created.}
+            @note{The feature is only offered to a client when a virtual microphone can be created (`sds::mic::sink_available()`).}
         </td>
     </tr>
     <tr>
@@ -1039,6 +1046,10 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Description</td>
         <td colspan="2">
             Select the video card you want to stream.
+            <br>
+            On Linux, Vulkan encoding and Wayland zero-copy `SDLL` Vulkan compute strictly match the resolved
+            DRM render node via `VK_EXT_physical_device_drm`; when a render node is explicitly pinned, Sunshine
+            refuses silent fallback to another GPU and never selects CPU Vulkan devices.
             @tip{To find the appropriate values follow these instructions.
             <br>
             <br>
@@ -1878,7 +1889,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
     <tr>
         <td>Range</td>
-        <td colspan="2">1019-65514</td>
+        <td colspan="2">1029-65514</td>
     </tr>
     <tr>
         <td>Example</td>
@@ -2215,6 +2226,9 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Description</td>
         <td colspan="2">
             Allow paired clients with an active stream and matching permissions to exchange copied files natively with lazy on-demand streaming.
+            Requires both <code>clipboard</code> and <code>file_transfer</code> (<code>files</code>) to be enabled, and can also be forced on via the <code>SDS_FILE_CLIPBOARD=1</code> environment variable.
+            <br><br>
+            On Linux, host clipboard file offers and lazy paste work under both unprivileged private Wayland (<code>zwlr_data_control_v1</code> with a uid-owned <code>WAYLAND_DISPLAY</code> socket) and unprivileged X11 (<code>DISPLAY</code> with an optional uid-owned regular <code>XAUTHORITY</code> file). Reading host clipboard files requires both <code>clipboard_read</code> and <code>file_download</code>; publishing client clipboard files or images requires both <code>clipboard_write</code> and <code>file_upload</code>. Client drags/drops to a Wayland session skip X11 XDND and commit safely into <code>file_inbox_dir</code>.
         </td>
     </tr>
     <tr>
@@ -2237,7 +2251,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Allow paired clients holding the <code>mic</code> permission to send microphone audio during a stream.
+            Allow paired clients holding the <code>mic</code> permission to send microphone audio during a stream (exclusive UDP source binding per session, and PulseAudio <code>PA_STREAM_DONT_MOVE</code> sink isolation on Linux).
         </td>
     </tr>
     <tr>
@@ -2398,7 +2412,10 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Uploads that would leave less free space than this on the inbox drive are refused with 507. Range: 0 to 16T.
+            Uploads and drops that would leave less free space than this on the inbox drive are refused with 507.
+            Staging directories for drops and client clipboard offers enforce a floor of <code>max(file_min_free_space, 64 MiB)</code>
+            re-checked on every chunk, and reserve declared unwritten bytes against a shared staging budget
+            (<code>file_max</code> per client, <code>2 * file_max</code> global). Range: 0 to 16T.
         </td>
     </tr>
     <tr>
@@ -2830,8 +2847,11 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
     <tr>
         <td>Default</td>
-        <td colspan="2">Automatic.
-            Sunshine will use the first capture method available in the order of the table above.</td>
+        <td colspan="2">Automatic (`auto` / `dual` or empty).
+            Sunshine selects the first available method in the order above, and on Linux when both
+            <code>wlr</code> and private <code>x11</code> are available it enables both backends simultaneously so
+            paired clients can pick `wayland` or `x11` per session (`sdsDisplayBackend`; default controlled by
+            `SUNSHINE_DEFAULT_DISPLAY_BACKEND`, preferring `wayland`).</td>
     </tr>
     <tr>
         <td>Example</td>
@@ -2848,11 +2868,13 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
     <tr>
         <td>wlr</td>
-        <td>Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. It is possible to capture
-            virtual displays in e.g. Hyprland using this method. On an output that refreshes at least 1.5 times
-            as fast as the stream, frames are captured when the compositor has a new one instead of on a clock of
-            Sunshine's own, which avoids repeated frames; a virtual display at twice the stream's frame rate
-            qualifies.
+        <td>Capture for wlroots based Wayland compositors via `wlr-screencopy-unstable-v1` (including headless
+            `labwc` virtual displays with `zwlr_output_manager_v1` dynamic resolution switching, Wayland
+            zero-copy DMA-BUF -> Vulkan GPU `SDLL` lossless import via `lossless_zero_copy`, and decoupled
+            pointer cursor capture over `ext-image-copy-capture-v1`). On an output that refreshes at least
+            1.5 times as fast as the stream, frames are captured when the compositor has a new one instead of on
+            a clock of Sunshine's own, which avoids repeated frames; a virtual display at twice the stream's frame
+            rate qualifies.
             @note{Applies to Linux only.}</td>
     </tr>
     <tr>

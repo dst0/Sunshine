@@ -3,7 +3,12 @@
 Sunshine has a RESTful API which can be used to interact with the service.
 
 Unless otherwise specified, authentication is required for all API calls. You can authenticate using
-basic authentication with the admin username and password.
+basic authentication with the admin username and password. On successful login over HTTPS, responses
+also issue and renew an `sds_session` session cookie (`Set-Cookie: sds_session=<64-hex>; Path=/;
+Secure; HttpOnly; SameSite=Strict; Max-Age=3600`, bound to the request `Authorization` header MAC
+and credentials fingerprint, with a 1-hour idle TTL), allowing an already-logged-in session with the
+same credentials to continue even if that source address is later rate-limited (`429 Too Many Requests`
+with a `Retry-After` header).
 
 ## CSRF Protection
 
@@ -57,7 +62,7 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 @copydoc confighttp::updateClient()
 
 ## POST /api/clients/permissions
-Update per-client Secure Desktop Stream permissions (`clipboard_read`, `clipboard_write`, `file_upload`, `file_download`, `mic`) for a paired client UUID. Takes `{"uuid":"...","permissions":[...]}` and returns `{"status":true,"permissions":[...]}`. Changes take effect immediately for active sessions.
+@copydoc confighttp::updateClientPermissions()
 
 ## GET /api/config
 @copydoc confighttp::getConfig()
