@@ -549,6 +549,17 @@ namespace nvhttp {
     );
 
     /**
+     * @brief Dispatch a plain-HTTP server-info request through the production handler.
+     *
+     * @param response HTTP response object to populate.
+     * @param request HTTP request data from the test client.
+     */
+    void serverinfo_http(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
+    );
+
+    /**
      * @brief Dispatch an HTTPS application-list request through the production handler.
      *
      * @param response HTTPS response object to populate.
