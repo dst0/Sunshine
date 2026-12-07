@@ -6,6 +6,7 @@
 #include "lossless_stream.h"
 
 #include "src/logging.h"
+#include "src/platform/common.h"
 
 #include <algorithm>
 #include <chrono>
@@ -394,16 +395,20 @@ namespace sds::lossless {
     session_epoch_.fetch_add(1, std::memory_order_acq_rel);
     const std::string normalized_pref = encoder_pref.empty() ? std::string {"auto"} : std::move(encoder_pref);
     const int normalized_cutoff = hybrid_max_cpu_tiles >= 0 ? hybrid_max_cpu_tiles : -1;
+    const std::string render_dev = platf::resolve_render_device();
     bool cert_changed = false;
     {
       std::lock_guard lock {config_mutex_};
       cert_changed = session_cert_ != client_cert;
       session_cert_ = std::move(client_cert);
-      if (encoder_ && encoder_pref_ == normalized_pref && hybrid_max_cpu_tiles_ == normalized_cutoff) {
+      if (encoder_ && encoder_pref_ == normalized_pref &&
+          hybrid_max_cpu_tiles_ == normalized_cutoff &&
+          encoder_render_device_ == render_dev) {
         encoder_->reset();
       } else {
         encoder_pref_ = normalized_pref;
         hybrid_max_cpu_tiles_ = normalized_cutoff;
+        encoder_render_device_ = render_dev;
         encoder_.reset();
       }
     }
@@ -1014,7 +1019,7 @@ namespace sds::lossless {
         frame_ref_t displaced;
         {
           std::lock_guard lock {slot_mutex_};
-          if (!stopping_ && active_.load(std::memory_order_acquire) &&
+          if (encoded && !stopping_ && active_.load(std::memory_order_acquire) &&
               session_epoch_.load(std::memory_order_acquire) == epoch) {
             std::swap(displaced, last_frame_);
             std::swap(last_frame_, work_frame_);

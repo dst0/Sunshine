@@ -290,6 +290,7 @@ namespace sds::lossless {
     std::string session_cert_;
     std::string encoder_pref_ {"auto"};
     int hybrid_max_cpu_tiles_ = -1;
+    std::string encoder_render_device_;
     std::unique_ptr<encoder_backend_t> encoder_;
 
     // Pre-encode latest-frame-wins staging slot & end-to-end ACK pacing

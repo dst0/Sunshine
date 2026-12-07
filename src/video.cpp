@@ -3487,6 +3487,10 @@ namespace video {
       }
       if (switch_display_event->peek()) {
         display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
+        cursor_src = platf::make_cursor_shape_source();
+        has_sent_cursor = false;
+        sent_cursor_gen = 0;
+        display_cursor = !(cursor_src != nullptr && sds::lossless_client_cursor_requested());
       }
 
       auto disp = platf::display(capture_mem, display_names[display_p], config);

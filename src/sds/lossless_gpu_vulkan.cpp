@@ -108,9 +108,9 @@ namespace sds::lossless {
                                << configured_render << "] is unreadable";
             return;
           }
-        } else if (has_explicit_adapter) {
-          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: unsupported adapter_name ["
-                             << config::video.adapter_name << "]";
+        } else if (!configured_render.empty()) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: unsupported render device ["
+                             << configured_render << "]";
           return;
         }
 
@@ -670,7 +670,6 @@ namespace sds::lossless {
         rel_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &rel_bar);
-        imported->layout = VK_IMAGE_LAYOUT_GENERAL;
 
         VkMemoryBarrier copy_bar {};
         copy_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -699,8 +698,21 @@ namespace sds::lossless {
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf_;
-        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS ||
-            vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        const bool submit_a_ok =
+          (vkQueueSubmit(queue_, 1, &si, fence_) == VK_SUCCESS) &&
+          (vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        if (frame.dev == 0 || frame.ino == 0) {
+          if (!dmabuf_cache_.empty() && &dmabuf_cache_.front() == imported) {
+            destroy_dmabuf_entry(dmabuf_cache_.front());
+            dmabuf_cache_.pop_front();
+            imported = nullptr;
+          }
+        } else if (submit_a_ok) {
+          imported->layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        if (!submit_a_ok) {
+          has_prev_ = false;
+          prev_row_hashes_.clear();
           return false;
         }
 
@@ -768,6 +780,8 @@ namespace sds::lossless {
         vkResetFences(device_, 1, &fence_);
         if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS ||
             vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+          has_prev_ = false;
+          prev_row_hashes_.clear();
           return false;
         }
 
@@ -801,7 +815,7 @@ namespace sds::lossless {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
       };
 
-      static constexpr std::size_t kMaxDmabufCacheEntries = 8;
+      static constexpr std::size_t kMaxDmabufCacheEntries = 3;
 
       static void fill_push_constants(
         vulkan_push_t &pc,
@@ -1018,21 +1032,24 @@ namespace sds::lossless {
         VkImageDrmFormatModifierExplicitCreateInfoEXT drm_ci {};
         drm_ci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
 
-        VkImageTiling tiling = VK_IMAGE_TILING_LINEAR;
-        if (frame.modifier != DRM_FORMAT_MOD_INVALID) {
-          const int avail_planes = static_cast<int>(std::clamp<std::uint32_t>(frame.plane_count, 1u, 4u));
-          const int expected = query_modifier_plane_count(VK_FORMAT_B8G8R8A8_UNORM, frame.modifier);
-          const int plane_count = (expected > 0 && expected <= avail_planes) ? expected : avail_planes;
-          for (int i = 0; i < plane_count; ++i) {
-            drm_layouts[i].offset = frame.offsets[i];
-            drm_layouts[i].rowPitch = frame.pitches[i];
-          }
-          drm_ci.drmFormatModifier = frame.modifier;
-          drm_ci.drmFormatModifierPlaneCount = static_cast<std::uint32_t>(plane_count);
-          drm_ci.pPlaneLayouts = drm_layouts.data();
-          ext_ci.pNext = &drm_ci;
-          tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        if (frame.modifier == DRM_FORMAT_MOD_INVALID) {
+          close(dup_fd);
+          return nullptr;
         }
+
+        const int avail_planes = static_cast<int>(std::clamp<std::uint32_t>(frame.plane_count, 1u, 4u));
+        const int expected = query_modifier_plane_count(VK_FORMAT_B8G8R8A8_UNORM, frame.modifier);
+        if (expected != 1 || avail_planes < 1) {
+          close(dup_fd);
+          return nullptr;
+        }
+        drm_layouts[0].offset = frame.offsets[0];
+        drm_layouts[0].rowPitch = frame.pitches[0];
+        drm_ci.drmFormatModifier = frame.modifier;
+        drm_ci.drmFormatModifierPlaneCount = 1u;
+        drm_ci.pPlaneLayouts = drm_layouts.data();
+        ext_ci.pNext = &drm_ci;
+        const VkImageTiling tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 
         VkImageCreateInfo img_ci {};
         img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
