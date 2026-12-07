@@ -541,6 +541,7 @@ TEST_F(SdsModuleTest, NativeFileClipboardRejectsCredentialAndSunshineConfigPaths
     base / "sds-host-sunshine",
     base / "sds-custom-sunshine",
     base / "sds-host-display",
+    base / "sds-host-wayland",
   };
   std::vector<fs::path> forbidden_files;
   for (const auto &dir : forbidden_dirs) {
@@ -1845,4 +1846,124 @@ TEST_F(SdsModuleTest, QueuedMetricsRequestsAreCheckedAgainAndShareThePendingWork
   sds::on_stream_state(CERT_A, false);
   EXPECT_FALSE(sds::state_for_test(CERT_A).metrics_rate_bucket);
   EXPECT_TRUE(sds::state_for_test(CERT_B).metrics_rate_bucket);
+}
+
+TEST_F(SdsModuleTest, LazyClipboardOffersIsolateClientsAndPreventDuplicateCompleteFail) {
+  using enum sds::op_e;
+  sds::stop();
+  options.file_clipboard = true;
+  {
+    const std::lock_guard lock {clipboard->mutex};
+    clipboard->native_file_clipboard = true;
+  }
+  start();
+  set_streaming(CERT_B, false);
+  sds::on_stream_state(CERT_A, true);
+  sds::drain_for_test();
+
+  // CERT_A publishes and starts a client offer.
+  auto put_req = req(CERT_A);
+  put_req.body = R"({"offer_id":"offer_iso","kind":"files","entries":[{"id":"e0","name":"doc.bin","size":128}]})";
+  ASSERT_EQ(call(clipboard_offer_put, std::move(put_req)).status, 200);
+
+  auto start_a = req(CERT_A);
+  start_a.id = "offer_iso";
+  start_a.sub_id = "e0";
+  ASSERT_EQ(call(clipboard_offer_entry_start, std::move(start_a)).status, 201);
+
+  const std::string payload = test_utils::sds::random_bytes(128, 42);
+  auto chunk_a = req(CERT_A, {{"offset", "0"}});
+  chunk_a.id = "offer_iso";
+  chunk_a.sub_id = "e0";
+  chunk_a.body = payload;
+  ASSERT_EQ(call(clipboard_offer_entry_chunk, std::move(chunk_a)).status, 200);
+
+  // Allow CERT_B through stream_active() without disturbing CERT_A's sole file-clipboard stream state.
+  set_streaming(CERT_B, true);
+
+  auto cancel_b = req(CERT_B);
+  cancel_b.id = "offer_iso";
+  EXPECT_EQ(call(clipboard_offer_cancel, std::move(cancel_b)).status, 404);
+
+  auto start_b = req(CERT_B);
+  start_b.id = "offer_iso";
+  start_b.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(start_b)).status, 404);
+
+  auto chunk_b = req(CERT_B, {{"offset", "0"}});
+  chunk_b.id = "offer_iso";
+  chunk_b.sub_id = "e0";
+  chunk_b.body = "hijack";
+  EXPECT_EQ(call(clipboard_offer_entry_chunk, std::move(chunk_b)).status, 404);
+
+  auto complete_b_empty = req(CERT_B);
+  complete_b_empty.id = "offer_iso";
+  EXPECT_EQ(call(clipboard_offer_complete, std::move(complete_b_empty)).status, 404);
+
+  auto complete_b_bad = req(CERT_B);
+  complete_b_bad.id = "offer_iso";
+  complete_b_bad.body = "{not-json";
+  EXPECT_EQ(call(clipboard_offer_complete, std::move(complete_b_bad)).status, 404);
+
+  auto read_b = req(CERT_B, {{"offset", "0"}, {"length", "128"}});
+  read_b.id = "offer_iso";
+  read_b.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_read, std::move(read_b)).status, 404);
+
+  {
+    const std::lock_guard lock {clipboard->mutex};
+    EXPECT_TRUE(clipboard->lazy_failed.empty());
+  }
+
+  // CERT_A's offer remains intact and completes cleanly.
+  auto complete_a = req(CERT_A);
+  complete_a.id = "offer_iso";
+  complete_a.body = nlohmann::json {{"entries", {{{"id", "e0"}, {"sha256", test_utils::sds::sha256_hex(payload)}}}}}.dump();
+  ASSERT_EQ(call(clipboard_offer_complete, std::move(complete_a)).status, 200);
+
+  // Duplicate complete by CERT_A returns 409 without failing the offer.
+  auto dup_complete_a = req(CERT_A);
+  dup_complete_a.id = "offer_iso";
+  EXPECT_EQ(call(clipboard_offer_complete, std::move(dup_complete_a)).status, 409);
+  {
+    const std::lock_guard lock {clipboard->mutex};
+    EXPECT_TRUE(clipboard->lazy_failed.empty());
+  }
+
+  // Host offer created while only CERT_A is permitted/streaming is isolated from CERT_B.
+  set_streaming(CERT_B, false);
+  sds::on_stream_state(CERT_B, false);
+  sds::drain_for_test();
+
+  const auto src_path = base / "host_iso.bin";
+  const std::string host_bytes = test_utils::sds::random_bytes(256, 7);
+  ASSERT_TRUE(std::ofstream(src_path, std::ios::binary).write(host_bytes.data(), static_cast<std::streamsize>(host_bytes.size())));
+  clipboard->host_set(::sds::clipboard::item_t {std::nullopt, std::nullopt, "copy\nfile://" + src_path.string()});
+  sds::drain_for_test();
+
+  const auto evs = body_json(call(events, req(CERT_A, {{"after", "0"}, {"timeout", "0"}})));
+  std::string host_offer_id;
+  for (const auto &ev : evs["events"]) {
+    if (ev["type"] == "clipboard_offer" && ev["kind"] == "files") {
+      host_offer_id = ev["offer_id"].get<std::string>();
+    }
+  }
+  ASSERT_FALSE(host_offer_id.empty());
+
+  set_streaming(CERT_B, true);
+  auto host_read_b = req(CERT_B, {{"offset", "0"}, {"length", "256"}});
+  host_read_b.id = host_offer_id;
+  host_read_b.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_read, std::move(host_read_b)).status, 404);
+
+  auto host_cancel_b = req(CERT_B);
+  host_cancel_b.id = host_offer_id;
+  EXPECT_EQ(call(clipboard_offer_cancel, std::move(host_cancel_b)).status, 404);
+
+  auto host_read_a = req(CERT_A, {{"offset", "0"}, {"length", "256"}});
+  host_read_a.id = host_offer_id;
+  host_read_a.sub_id = "e0";
+  const auto rep_a = call(clipboard_offer_entry_read, std::move(host_read_a));
+  ASSERT_EQ(rep_a.status, 200);
+  EXPECT_EQ(rep_a.body, host_bytes);
 }

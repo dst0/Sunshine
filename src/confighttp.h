@@ -72,6 +72,14 @@ namespace confighttp {
   bool authenticate(const resp_https_t &response, const req_https_t &request);
   void not_found(const resp_https_t &response, const std::string &error_message = "Not Found");
   void bad_request(const resp_https_t &response, const std::string &error_message = "Bad Request");
+
+  /**
+   * @brief Send a 500 Internal Server Error response.
+   *
+   * @param response The HTTP response object.
+   * @param error_message The error message to include in the response.
+   */
+  void internal_server_error(const resp_https_t &response, const std::string &error_message = "Internal Server Error");
   /**
    * @brief Check content type.
    *
@@ -322,6 +330,7 @@ namespace confighttp {
 
   using virtual_input_license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Test provider for current libvirtualhid license status.
   using portal_token_path_provider_t = std::function<std::filesystem::path()>;  ///< Test provider for the XDG Portal token path.
+  using csrf_token_generator_t = std::function<std::optional<std::string>(const std::string &)>;  ///< Test generator for CSRF tokens.
 
   /**
    * @brief Replace the virtual-input license status provider for unit tests.
@@ -353,6 +362,18 @@ namespace confighttp {
    * @param value Mutable sensitive string to overwrite and clear.
    */
   void clear_sensitive_string_for_testing(std::string &value);
+
+  /**
+   * @brief Replace the CSRF token generator for unit tests.
+   *
+   * @param generator Generator returning a token or `std::nullopt` to simulate CSPRNG failure.
+   */
+  void set_csrf_token_generator_for_testing(csrf_token_generator_t generator);
+
+  /**
+   * @brief Restore the production CSRF token generator after a unit test.
+   */
+  void reset_csrf_token_generator_for_testing();
 #endif
 
   // Browse helper functions (also exposed for unit testing)

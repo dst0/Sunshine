@@ -1898,13 +1898,13 @@ namespace nvhttp {
 #ifdef SUNSHINE_BUILD_WAYLAND
         if (active_backend == "wayland") {
           matched = platf::wayland_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
-        } else
-#endif
-        {
-#ifdef SUNSHINE_BUILD_X11
-          matched = platf::x11_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
-#endif
         }
+#endif
+#ifdef SUNSHINE_BUILD_X11
+        if (active_backend == "x11") {
+          matched = platf::x11_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
+        }
+#endif
         if (!matched) {
           BOOST_LOG(warning) << "Host resolution match skipped or refused for "
                              << launch_session.width << 'x' << launch_session.height << '@' << launch_session.fps

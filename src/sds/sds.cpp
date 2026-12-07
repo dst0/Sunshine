@@ -1810,6 +1810,7 @@ namespace sds {
         bool completed = false;
         bool failed = false;
         std::optional<std::uint64_t> published_generation;
+        std::set<std::string, std::less<>> reader_certs;
         std::map<std::string, file_clipboard::lazy_source_entry_t> host_entries;
         std::shared_ptr<const file_clipboard::stage_t> host_image_lease;
       };
@@ -1846,15 +1847,17 @@ namespace sds {
         if (!offer) {
           return;
         }
+        std::optional<std::uint64_t> published_generation;
         {
           std::lock_guard lock {offer->mutex};
           offer->failed = true;
           offer->reservation.reset();
+          published_generation = offer->published_generation;
         }
         if (offer->from_client && file_clipboard_backend_) {
           file_clipboard_backend_->fail_lazy_offer(offer->offer_id);
-          if (offer->published_generation) {
-            file_clipboard_backend_->retire_file_clipboard(*offer->published_generation);
+          if (published_generation) {
+            file_clipboard_backend_->retire_file_clipboard(*published_generation);
           }
         }
       }
@@ -1972,6 +1975,7 @@ namespace sds {
           offer->offer_id = *offer_id;
           offer->from_client = false;
           offer->kind = "files";
+          offer->reader_certs.insert(readers.begin(), readers.end());
           nlohmann::json entries_json = nlohmann::json::array();
           for (auto &src : *sources) {
             offer->total_size += src.size;
@@ -2006,6 +2010,7 @@ namespace sds {
             offer->mime = "image/png";
             offer->total_size = staged->size;
             offer->host_image_lease = std::move(staged->lease);
+            offer->reader_certs.insert(readers.begin(), readers.end());
             const nlohmann::json entries_json = nlohmann::json::array({{
               {"id", staged->entry_id},
               {"name", staged->name},
@@ -2222,7 +2227,7 @@ namespace sds {
                 file_clipboard::lazy_source_entry_t src;
                 {
                   std::lock_guard lock {offer->mutex};
-                  if (offer->from_client || offer->failed) {
+                  if (offer->from_client || offer->failed || !offer->reader_certs.contains(cert)) {
                     respond(reply_t::failure(404, "not_found", "offer unavailable"));
                     return;
                   }
@@ -2271,20 +2276,24 @@ namespace sds {
                     return;
                   }
                 }
-                retire_offer_object(offer);
                 {
                   std::lock_guard lock {lazy_mutex_};
                   if (const auto it = lazy_offers_.find(offer_id); it != lazy_offers_.end() && it->second == offer) {
                     lazy_offers_.erase(it);
                   }
                 }
+                retire_offer_object(offer);
                 respond(reply_t::success(200, nlohmann::json {{"cancelled", true}}));
                 return;
               }
 
               if (op == op_e::clipboard_offer_entry_start) {
                 std::lock_guard lock {offer->mutex};
-                if (!offer->from_client || offer->cert != cert || offer->failed || offer->completed) {
+                if (!offer->from_client || offer->cert != cert) {
+                  respond(reply_t::failure(404, "not_found", "unknown offer"));
+                  return;
+                }
+                if (offer->failed || offer->completed) {
                   respond(reply_t::failure(409, "conflict", "offer is not writable"));
                   return;
                 }
@@ -2318,7 +2327,11 @@ namespace sds {
 
               if (op == op_e::clipboard_offer_entry_chunk) {
                 std::lock_guard lock {offer->mutex};
-                if (!offer->from_client || offer->cert != cert || offer->failed || offer->completed) {
+                if (!offer->from_client || offer->cert != cert) {
+                  respond(reply_t::failure(404, "not_found", "unknown offer"));
+                  return;
+                }
+                if (offer->failed || offer->completed) {
                   respond(reply_t::failure(409, "conflict", "offer is not writable"));
                   return;
                 }
@@ -2332,6 +2345,13 @@ namespace sds {
               }
 
               // clipboard_offer_complete
+              {
+                std::lock_guard lock {offer->mutex};
+                if (!offer->from_client || offer->cert != cert) {
+                  respond(reply_t::failure(404, "not_found", "unknown offer"));
+                  return;
+                }
+              }
               std::map<std::string, std::string> expected_hashes;
               if (!body.empty()) {
                 const auto complete_json = nlohmann::json::parse(body, nullptr, false);
@@ -2364,7 +2384,16 @@ namespace sds {
               std::string staged_image_path;
               {
                 std::lock_guard lock {offer->mutex};
-                if (!offer->from_client || offer->cert != cert || offer->failed || !offer->client_stage) {
+                if (!offer->from_client || offer->cert != cert) {
+                  respond(reply_t::failure(404, "not_found", "unknown offer"));
+                  return;
+                }
+                if (offer->completed) {
+                  respond(reply_t::failure(409, "conflict", "offer already completed"));
+                  return;
+                }
+                if (offer->failed || !offer->client_stage) {
+                  offer->failed = true;
                   if (file_clipboard_backend_) {
                     file_clipboard_backend_->fail_lazy_offer(offer_id);
                   }
@@ -2416,7 +2445,11 @@ namespace sds {
                 }
                 {
                   std::lock_guard lock {lazy_mutex_};
-                  lazy_offers_.erase(offer_id);
+                  if (const auto it = lazy_offers_.find(offer_id); it != lazy_offers_.end() && it->second == live) {
+                    lazy_offers_.erase(it);
+                  } else {
+                    return;
+                  }
                 }
                 retire_offer_object(live);
               });
@@ -3014,7 +3047,9 @@ namespace sds {
   }
 
   int start() {
-    return start(options_from_config());
+    auto options = options_from_config();
+    set_mic_available(options.mic_passthrough && mic::sink_available());
+    return start(std::move(options));
   }
 
   void stop() {

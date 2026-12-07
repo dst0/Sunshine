@@ -392,12 +392,16 @@ namespace sds::mic {
     }
   }
 
+  bool sink_available() {
+    auto provider = current_provider();
+    return provider.available && provider.create && provider.available();
+  }
+
   bool should_advertise(const std::string &client_cert) {
     if (!config::sds.mic_passthrough || !sds_mic_permission_granted(client_cert)) {
       return false;
     }
-    auto provider = current_provider();
-    return provider.available && provider.create && provider.available();
+    return sink_available();
   }
 
   session_config_t &session_config_t::operator=(const session_config_t &other) {

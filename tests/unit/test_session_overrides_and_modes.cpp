@@ -256,6 +256,8 @@ TEST(WaylandDisplayModeAndClipboardTest, ValidatesModesAndUriHelpers) {
   EXPECT_TRUE(platf::wayland_mode::validate_mode_params(3840, 2160, 60));
   EXPECT_FALSE(platf::wayland_mode::validate_mode_params(1921, 1080, 60));
   EXPECT_FALSE(platf::wayland_mode::validate_mode_params(1920, 1080, 241));
+  EXPECT_FALSE(platf::wayland_mode::apply_and_maybe_save(1921, 1080, 60, true));
+  EXPECT_FALSE(platf::wayland_mode::has_saved_mode());
   platf::wayland_mode::revert_if_saved();
   EXPECT_FALSE(platf::wayland_mode::has_saved_mode());
 

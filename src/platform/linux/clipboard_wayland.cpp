@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -40,6 +41,7 @@ namespace sds::clipboard::wl {
   namespace {
     using steady = std::chrono::steady_clock;
     constexpr auto write_wait = 3s;
+    constexpr auto lazy_pull_wait = 120s;
     constexpr int max_outgoing_transfers = 8;
 
     constexpr std::string_view mime_text_utf8 = "text/plain;charset=utf-8";
@@ -153,6 +155,54 @@ namespace sds::clipboard::wl {
           int png_fd = -1;
           std::string file_mime;
           int file_fd = -1;
+
+          pipe_plan_t() = default;
+          pipe_plan_t(const pipe_plan_t &) = delete;
+          pipe_plan_t &operator=(const pipe_plan_t &) = delete;
+
+          pipe_plan_t(pipe_plan_t &&other) noexcept:
+              from_owned {other.from_owned},
+              owned_item {std::move(other.owned_item)},
+              text_mime {std::move(other.text_mime)},
+              text_fd {std::exchange(other.text_fd, -1)},
+              png_mime {std::move(other.png_mime)},
+              png_fd {std::exchange(other.png_fd, -1)},
+              file_mime {std::move(other.file_mime)},
+              file_fd {std::exchange(other.file_fd, -1)} {}
+
+          pipe_plan_t &operator=(pipe_plan_t &&other) noexcept {
+            if (this != &other) {
+              close_fds();
+              from_owned = other.from_owned;
+              owned_item = std::move(other.owned_item);
+              text_mime = std::move(other.text_mime);
+              text_fd = std::exchange(other.text_fd, -1);
+              png_mime = std::move(other.png_mime);
+              png_fd = std::exchange(other.png_fd, -1);
+              file_mime = std::move(other.file_mime);
+              file_fd = std::exchange(other.file_fd, -1);
+            }
+            return *this;
+          }
+
+          ~pipe_plan_t() {
+            close_fds();
+          }
+
+          void close_fds() noexcept {
+            if (text_fd >= 0) {
+              ::close(text_fd);
+              text_fd = -1;
+            }
+            if (png_fd >= 0) {
+              ::close(png_fd);
+              png_fd = -1;
+            }
+            if (file_fd >= 0) {
+              ::close(file_fd);
+              file_fd = -1;
+            }
+          }
         };
 
         auto plan_promise = std::make_shared<std::promise<pipe_plan_t>>();
@@ -215,14 +265,9 @@ namespace sds::clipboard::wl {
           return std::nullopt;
         }
         auto plan = plan_future.get();
-        auto close_fds = [&]() {
-          if (plan.text_fd >= 0) ::close(plan.text_fd);
-          if (plan.png_fd >= 0) ::close(plan.png_fd);
-          if (plan.file_fd >= 0) ::close(plan.file_fd);
-        };
 
         if (plan.from_owned) {
-          close_fds();
+          plan.close_fds();
           util::apply_limits(plan.owned_item, limits);
           return plan.owned_item.empty() ? std::nullopt : std::optional {std::move(plan.owned_item)};
         }
@@ -261,7 +306,7 @@ namespace sds::clipboard::wl {
             out.png = res.data;
           }
         }
-        close_fds();
+        plan.close_fds();
         util::apply_limits(out, limits);
         return out.empty() ? std::nullopt : std::optional {std::move(out)};
       }
@@ -542,30 +587,44 @@ namespace sds::clipboard::wl {
 
         while (running_.load(std::memory_order_acquire)) {
           run_pending_tasks();
+          reap_expired_lazy_sends();
           if (!running_.load(std::memory_order_acquire)) {
             break;
           }
 
-          while (wl_display_prepare_read(display_) != 0) {
+          bool prepared = false;
+          while (running_.load(std::memory_order_acquire)) {
+            if (wl_display_prepare_read(display_) == 0) {
+              prepared = true;
+              break;
+            }
             if (wl_display_dispatch_pending(display_) < 0) {
               running_.store(false, std::memory_order_release);
               break;
             }
           }
+          if (!prepared) {
+            break;
+          }
           if (!running_.load(std::memory_order_acquire)) {
             wl_display_cancel_read(display_);
             break;
           }
-          if (wl_display_flush(display_) < 0 && errno != EAGAIN) {
-            wl_display_cancel_read(display_);
-            break;
+          bool want_pollout = false;
+          if (wl_display_flush(display_) < 0) {
+            if (errno != EAGAIN) {
+              wl_display_cancel_read(display_);
+              break;
+            }
+            want_pollout = true;
           }
 
           pollfd pfds[2] = {
-            {wl_display_get_fd(display_), POLLIN, 0},
+            {wl_display_get_fd(display_), static_cast<short>(POLLIN | (want_pollout ? POLLOUT : 0)), 0},
             {wake_fd_, POLLIN, 0},
           };
-          if (::poll(pfds, 2, -1) < 0) {
+          const int timeout_ms = next_poll_timeout_ms();
+          if (::poll(pfds, 2, timeout_ms) < 0) {
             wl_display_cancel_read(display_);
             if (errno == EINTR) continue;
             break;
@@ -633,6 +692,10 @@ namespace sds::clipboard::wl {
           current_offer_proxy_ = nullptr;
         }
         if (!offer) {
+          ++generation_;
+          owning_ = false;
+          owned_.reset();
+          reject_pending_lazy_sends();
           return;
         }
         auto it = pending_offers_.find(offer);
@@ -652,6 +715,11 @@ namespace sds::clipboard::wl {
         if (is_own_echo) {
           return;
         }
+
+        ++generation_;
+        owning_ = false;
+        owned_.reset();
+        reject_pending_lazy_sends();
 
         const bool relevant = std::ranges::any_of(current_offer_->mimes, [](const std::string &m) {
           return util::mime_equal(m, mime_text_utf8) ||
@@ -759,7 +827,7 @@ namespace sds::clipboard::wl {
             ::close(fd);
             return;
           }
-          pending_lazy_sends_.push_back({mime, fd, steady::now() + write_wait});
+          pending_lazy_sends_.push_back({mime, fd, steady::now() + lazy_pull_wait});
           if (!owned_->lazy->pull_requested && owned_->lazy->on_pull) {
             owned_->lazy->pull_requested = true;
             std::vector<std::string> targets;
@@ -778,13 +846,46 @@ namespace sds::clipboard::wl {
       void flush_pending_lazy_sends() {
         auto sends = std::move(pending_lazy_sends_);
         pending_lazy_sends_.clear();
+        const auto now = steady::now();
         for (auto &s : sends) {
-          if (!owned_ || !owned_->lazy || !owned_->lazy->ready || steady::now() >= s.deadline) {
+          if (!owned_ || !owned_->lazy || !owned_->lazy->ready || now >= s.deadline) {
             ::close(s.fd);
             continue;
           }
-          serve_owned_send(owned_, s.mime, s.fd, s.deadline);
+          serve_owned_send(owned_, s.mime, s.fd, now + write_wait);
         }
+      }
+
+      void reap_expired_lazy_sends() {
+        if (pending_lazy_sends_.empty()) {
+          return;
+        }
+        const auto now = steady::now();
+        std::erase_if(pending_lazy_sends_, [now](const pending_send_t &s) {
+          if (now >= s.deadline) {
+            if (s.fd >= 0) ::close(s.fd);
+            return true;
+          }
+          return false;
+        });
+      }
+
+      int next_poll_timeout_ms() const {
+        if (pending_lazy_sends_.empty()) {
+          return -1;
+        }
+        const auto now = steady::now();
+        auto earliest = pending_lazy_sends_.front().deadline;
+        for (const auto &s : pending_lazy_sends_) {
+          if (s.deadline < earliest) {
+            earliest = s.deadline;
+          }
+        }
+        if (earliest <= now) {
+          return 0;
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(earliest - now).count();
+        return static_cast<int>(std::clamp<std::chrono::milliseconds::rep>(ms, 1, 60000));
       }
 
       void reject_pending_lazy_sends() {
@@ -919,7 +1020,7 @@ namespace sds::clipboard::wl {
       std::unique_ptr<offer_state_t> current_offer_;
       zwlr_data_control_offer_v1 *current_offer_proxy_ = nullptr;
 
-      std::uint64_t generation_ = 0;
+      std::uint64_t generation_ = 1;
       bool owning_ = false;
       std::shared_ptr<const owned_t> owned_;
       std::vector<pending_send_t> pending_lazy_sends_;

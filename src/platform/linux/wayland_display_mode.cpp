@@ -263,6 +263,22 @@ namespace platf::wayland_mode {
       return nullptr;
     }
 
+    zwlr_output_mode_v1 *find_matching_mode(const head_info_t &head, int width, int height, int refresh_mhz) {
+      zwlr_output_mode_v1 *fallback_match = nullptr;
+      for (const auto &m : head.modes) {
+        if (!m->proxy || m->width != width || m->height != height) {
+          continue;
+        }
+        if (refresh_mhz > 0 && std::abs(m->refresh_mhz - refresh_mhz) <= 500) {
+          return m->proxy;
+        }
+        if (refresh_mhz <= 0 && !fallback_match) {
+          fallback_match = m->proxy;
+        }
+      }
+      return fallback_match;
+    }
+
     bool apply_mode(wl_ctx_t &ctx, head_info_t &head, int width, int height, int refresh_mhz, int x, int y, std::int32_t transform, wl_fixed_t scale) {
       auto *cfg = zwlr_output_manager_v1_create_configuration(ctx.state.mgr, ctx.state.serial);
       if (!cfg) {
@@ -271,23 +287,62 @@ namespace platf::wayland_mode {
       config_result_t res {};
       zwlr_output_configuration_v1_add_listener(cfg, &cfg_listener, &res);
 
-      auto *cfg_head = zwlr_output_configuration_v1_enable_head(cfg, head.proxy);
-      if (!cfg_head) {
+      std::vector<zwlr_output_configuration_head_v1 *> cfg_heads;
+      cfg_heads.reserve(ctx.state.heads.size());
+      auto cleanup_cfg = [&]() {
+        for (auto *ch : cfg_heads) {
+          zwlr_output_configuration_head_v1_destroy(ch);
+        }
         zwlr_output_configuration_v1_destroy(cfg);
-        return false;
+      };
+
+      for (const auto &h : ctx.state.heads) {
+        if (!h || h->finished || !h->proxy) {
+          continue;
+        }
+        if (h.get() == &head) {
+          auto *cfg_head = zwlr_output_configuration_v1_enable_head(cfg, h->proxy);
+          if (!cfg_head) {
+            cleanup_cfg();
+            return false;
+          }
+          cfg_heads.push_back(cfg_head);
+          if (auto *matched = find_matching_mode(*h, width, height, refresh_mhz)) {
+            zwlr_output_configuration_head_v1_set_mode(cfg_head, matched);
+          } else {
+            zwlr_output_configuration_head_v1_set_custom_mode(cfg_head, width, height, refresh_mhz);
+          }
+          zwlr_output_configuration_head_v1_set_position(cfg_head, x, y);
+          zwlr_output_configuration_head_v1_set_transform(cfg_head, transform);
+          zwlr_output_configuration_head_v1_set_scale(cfg_head, scale);
+        } else if (!h->enabled) {
+          zwlr_output_configuration_v1_disable_head(cfg, h->proxy);
+        } else {
+          auto *cfg_head = zwlr_output_configuration_v1_enable_head(cfg, h->proxy);
+          if (!cfg_head) {
+            cleanup_cfg();
+            return false;
+          }
+          cfg_heads.push_back(cfg_head);
+          if (h->current_mode) {
+            zwlr_output_configuration_head_v1_set_mode(cfg_head, h->current_mode);
+          } else if (h->width > 0 && h->height > 0) {
+            zwlr_output_configuration_head_v1_set_custom_mode(cfg_head, h->width, h->height, h->refresh_mhz);
+          }
+          zwlr_output_configuration_head_v1_set_position(cfg_head, h->x, h->y);
+          zwlr_output_configuration_head_v1_set_transform(cfg_head, h->transform);
+          zwlr_output_configuration_head_v1_set_scale(cfg_head, h->scale > 0 ? h->scale : wl_fixed_from_int(1));
+        }
       }
-      zwlr_output_configuration_head_v1_set_custom_mode(cfg_head, width, height, refresh_mhz);
-      zwlr_output_configuration_head_v1_set_position(cfg_head, x, y);
-      zwlr_output_configuration_head_v1_set_transform(cfg_head, transform);
-      zwlr_output_configuration_head_v1_set_scale(cfg_head, scale);
+
       zwlr_output_configuration_v1_apply(cfg);
 
-      while (!res.done) {
+      while (!res.done && !ctx.state.finished) {
         if (wl_display_dispatch(ctx.display) < 0) {
           break;
         }
       }
-      zwlr_output_configuration_v1_destroy(cfg);
+      cleanup_cfg();
       wl_display_flush(ctx.display);
       return res.succeeded;
     }
@@ -317,18 +372,7 @@ namespace platf::wayland_mode {
       return false;
     }
 
-    if (revert && !saved_mode) {
-      saved_mode = saved_mode_t {
-        .head_name = head->name,
-        .width = head->width > 0 ? head->width : 1920,
-        .height = head->height > 0 ? head->height : 1080,
-        .refresh_mhz = head->refresh_mhz > 0 ? head->refresh_mhz : 60000,
-        .x = head->x,
-        .y = head->y,
-        .transform = head->transform,
-        .scale = head->scale > 0 ? head->scale : wl_fixed_from_int(1),
-      };
-    } else if (!revert) {
+    if (!revert) {
       saved_mode.reset();
     }
 
@@ -338,9 +382,26 @@ namespace platf::wayland_mode {
       return true;
     }
 
+    std::optional<saved_mode_t> pending_save;
+    if (revert && !saved_mode) {
+      pending_save = saved_mode_t {
+        .head_name = head->name,
+        .width = head->width > 0 ? head->width : 1920,
+        .height = head->height > 0 ? head->height : 1080,
+        .refresh_mhz = head->refresh_mhz > 0 ? head->refresh_mhz : 60000,
+        .x = head->x,
+        .y = head->y,
+        .transform = head->transform,
+        .scale = head->scale > 0 ? head->scale : wl_fixed_from_int(1),
+      };
+    }
+
     if (!apply_mode(ctx, *head, width, height, target_mhz, head->x, head->y, head->transform, head->scale)) {
       BOOST_LOG(warning) << "Wayland wlr-output-management refused mode " << width << 'x' << height << '@' << fps;
       return false;
+    }
+    if (pending_save) {
+      saved_mode = std::move(pending_save);
     }
     BOOST_LOG(info) << "Switched Wayland output [" << head->name << "] to " << width << 'x' << height << '@' << fps;
     return true;

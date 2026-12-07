@@ -101,6 +101,7 @@ namespace confighttp {
     using license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Provider for the current libvirtualhid license status.
 #ifdef SUNSHINE_TESTS
     std::optional<nlohmann::json> permission_status_override;  ///< Deterministic permission statuses for HTTP tests.
+    std::optional<confighttp::csrf_token_generator_t> csrf_token_generator_override;  ///< Optional CSRF generator override for HTTP tests.
 #endif
 #if defined(linux) || defined(__FreeBSD__) || defined(SUNSHINE_TESTS)
     using portal_token_path_provider_t = std::function<fs::path()>;  ///< Provider for the XDG Portal token path.
@@ -202,6 +203,14 @@ namespace confighttp {
 
   void clear_sensitive_string_for_testing(std::string &value) {
     const scoped_sensitive_string_clear_t clear_value {value};
+  }
+
+  void set_csrf_token_generator_for_testing(csrf_token_generator_t generator) {
+    csrf_token_generator_override = std::move(generator);
+  }
+
+  void reset_csrf_token_generator_for_testing() {
+    csrf_token_generator_override.reset();
   }
 #endif
 
@@ -774,6 +783,28 @@ namespace confighttp {
   }
 
   /**
+   * @brief Send a 500 Internal Server Error response.
+   *
+   * @param response The HTTP response object.
+   * @param error_message The error message to include in the response.
+   */
+  void internal_server_error(const resp_https_t &response, const std::string &error_message) {
+    constexpr auto code = SimpleWeb::StatusCode::server_error_internal_server_error;
+
+    nlohmann::json tree;
+    tree["status_code"] = code;
+    tree["status"] = false;
+    tree["error"] = error_message;
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", WEB_UI_CSP);
+
+    response->write(code, tree.dump(), headers);
+  }
+
+  /**
    * @brief Validate the request content type and send a bad request when mismatched.
    */
   bool check_content_type(const resp_https_t &response, const req_https_t &request, const std::string_view &contentType) {
@@ -829,6 +860,11 @@ namespace confighttp {
    * @return The generated CSRF token, or no value if the random generator fails.
    */
   static std::optional<std::string> generate_csrf_token(const std::string &client_id) {
+#ifdef SUNSHINE_TESTS
+    if (csrf_token_generator_override) {
+      return (*csrf_token_generator_override)(client_id);
+    }
+#endif
     std::array<unsigned char, CSRF_TOKEN_SIZE> bytes {};
     if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
       return std::nullopt;
@@ -1126,7 +1162,7 @@ namespace confighttp {
     const auto token = generate_csrf_token(get_client_id(request));
     if (!token) {
       BOOST_LOG(error) << "Web UI: could not generate CSRF token"sv;
-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+      internal_server_error(response);
       return;
     }
 
@@ -1548,6 +1584,21 @@ namespace confighttp {
     }
   }
 
+  /**
+   * @brief Replace the secure-desktop-stream permissions of a paired client.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   * The body for the POST request should be JSON serialized in the following format:
+   * @code{.json}
+   * {
+   *   "uuid": "<uuid>",
+   *   "permissions": ["clipboard_read", "clipboard_write", "file_upload", "file_download", "mic"]
+   * }
+   * @endcode
+   * Responds with `{"status":true,"permissions":[...]}` when updated, or rejects unknown permissions with 400.
+   *
+   * @api_examples{/api/clients/permissions|:| POST|:| {"uuid":"1234","permissions":["clipboard_read"]}}
+   */
   void updateClientPermissions(const resp_https_t &response, const req_https_t &request) {
     if (!check_content_type(response, request, "application/json")) {
       return;
@@ -1610,7 +1661,7 @@ namespace confighttp {
    * }
    * @endcode
    *
-   * @api_examples{/api/unpair|:| POST|:| {"uuid":"1234"}}
+   * @api_examples{/api/clients/unpair|:| POST|:| {"uuid":"1234"}}
    */
   void unpair(const resp_https_t &response, const req_https_t &request) {
     if (!check_content_type(response, request, "application/json")) {
