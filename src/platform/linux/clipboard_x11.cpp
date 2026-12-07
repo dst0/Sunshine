@@ -264,53 +264,6 @@ namespace sds::clipboard::x11 {
       Atom atom;  ///< Property that was appended.
     };
 
-    std::string derive_uri_list(std::string_view gnome_offer) {
-      if (!gnome_offer.starts_with("copy\n")) {
-        return {};
-      }
-      std::string out;
-      gnome_offer.remove_prefix(5);
-      while (!gnome_offer.empty()) {
-        const auto nl = gnome_offer.find('\n');
-        auto line = gnome_offer.substr(0, nl);
-        if (line.ends_with('\r')) {
-          line.remove_suffix(1);
-        }
-        if (!line.empty()) {
-          out += line;
-          out += "\r\n";
-        }
-        if (nl == std::string_view::npos) {
-          break;
-        }
-        gnome_offer.remove_prefix(nl + 1);
-      }
-      return out;
-    }
-
-    std::string normalize_uri_list_offer(std::string_view raw_uri_list) {
-      if (raw_uri_list.starts_with("copy\n") || raw_uri_list.starts_with("cut\n")) {
-        return std::string {raw_uri_list};
-      }
-      std::string out = "copy";
-      while (!raw_uri_list.empty()) {
-        const auto nl = raw_uri_list.find('\n');
-        auto line = raw_uri_list.substr(0, nl);
-        if (line.ends_with('\r')) {
-          line.remove_suffix(1);
-        }
-        if (!line.empty() && line.front() != '#') {
-          out += '\n';
-          out += line;
-        }
-        if (nl == std::string_view::npos) {
-          break;
-        }
-        raw_uri_list.remove_prefix(nl + 1);
-      }
-      return out == "copy" ? std::string {} : out;
-    }
-
     std::string read_window_text_prop(Display *dpy, Window win, Atom prop) {
       if (win == None || prop == None) {
         return {};
@@ -376,27 +329,6 @@ namespace sds::clipboard::x11 {
         cur = parent;
       }
       return false;
-    }
-
-    bool open_verified_staged_image(std::string_view path, int &out_fd, std::size_t &out_size) {
-      out_fd = -1;
-      out_size = 0;
-      if (path.empty() || path.front() != '/') {
-        return false;
-      }
-      const std::string path_str {path};
-      const int fd = ::open(path_str.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-      if (fd < 0) {
-        return false;
-      }
-      struct stat st {};
-      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || st.st_size <= 0) {
-        ::close(fd);
-        return false;
-      }
-      out_fd = fd;
-      out_size = static_cast<std::size_t>(st.st_size);
-      return true;
     }
 
     /**
@@ -590,7 +522,7 @@ namespace sds::clipboard::x11 {
         if (!offer.starts_with("copy\n") || offer.size() > file_clipboard::offer_max) return {};
         const auto deadline = steady::now() + write_wait;
         auto owned = std::make_shared<owned_t>();
-        owned->uri_list = derive_uri_list(offer);
+        owned->uri_list = helpers::derive_uri_list(offer);
         owned->item.file_offer = std::move(offer);
         return file_transaction([expected, owned = std::move(owned), allowed = std::move(allowed), deadline](x11_backend_t &self, file_transaction_t &transaction) {
           if (self.generation_ != expected || steady::now() >= deadline || !allowed()) return std::optional<std::uint64_t> {};
@@ -661,12 +593,12 @@ namespace sds::clipboard::x11 {
                     done->set_value();
                     return;
                   }
-                  updated->uri_list = derive_uri_list(native_offer);
+                  updated->uri_list = helpers::derive_uri_list(native_offer);
                   updated->item.file_offer = std::move(native_offer);
                 } else if (updated->lazy->kind == "image") {
                   int fd = -1;
                   std::size_t img_size = 0;
-                  if (!open_verified_staged_image(staged_image_path, fd, img_size)) {
+                  if (!helpers::open_verified_staged_image(staged_image_path, fd, img_size)) {
                     reject_pending_lazy_requests();
                     done->set_value();
                     return;
@@ -1497,7 +1429,7 @@ namespace sds::clipboard::x11 {
           case read_op_t::stage_e::files:
             if (data && !data->empty()) {
               std::string raw(reinterpret_cast<const char *>(data->data()), data->size());
-              auto normalized = op.target == atoms_.uri_list ? normalize_uri_list_offer(raw) : std::move(raw);
+              auto normalized = op.target == atoms_.uri_list ? helpers::normalize_uri_list_offer(raw) : std::move(raw);
               if (!normalized.empty()) {
                 op.out.file_offer = std::move(normalized);
               }

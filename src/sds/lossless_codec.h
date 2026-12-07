@@ -232,6 +232,26 @@ namespace sds::lossless {
     int height
   );
 
+  /**
+   * @brief Detect vertical scroll CopyRects using per-row hashes computed on GPU or CPU.
+   *
+   * Mirrors @ref detect_scroll_copy_rects using row-hash equality instead of reading pixels on CPU.
+   * Correctness is preserved even on a hash collision because the encoder's tile dirty check compares
+   * exact pixels against the copy-rect prediction and the full frame hash is verified end-to-end.
+   *
+   * @param prev_row_hashes Previous frame per-row hashes (length >= @p height).
+   * @param curr_row_hashes Current frame per-row hashes (length >= @p height).
+   * @param width Frame width in pixels.
+   * @param height Frame height in pixels.
+   * @return Detected non-overlapping vertical copy rectangles (at most @ref MAX_COPY_RECTS).
+   */
+  std::vector<copy_rect_t> detect_scroll_copy_rects_from_row_hashes(
+    const std::uint64_t *prev_row_hashes,
+    const std::uint64_t *curr_row_hashes,
+    int width,
+    int height
+  );
+
   bool validate_copy_rect(const copy_rect_t &r, int width, int height);
 
   /**

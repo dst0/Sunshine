@@ -67,6 +67,9 @@
 #ifdef SUNSHINE_BUILD_X11
   #include "x11_display_mode.h"
 #endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "wayland_cursor.h"
+#endif
 #include "src/compat/boost_process.h"
 #include "src/config.h"
 #include "src/entry_handler.h"
@@ -1218,7 +1221,8 @@ namespace platf {
    * @return True when the active window system is Wayland and at least one output is discoverable.
    */
   bool verify_wl() {
-    return window_system == window_system_e::WAYLAND && !wl_display_names().empty();
+    std::string display;
+    return lizardbyte::common::get_env("WAYLAND_DISPLAY", display) && !display.empty() && !wl_display_names().empty();
   }
 #endif
 
@@ -1240,7 +1244,17 @@ namespace platf {
   }
 
   bool verify_x11() {
-    return window_system == window_system_e::X11 && !x11_display_names().empty();
+    std::string display;
+    if (!lizardbyte::common::get_env("DISPLAY", display) || display.empty()) {
+      return false;
+    }
+    // Avoid attaching to XWayland on ordinary Wayland sessions unless explicitly opted into
+    // a dual private X11 + Wayland setup or capture = x11.
+    if (std::string wl; lizardbyte::common::get_env("WAYLAND_DISPLAY", wl) && !wl.empty() &&
+                        !std::getenv("SUNSHINE_PRIVATE_X11_INPUT") && config::video.capture != "x11") {
+      return false;
+    }
+    return !x11_display_names().empty();
   }
 #endif
 
@@ -1346,8 +1360,14 @@ namespace platf {
       return nvfbc_display_names();
     }
 #endif
+    const auto backend = active_display_backend();
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11] && backend == "x11") {
+      return x11_display_names();
+    }
+#endif
 #ifdef SUNSHINE_BUILD_WAYLAND
-    if (sources[source::WAYLAND]) {
+    if (sources[source::WAYLAND] && (backend.empty() || backend == "wayland")) {
       return wl_display_names();
     }
 #endif
@@ -1415,8 +1435,15 @@ namespace platf {
     platf::kms::drop_drm_worker_privileges();
 #endif
 
+    const auto backend = active_display_backend();
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11] && backend == "x11") {
+      BOOST_LOG(info) << "Screencasting with X11"sv;
+      return x11_display(hwdevice_type, display_name, config);
+    }
+#endif
 #ifdef SUNSHINE_BUILD_WAYLAND
-    if (sources[source::WAYLAND]) {
+    if (sources[source::WAYLAND] && (backend.empty() || backend == "wayland")) {
       BOOST_LOG(info) << "Screencasting with Wayland's protocol"sv;
       return wl_display(hwdevice_type, display_name, config);
     }
@@ -1444,8 +1471,19 @@ namespace platf {
   }
 
   std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
+    const auto backend = active_display_backend();
 #ifdef SUNSHINE_BUILD_X11
-    if (window_system == window_system_e::X11) {
+    if (sources[source::X11] && backend == "x11") {
+      return x11::make_cursor_shape_source();
+    }
+#endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+    if (sources[source::WAYLAND] && (backend.empty() || backend == "wayland")) {
+      return wl::make_cursor_shape_source();
+    }
+#endif
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11]) {
       return x11::make_cursor_shape_source();
     }
 #endif
@@ -1492,6 +1530,7 @@ namespace platf {
 
     // Avoid mutating config directly if Portal needs to run in fallback capture mode.
     std::string selected_capture = config::video.capture;
+    const bool auto_capture = selected_capture.empty() || selected_capture == "auto" || selected_capture == "dual";
 
     // When Portal is explicitly selected, probe it first so other capture methods can be considered for fallback capture.
 #ifdef SUNSHINE_BUILD_PORTAL
@@ -1505,24 +1544,24 @@ namespace platf {
     }
 #endif
 #ifdef SUNSHINE_BUILD_CUDA
-    if (((selected_capture.empty() && sources.none()) || selected_capture == "nvfbc") && verify_nvfbc()) {
+    if (((auto_capture && sources.none()) || selected_capture == "nvfbc") && verify_nvfbc()) {
       sources[source::NVFBC] = true;
     }
 #endif
 #ifdef SUNSHINE_BUILD_WAYLAND
-    if (((selected_capture.empty() && sources.none()) || selected_capture == "wlr") && verify_wl()) {
+    if (((auto_capture && sources.none()) || selected_capture == "wlr") && verify_wl()) {
       sources[source::WAYLAND] = true;
     }
 #endif
 #ifdef SUNSHINE_BUILD_DRM
-    if (((selected_capture.empty() && sources.none()) || selected_capture == "kms") && verify_kms()) {
+    if (((auto_capture && sources.none()) || selected_capture == "kms") && verify_kms()) {
       sources[source::KMS] = true;
     }
 #endif
 #ifdef SUNSHINE_BUILD_X11
     // We enumerate this capture backend regardless of other suitable sources,
-    // since it may be needed as a NvFBC fallback for software/lossless capture on X11.
-    if ((selected_capture.empty() || selected_capture == "x11" || selected_capture == "nvfbc") && verify_x11()) {
+    // since it may be needed as a NvFBC fallback or dual Wayland/X11 session switching.
+    if ((auto_capture || selected_capture == "x11" || selected_capture == "nvfbc") && verify_x11()) {
       sources[source::X11] = true;
     }
 #endif
@@ -1661,6 +1700,8 @@ namespace platf {
     std::optional<std::string> session_render_device_override;
     std::mutex session_capture_adapter_mutex;
     std::optional<std::string> session_capture_adapter_override;
+    std::mutex session_display_backend_mutex;
+    std::optional<std::string> session_display_backend_override;
 
     std::string trim_ascii(std::string_view sv) {
       while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
@@ -2090,6 +2131,74 @@ namespace platf {
       }
     }
     return std::nullopt;
+  }
+
+  std::vector<std::string> available_display_backends() {
+    std::vector<std::string> backends;
+#ifdef SUNSHINE_BUILD_WAYLAND
+    if (sources[source::WAYLAND]) {
+      backends.emplace_back("wayland");
+    }
+#endif
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11]) {
+      backends.emplace_back("x11");
+    }
+#endif
+    return backends;
+  }
+
+  std::string default_display_backend() {
+    const auto backends = available_display_backends();
+    if (backends.empty()) {
+      return {};
+    }
+    if (backends.size() == 1) {
+      return backends.front();
+    }
+    if (const auto *env = std::getenv("SUNSHINE_DEFAULT_DISPLAY_BACKEND"); env != nullptr) {
+      const std::string_view env_sv {env};
+      for (const auto &b : backends) {
+        if (b == env_sv) {
+          return b;
+        }
+      }
+    }
+    for (const auto &b : backends) {
+      if (b == "wayland") {
+        return b;
+      }
+    }
+    return backends.front();
+  }
+
+  void set_session_display_backend_override(std::optional<std::string> backend) {
+    std::lock_guard lock(session_display_backend_mutex);
+    if (backend && !backend->empty()) {
+      const auto backends = available_display_backends();
+      for (const auto &b : backends) {
+        if (b == *backend) {
+          session_display_backend_override = std::move(backend);
+          return;
+        }
+      }
+    }
+    session_display_backend_override.reset();
+  }
+
+  std::string active_display_backend() {
+    {
+      std::lock_guard lock(session_display_backend_mutex);
+      if (session_display_backend_override && !session_display_backend_override->empty()) {
+        const auto backends = available_display_backends();
+        for (const auto &b : backends) {
+          if (b == *session_display_backend_override) {
+            return b;
+          }
+        }
+      }
+    }
+    return default_display_backend();
   }
 
 #if !defined(__FreeBSD__)

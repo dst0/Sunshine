@@ -423,6 +423,7 @@ namespace config {
     bool lossless_video;  ///< Global switch for bit-exact SDLL lossless video mode.
     std::string lossless_encoder;  ///< Preferred host lossless encoder ("auto", "gpu", "cpu").
     int lossless_hybrid_max_cpu_tiles;  ///< Hybrid dirty-tile cutoff (-1=adaptive auto, 0=always GPU, 1..1000000=CPU cap).
+    std::string lossless_zero_copy;  ///< Wayland DMA-BUF zero-copy SDLL mode ("auto" or "disabled").
     std::size_t clipboard_text_max;  ///< Maximum clipboard text in UTF-8 bytes.
     std::size_t clipboard_image_max;  ///< Maximum clipboard PNG in bytes.
     int clipboard_rate;  ///< Clipboard requests per second per client, both directions.
