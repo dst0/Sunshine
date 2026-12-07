@@ -1334,6 +1334,131 @@ namespace sds::lossless {
     return rects;
   }
 
+  std::vector<copy_rect_t> detect_scroll_copy_rects_from_row_hashes(
+    const std::uint64_t *prev_row_hashes,
+    const std::uint64_t *curr_row_hashes,
+    int width,
+    int height
+  ) {
+    std::vector<copy_rect_t> rects;
+    if (!prev_row_hashes || !curr_row_hashes || width < 64 || height < 128) {
+      return rects;
+    }
+
+    const int step = std::max(4, height / 96);
+    bool in_run = false;
+    int cur_first = 0;
+    int cur_last = 0;
+    bool has_run = false;
+    int best_first = 0;
+    int best_last = 0;
+    for (int y = 32; y < height - 32; y += step) {
+      const bool changed = (curr_row_hashes[y] != prev_row_hashes[y]);
+      if (changed) {
+        if (!in_run) {
+          in_run = true;
+          cur_first = y;
+        }
+        cur_last = y;
+        if (!has_run || (cur_last - cur_first) > (best_last - best_first)) {
+          has_run = true;
+          best_first = cur_first;
+          best_last = cur_last;
+        }
+      } else {
+        in_run = false;
+      }
+    }
+    if (!has_run || (best_last - best_first) < 64) {
+      return rects;
+    }
+
+    constexpr int MAX_SHIFT = 512;
+    const int win_begin = std::max(0, best_first - MAX_SHIFT - step);
+    const int win_end = std::min(height, best_last + MAX_SHIFT + step);
+
+    std::vector<std::pair<int, int>> candidates;
+    const int vote_begin = std::max(32, win_begin);
+    const int vote_end = std::min(height - 32, win_end);
+    for (int y = vote_begin; y < vote_end; y += step) {
+      if (curr_row_hashes[y] == prev_row_hashes[y]) {
+        continue;
+      }
+      for (int delta = 1; delta <= MAX_SHIFT; ++delta) {
+        const int up_src = y + delta;
+        if (up_src < win_end && curr_row_hashes[y] == prev_row_hashes[up_src]) {
+          candidates.emplace_back(-delta, y);
+          break;
+        }
+        const int dn_src = y - delta;
+        if (dn_src >= win_begin && curr_row_hashes[y] == prev_row_hashes[dn_src]) {
+          candidates.emplace_back(+delta, y);
+          break;
+        }
+      }
+    }
+
+    if (candidates.empty()) {
+      return rects;
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+      return a.first < b.first;
+    });
+    int best_dy = 0;
+    int best_votes = 0;
+    for (std::size_t i = 0; i < candidates.size();) {
+      std::size_t j = i + 1;
+      while (j < candidates.size() && candidates[j].first == candidates[i].first) {
+        ++j;
+      }
+      const int votes = static_cast<int>(j - i);
+      if (votes > best_votes) {
+        best_votes = votes;
+        best_dy = candidates[i].first;
+      }
+      i = j;
+    }
+
+    if (best_dy == 0 || best_votes < 3) {
+      return rects;
+    }
+
+    // Extract contiguous matching vertical bands at shift best_dy.
+    // Correctness is preserved even on a row-hash collision because the GPU tile dirty check
+    // compares exact pixels against the copy-rect prediction and the frame hash is checked end-to-end.
+    int y = win_begin;
+    while (y < win_end && static_cast<int>(rects.size()) < MAX_COPY_RECTS) {
+      const int sy = y - best_dy;
+      if (sy < win_begin || sy >= win_end || curr_row_hashes[y] != prev_row_hashes[sy]) {
+        ++y;
+        continue;
+      }
+      int band_end = y + 1;
+      while (band_end < win_end) {
+        const int sy2 = band_end - best_dy;
+        if (sy2 < win_begin || sy2 >= win_end || curr_row_hashes[band_end] != prev_row_hashes[sy2]) {
+          break;
+        }
+        ++band_end;
+      }
+      const int band_h = band_end - y;
+      if (band_h >= 64) {
+        rects.push_back(copy_rect_t {
+          0,
+          static_cast<std::uint16_t>(y - best_dy),
+          0,
+          static_cast<std::uint16_t>(y),
+          static_cast<std::uint16_t>(width),
+          static_cast<std::uint16_t>(band_h),
+        });
+      }
+      y = band_end;
+    }
+
+    return rects;
+  }
+
   void apply_copy_rects_bgra(
     const std::uint8_t *prev_bgra,
     int prev_stride,

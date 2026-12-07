@@ -168,15 +168,22 @@ namespace platf::x11_virtual_input {
       XFlush(connection.get());
     }
 
-    /** @brief Clamp desktop-space coordinates to the private Xvfb screen. */
+    /** @brief Clamp desktop-space coordinates to the live XRandR root screen size. */
     void absolute(float x, float y) {
       const std::lock_guard lock {mutex};
       if (!connection || !std::isfinite(x) || !std::isfinite(y)) return;
       auto *d = connection.get();
       auto screen = DefaultScreen(d);
+      XWindowAttributes attr {};
+      const int max_x = XGetWindowAttributes(d, DefaultRootWindow(d), &attr) && attr.width > 0
+                          ? attr.width - 1
+                          : DisplayWidth(d, screen) - 1;
+      const int max_y = (attr.height > 0)
+                          ? attr.height - 1
+                          : DisplayHeight(d, screen) - 1;
       XTestFakeMotionEvent(d, screen,
-        static_cast<int>(std::clamp(x, 0.f, static_cast<float>(DisplayWidth(d, screen) - 1))),
-        static_cast<int>(std::clamp(y, 0.f, static_cast<float>(DisplayHeight(d, screen) - 1))), CurrentTime);
+        static_cast<int>(std::clamp(x, 0.f, static_cast<float>(std::max(0, max_x)))),
+        static_cast<int>(std::clamp(y, 0.f, static_cast<float>(std::max(0, max_y)))), CurrentTime);
       XFlush(d);
     }
 

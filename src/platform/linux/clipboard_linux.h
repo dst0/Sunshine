@@ -61,6 +61,17 @@ namespace sds::clipboard {
     status_e write_all(int fd, std::span<const std::uint8_t> data, std::chrono::steady_clock::time_point deadline);
   }  // namespace fdio
 
+  namespace helpers {
+    /** @brief Convert an x-special/gnome-copied-files "copy\n..." offer into a CRLF text/uri-list payload. */
+    std::string derive_uri_list(std::string_view gnome_offer);
+
+    /** @brief Normalize a text/uri-list payload into "copy\n..." format (empty if no URIs). */
+    std::string normalize_uri_list_offer(std::string_view raw_uri_list);
+
+    /** @brief Safely open a staged 0600 regular PNG file owned by geteuid(), rejecting symlinks. */
+    bool open_verified_staged_image(std::string_view path, int &out_fd, std::size_t &out_size);
+  }  // namespace helpers
+
   namespace x11 {
     /**
      * @brief Tunables of the X11 backend (tests shorten the timeouts).
@@ -92,4 +103,15 @@ namespace sds::clipboard {
      */
     std::unique_ptr<backend_t> make_backend();
   }  // namespace xdp
+
+#ifdef SUNSHINE_BUILD_WAYLAND
+  namespace wl {
+    /**
+     * @brief Create the Wayland wlr-data-control clipboard backend (own connection to WAYLAND_DISPLAY).
+     *
+     * @return Backend; start() fails when WAYLAND_DISPLAY or zwlr_data_control_manager_v1 is unavailable.
+     */
+    std::unique_ptr<backend_t> make_backend();
+  }  // namespace wl
+#endif
 }  // namespace sds::clipboard

@@ -1206,26 +1206,7 @@ namespace platf {
         std::uint8_t *dst_row = out.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
         for (int x = 0; x < w; ++x) {
           const std::uint32_t argb = static_cast<std::uint32_t>(src_row[x]);
-          const std::uint8_t a = static_cast<std::uint8_t>((argb >> 24) & 0xFFu);
-          std::uint8_t r = static_cast<std::uint8_t>((argb >> 16) & 0xFFu);
-          std::uint8_t g = static_cast<std::uint8_t>((argb >> 8) & 0xFFu);
-          std::uint8_t b = static_cast<std::uint8_t>(argb & 0xFFu);
-          if (a == 0u) {
-            r = 0u;
-            g = 0u;
-            b = 0u;
-          } else if (a < 255u) {
-            r = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(r) * 255 + (a / 2)) / a));
-            g = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(g) * 255 + (a / 2)) / a));
-            b = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(b) * 255 + (a / 2)) / a));
-          }
-          if (a > 0u) {
-            any_visible = true;
-          }
-          dst_row[x * 4 + 0] = b;
-          dst_row[x * 4 + 1] = g;
-          dst_row[x * 4 + 2] = r;
-          dst_row[x * 4 + 3] = a;
+          unpremultiply_argb32_to_bgra(argb, false, dst_row + static_cast<std::size_t>(x) * 4u, any_visible);
         }
       }
 

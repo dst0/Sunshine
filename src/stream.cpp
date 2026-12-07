@@ -31,6 +31,9 @@
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "platform/linux/wayland_display_mode.h"
+#endif
 #ifdef SUNSHINE_BUILD_X11
   #include "platform/linux/x11_display_mode.h"
 #endif
@@ -2428,9 +2431,13 @@ namespace stream {
           display_device::revert_configuration();
         }
 
+#ifdef SUNSHINE_BUILD_WAYLAND
+        platf::wayland_mode::revert_if_saved();
+#endif
 #ifdef SUNSHINE_BUILD_X11
         platf::x11_mode::revert_if_saved();
 #endif
+        platf::set_session_display_backend_override(std::nullopt);
         platf::set_session_capture_adapter_override(std::nullopt);
         video::clear_session_encoder_override();
         video::clear_session_packed_ycocgr_mode();

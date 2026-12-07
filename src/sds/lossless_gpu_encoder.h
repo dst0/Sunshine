@@ -6,6 +6,7 @@
 
 #include "lossless_codec.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -13,12 +14,42 @@
 
 namespace sds::lossless {
 
+  /**
+   * @brief Linux DMA-BUF BGRA-class frame descriptor for zero-copy GPU import.
+   */
+  struct dmabuf_frame_t {
+    std::uint32_t fourcc {0};  ///< DRM fourcc (DRM_FORMAT_XRGB8888 or DRM_FORMAT_ARGB8888).
+    std::uint64_t modifier {0};  ///< DRM format modifier (or DRM_FORMAT_MOD_INVALID).
+    int width {0};  ///< Frame width in pixels.
+    int height {0};  ///< Frame height in pixels.
+    std::uint32_t plane_count {1};  ///< Number of valid planes in @ref fds, @ref offsets, and @ref pitches (1..4).
+    std::array<int, 4> fds {-1, -1, -1, -1};  ///< Borrowed DMA-BUF file descriptors (caller retains ownership).
+    std::array<std::uint32_t, 4> offsets {};  ///< Byte offsets per plane.
+    std::array<std::uint32_t, 4> pitches {};  ///< Row strides in bytes per plane.
+    std::uint64_t dev {0};  ///< fstat st_dev of plane 0 fd for import cache keying.
+    std::uint64_t ino {0};  ///< fstat st_ino of plane 0 fd for import cache keying.
+  };
+
   class encoder_backend_t {
   public:
     virtual ~encoder_backend_t() = default;
 
     [[nodiscard]] virtual std::string name() const = 0;
     [[nodiscard]] virtual bool is_gpu() const = 0;
+
+    /**
+     * @brief Human-readable description of the active compute device (e.g. GPU name + render node).
+     */
+    [[nodiscard]] virtual std::string device_info() const {
+      return {};
+    }
+
+    /**
+     * @brief True when this backend can import Linux DMA-BUF frames directly on GPU.
+     */
+    [[nodiscard]] virtual bool supports_dmabuf() const {
+      return false;
+    }
 
     virtual void reset() = 0;
 
@@ -47,6 +78,28 @@ namespace sds::lossless {
       std::vector<std::uint8_t> &out_packet,
       encode_stats_t *out_stats = nullptr
     ) = 0;
+
+    /**
+     * @brief Encode a Linux DMA-BUF frame directly on the GPU without a CPU frame copy.
+     */
+    virtual bool encode_frame_dmabuf(
+      const dmabuf_frame_t &frame,
+      std::uint64_t frame_id,
+      std::uint64_t capture_ts_us,
+      hash_algo_e hash_algo,
+      bool force_keyframe,
+      std::vector<std::uint8_t> &out_packet,
+      encode_stats_t *out_stats = nullptr
+    ) {
+      (void) frame;
+      (void) frame_id;
+      (void) capture_ts_us;
+      (void) hash_algo;
+      (void) force_keyframe;
+      (void) out_packet;
+      (void) out_stats;
+      return false;
+    }
   };
 
   /**

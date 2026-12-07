@@ -152,5 +152,14 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.lossless_hybrid_max_cpu_tiles_desc') }}</div>
     </div>
 
+    <div class="mb-3" v-if="(config.lossless_video === 'enabled' || config.lossless_video === true) && config.lossless_encoder !== 'cpu'">
+      <label for="lossless_zero_copy" class="form-label">{{ $t('config.lossless_zero_copy') }}</label>
+      <select id="lossless_zero_copy" class="form-select" v-model="config.lossless_zero_copy">
+        <option value="auto">{{ $t('config.lossless_zero_copy_auto') }}</option>
+        <option value="disabled">{{ $t('config.lossless_zero_copy_disabled') }}</option>
+      </select>
+      <div class="form-text">{{ $t('config.lossless_zero_copy_desc') }}</div>
+    </div>
+
   </div>
 </template>

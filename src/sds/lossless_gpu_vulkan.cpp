@@ -8,15 +8,22 @@
 #ifdef __linux__
 
 #if defined(SUNSHINE_BUILD_VULKAN)
+#include <drm_fourcc.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #endif
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <list>
+#include <mutex>
 #include <vector>
 
+#include "src/config.h"
 #include "src/logging.h"
+#include "src/platform/common.h"
+#include "src/platform/linux/vulkan_device_select.h"
 
 namespace sds::lossless {
   namespace {
@@ -81,13 +88,29 @@ namespace sds::lossless {
         VkApplicationInfo app {};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "sunshine-lossless";
-        app.apiVersion = VK_API_VERSION_1_0;
+        app.apiVersion = VK_API_VERSION_1_1;
 
         VkInstanceCreateInfo ici {};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
         if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
           BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateInstance failed";
+          return;
+        }
+
+        const std::string configured_render = platf::resolve_render_device();
+        const bool has_explicit_adapter = !config::video.adapter_name.empty();
+        std::optional<platf::vk_select::vulkan_drm_target_t> target;
+        if (!configured_render.empty() && configured_render[0] == '/') {
+          target = platf::vk_select::resolve_vulkan_drm_target(configured_render);
+          if (!target && (has_explicit_adapter || configured_render != "/dev/dri/renderD128")) {
+            BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: target render node ["
+                               << configured_render << "] is unreadable";
+            return;
+          }
+        } else if (!configured_render.empty()) {
+          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: unsupported render device ["
+                             << configured_render << "]";
           return;
         }
 
@@ -100,39 +123,98 @@ namespace sds::lossless {
         std::vector<VkPhysicalDevice> phys(phys_count);
         vkEnumeratePhysicalDevices(instance_, &phys_count, phys.data());
 
-        int best_score = -1;
-        for (VkPhysicalDevice pd : phys) {
+        std::vector<platf::vk_select::vulkan_device_candidate_t> candidates(phys.size());
+        std::vector<std::uint32_t> candidate_qfs(phys.size(), 0);
+        std::vector<std::string> candidate_names(phys.size());
+        for (std::size_t idx = 0; idx < phys.size(); ++idx) {
           VkPhysicalDeviceProperties props {};
-          vkGetPhysicalDeviceProperties(pd, &props);
-          if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
-              props.limits.maxComputeSharedMemorySize < 16384u ||
-              props.limits.maxComputeWorkGroupInvocations < 64u) {
-            continue;
+          vkGetPhysicalDeviceProperties(phys[idx], &props);
+          candidate_names[idx] = props.deviceName;
+
+          auto &cand = candidates[idx];
+          cand.device_type = static_cast<std::uint32_t>(props.deviceType);
+          platf::vk_select::drm_device_id_t drm_id {};
+          if (platf::vk_select::query_physical_device_drm_id(phys[idx], drm_id)) {
+            cand.has_drm = true;
+            cand.render_major = drm_id.render_major;
+            cand.render_minor = drm_id.render_minor;
           }
-          std::uint32_t qcount = 0;
-          vkGetPhysicalDeviceQueueFamilyProperties(pd, &qcount, nullptr);
-          std::vector<VkQueueFamilyProperties> qprops(qcount);
-          vkGetPhysicalDeviceQueueFamilyProperties(pd, &qcount, qprops.data());
-          for (std::uint32_t qi = 0; qi < qcount; ++qi) {
-            if (qprops[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-              const int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)   ? 3 :
-                                (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 2 :
-                                                                                               1;
-              if (score > best_score) {
-                best_score = score;
-                phys_ = pd;
-                queue_family_ = qi;
+
+          if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU &&
+              props.limits.maxComputeSharedMemorySize >= 16384u &&
+              props.limits.maxComputeWorkGroupInvocations >= 64u) {
+            std::uint32_t qcount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(phys[idx], &qcount, nullptr);
+            std::vector<VkQueueFamilyProperties> qprops(qcount);
+            vkGetPhysicalDeviceQueueFamilyProperties(phys[idx], &qcount, qprops.data());
+            for (std::uint32_t qi = 0; qi < qcount; ++qi) {
+              if (qprops[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                cand.eligible_compute = true;
+                candidate_qfs[idx] = qi;
+                break;
               }
-              break;
             }
           }
         }
-        if (phys_ == VK_NULL_HANDLE) {
-          BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: no non-CPU Vulkan compute device found";
+
+        const std::optional<platf::vk_select::drm_device_id_t> target_id =
+          target ? std::optional<platf::vk_select::drm_device_id_t> {target->drm_id} : std::nullopt;
+        const auto chosen_idx = platf::vk_select::select_vulkan_device_index(candidates, target_id);
+        if (!chosen_idx) {
+          if (target) {
+            BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: no compute-capable Vulkan device matches render node ["
+                               << target->canonical_path << "] (" << target->drm_id.render_major << ":"
+                               << target->drm_id.render_minor << ")";
+          } else {
+            BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: no non-CPU Vulkan compute device found";
+          }
           return;
         }
 
+        phys_ = phys[*chosen_idx];
+        queue_family_ = candidate_qfs[*chosen_idx];
+        device_info_ = candidate_names[*chosen_idx];
+        if (target) {
+          device_info_ += " (render=" + target->canonical_path;
+          if (!target->pci_slot.empty()) {
+            device_info_ += ", pci=" + target->pci_slot;
+          }
+          device_info_ += ")";
+        } else if (candidates[*chosen_idx].has_drm) {
+          device_info_ += " (drm=" + std::to_string(candidates[*chosen_idx].render_major) + ":" +
+                          std::to_string(candidates[*chosen_idx].render_minor) + ")";
+        }
+
         vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
+
+        std::uint32_t dev_ext_count = 0;
+        bool has_ext_mem = false;
+        bool has_ext_mem_fd = false;
+        bool has_ext_dmabuf = false;
+        bool has_drm_mod = false;
+        if (vkEnumerateDeviceExtensionProperties(phys_, nullptr, &dev_ext_count, nullptr) == VK_SUCCESS && dev_ext_count > 0) {
+          std::vector<VkExtensionProperties> dev_exts(dev_ext_count);
+          if (vkEnumerateDeviceExtensionProperties(phys_, nullptr, &dev_ext_count, dev_exts.data()) == VK_SUCCESS) {
+            for (const auto &e : dev_exts) {
+              if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) {
+                has_ext_mem = true;
+              } else if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) {
+                has_ext_mem_fd = true;
+              } else if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) {
+                has_ext_dmabuf = true;
+              } else if (std::strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) {
+                has_drm_mod = true;
+              }
+            }
+          }
+        }
+        const bool enable_dmabuf_exts = has_ext_mem && has_ext_mem_fd && has_ext_dmabuf && has_drm_mod;
+        static constexpr std::array<const char *, 4> kDmabufExts {{
+          VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+          VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+          VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+          VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        }};
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci {};
@@ -145,11 +227,21 @@ namespace sds::lossless {
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        if (enable_dmabuf_exts) {
+          dci.enabledExtensionCount = static_cast<std::uint32_t>(kDmabufExts.size());
+          dci.ppEnabledExtensionNames = kDmabufExts.data();
+        }
         if (vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
           BOOST_LOG(warning) << "SDLL Vulkan encoder disabled: vkCreateDevice failed";
           return;
         }
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+        if (enable_dmabuf_exts) {
+          get_mem_fd_props_ = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+            vkGetDeviceProcAddr(device_, "vkGetMemoryFdPropertiesKHR")
+          );
+          dmabuf_supported_ = (get_mem_fd_props_ != nullptr);
+        }
 
         VkDescriptorSetLayoutBinding bindings[6] {};
         for (std::uint32_t i = 0; i < 6; ++i) {
@@ -272,6 +364,7 @@ namespace sds::lossless {
       ~vulkan_encoder_backend_t() override {
         if (device_ != VK_NULL_HANDLE) {
           vkDeviceWaitIdle(device_);
+          clear_dmabuf_cache();
           destroy_host_buf(curr_);
           destroy_host_buf(prev_);
           destroy_host_buf(pred_);
@@ -303,10 +396,20 @@ namespace sds::lossless {
         return true;
       }
 
+      std::string device_info() const override {
+        return device_info_;
+      }
+
+      bool supports_dmabuf() const override {
+        return ready_ && dmabuf_supported_;
+      }
+
       void reset() override {
         has_prev_ = false;
         width_ = 0;
         height_ = 0;
+        prev_row_hashes_.clear();
+        clear_dmabuf_cache();
       }
 
       bool load_reference(
@@ -327,6 +430,7 @@ namespace sds::lossless {
 
         if (!ensure_buffers(height, segs_x, frame_bytes, total_tiles)) {
           has_prev_ = false;
+          prev_row_hashes_.clear();
           return false;
         }
 
@@ -338,6 +442,7 @@ namespace sds::lossless {
           copy_bgra_tight(prev_cpu_.data(), bgra, stride, dst_stride, height);
         }
 
+        prev_row_hashes_.clear();
         width_ = width;
         height_ = height;
         has_prev_ = true;
@@ -360,6 +465,10 @@ namespace sds::lossless {
           return false;
         }
         const bool dims_changed = (width != width_ || height != height_);
+        if (dims_changed) {
+          clear_dmabuf_cache();
+        }
+        prev_row_hashes_.clear();
         const bool is_keyframe = force_keyframe || !has_prev_ || dims_changed;
         const int dst_stride = width * 4;
         const std::size_t frame_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(height);
@@ -391,32 +500,7 @@ namespace sds::lossless {
         }
 
         vulkan_push_t pc {};
-        pc.width = static_cast<std::uint32_t>(width);
-        pc.height = static_cast<std::uint32_t>(height);
-        pc.tiles_x = static_cast<std::uint32_t>(tiles_x);
-        pc.tiles_y = static_cast<std::uint32_t>(tiles_y);
-        pc.is_keyframe = is_keyframe ? 1u : 0u;
-        pc.copy_rect_count = static_cast<std::uint32_t>(std::min<std::size_t>(copy_rects.size(), MAX_COPY_RECTS));
-        if (pc.copy_rect_count > 0) {
-          pc.rects0[0] = copy_rects[0].src_x; pc.rects0[1] = copy_rects[0].src_y;
-          pc.rects0[2] = copy_rects[0].dst_x; pc.rects0[3] = copy_rects[0].dst_y;
-          pc.sizes0[0] = copy_rects[0].w; pc.sizes0[1] = copy_rects[0].h;
-        }
-        if (pc.copy_rect_count > 1) {
-          pc.sizes0[2] = copy_rects[1].src_x; pc.sizes0[3] = copy_rects[1].src_y;
-          pc.rects1[0] = copy_rects[1].dst_x; pc.rects1[1] = copy_rects[1].dst_y;
-          pc.rects1[2] = copy_rects[1].w; pc.rects1[3] = copy_rects[1].h;
-        }
-        if (pc.copy_rect_count > 2) {
-          pc.rects2[0] = copy_rects[2].src_x; pc.rects2[1] = copy_rects[2].src_y;
-          pc.rects2[2] = copy_rects[2].dst_x; pc.rects2[3] = copy_rects[2].dst_y;
-          pc.sizes2[0] = copy_rects[2].w; pc.sizes2[1] = copy_rects[2].h;
-        }
-        if (pc.copy_rect_count > 3) {
-          pc.sizes2[2] = copy_rects[3].src_x; pc.sizes2[3] = copy_rects[3].src_y;
-          pc.rects3[0] = copy_rects[3].dst_x; pc.rects3[1] = copy_rects[3].dst_y;
-          pc.rects3[2] = copy_rects[3].w; pc.rects3[3] = copy_rects[3].h;
-        }
+        fill_push_constants(pc, width, height, tiles_x, tiles_y, is_keyframe, copy_rects);
 
         vkResetCommandBuffer(cmd_buf_, 0);
         VkCommandBufferBeginInfo bi {};
@@ -482,6 +566,308 @@ namespace sds::lossless {
           write_u32_le(frame_hash.data(), combined);
         }
 
+        if (!assemble_encoded_packet(
+              width, height, total_tiles, frame_id, capture_ts_us, hash_algo,
+              is_keyframe, frame_hash, copy_rects, out_packet, out_stats)) {
+          return false;
+        }
+
+        std::swap(curr_, prev_);
+        if (use_cpu_shadow) {
+          prev_cpu_.swap(curr_cpu_);
+        }
+        update_descriptors();
+        has_prev_ = true;
+        width_ = width;
+        height_ = height;
+        return true;
+      }
+
+      bool encode_frame_dmabuf(
+        const dmabuf_frame_t &frame,
+        std::uint64_t frame_id,
+        std::uint64_t capture_ts_us,
+        hash_algo_e hash_algo,
+        bool force_keyframe,
+        std::vector<std::uint8_t> &out_packet,
+        encode_stats_t *out_stats
+      ) override {
+        if (!ready_ || !dmabuf_supported_ || frame.fds[0] < 0 ||
+            frame.width <= 0 || frame.height <= 0 ||
+            frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM ||
+            frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u ||
+            (frame.fourcc != DRM_FORMAT_XRGB8888 && frame.fourcc != DRM_FORMAT_ARGB8888)) {
+          return false;
+        }
+
+        const int width = frame.width;
+        const int height = frame.height;
+        const bool dims_changed = (width != width_ || height != height_);
+        if (dims_changed) {
+          clear_dmabuf_cache();
+          prev_row_hashes_.clear();
+        }
+        const bool is_keyframe = force_keyframe || !has_prev_ || dims_changed;
+        const int dst_stride = width * 4;
+        const std::size_t frame_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(height);
+        const int tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
+        const int tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
+        const std::size_t total_tiles = static_cast<std::size_t>(tiles_x) * static_cast<std::size_t>(tiles_y);
+        const int segs_x = (width + 255) / 256;
+
+        if (!ensure_buffers(height, segs_x, frame_bytes, total_tiles)) {
+          has_prev_ = false;
+          prev_row_hashes_.clear();
+          return false;
+        }
+
+        dmabuf_cache_entry_t *imported = get_or_import_dmabuf(frame);
+        if (!imported) {
+          return false;
+        }
+
+        // Submission A: GPU copy DMA-BUF VkImage -> curr_.buf + compute stage 2 (per-row CRC32C segments).
+        vulkan_push_t pc {};
+        fill_push_constants(pc, width, height, tiles_x, tiles_y, is_keyframe, {});
+
+        vkResetCommandBuffer(cmd_buf_, 0);
+        VkCommandBufferBeginInfo bi {};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd_buf_, &bi);
+
+        VkImageMemoryBarrier src_bar {};
+        src_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        src_bar.srcAccessMask = 0;
+        src_bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        src_bar.oldLayout = (imported->layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+        src_bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        src_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        src_bar.dstQueueFamilyIndex = queue_family_;
+        src_bar.image = imported->image;
+        src_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &src_bar);
+
+        VkBufferImageCopy region {};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {0, 0, 0};
+        region.imageExtent = {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), 1u};
+        vkCmdCopyImageToBuffer(cmd_buf_, imported->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, curr_.buf, 1, &region);
+
+        VkImageMemoryBarrier rel_bar {};
+        rel_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        rel_bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        rel_bar.dstAccessMask = 0;
+        rel_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        rel_bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rel_bar.srcQueueFamilyIndex = queue_family_;
+        rel_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        rel_bar.image = imported->image;
+        rel_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &rel_bar);
+
+        VkMemoryBarrier copy_bar {};
+        copy_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        copy_bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        copy_bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &copy_bar, 0, nullptr, 0, nullptr);
+
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &desc_set_, 0, nullptr);
+        pc.stage = 2;
+        vkCmdPushConstants(cmd_buf_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_buf_, static_cast<std::uint32_t>(segs_x), (static_cast<std::uint32_t>(height) + 63u) / 64u, 1);
+
+        VkMemoryBarrier crc_bar {};
+        crc_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        crc_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        crc_bar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &crc_bar, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cmd_buf_);
+
+        vkResetFences(device_, 1, &fence_);
+        VkSubmitInfo si {};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_buf_;
+        const bool submit_a_ok =
+          (vkQueueSubmit(queue_, 1, &si, fence_) == VK_SUCCESS) &&
+          (vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        if (frame.dev == 0 || frame.ino == 0) {
+          if (!dmabuf_cache_.empty() && &dmabuf_cache_.front() == imported) {
+            destroy_dmabuf_entry(dmabuf_cache_.front());
+            dmabuf_cache_.pop_front();
+            imported = nullptr;
+          }
+        } else if (submit_a_ok) {
+          imported->layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        if (!submit_a_ok) {
+          has_prev_ = false;
+          prev_row_hashes_.clear();
+          return false;
+        }
+
+        // Compute per-row hashes from GPU CRC32C segments (~34 KB at 1080p) and detect scroll CopyRects.
+        const auto *seg_crcs = static_cast<const std::uint32_t *>(row_crcs_.mapped);
+        curr_row_hashes_.resize(static_cast<std::size_t>(height));
+        for (int y = 0; y < height; ++y) {
+          const std::uint32_t *row_segs = seg_crcs + static_cast<std::size_t>(y) * static_cast<std::size_t>(segs_x);
+          curr_row_hashes_[static_cast<std::size_t>(y)] =
+            static_cast<std::uint64_t>(crc32c_combine_row_segments(row_segs, width, 1, 256));
+        }
+
+        std::vector<copy_rect_t> copy_rects;
+        if (!is_keyframe && prev_row_hashes_.size() == static_cast<std::size_t>(height)) {
+          copy_rects = detect_scroll_copy_rects_from_row_hashes(
+            prev_row_hashes_.data(), curr_row_hashes_.data(), width, height);
+        }
+
+        std::array<std::uint8_t, 32> frame_hash {};
+        if (hash_algo == hash_algo_e::crc32c) {
+          const std::uint32_t combined = crc32c_combine_row_segments(seg_crcs, width, height, 256);
+          write_u32_le(frame_hash.data(), combined);
+        } else if (hash_algo == hash_algo_e::blake3) {
+          static std::once_flag blake3_cpu_log_flag;
+          std::call_once(blake3_cpu_log_flag, []() {
+            BOOST_LOG(info) << "SDLL zero-copy with blake3 reads frame on CPU";
+          });
+          frame_hash = blake3_rgb24_from_bgra(
+            static_cast<const std::uint8_t *>(curr_.mapped), dst_stride, width, height);
+        }
+
+        // Submission B: stage 0 (if copy rects) + stage 1 (tile encoding).
+        fill_push_constants(pc, width, height, tiles_x, tiles_y, is_keyframe, copy_rects);
+
+        vkResetCommandBuffer(cmd_buf_, 0);
+        vkBeginCommandBuffer(cmd_buf_, &bi);
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &desc_set_, 0, nullptr);
+
+        if (!is_keyframe && pc.copy_rect_count > 0) {
+          pc.stage = 0;
+          vkCmdPushConstants(cmd_buf_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+          vkCmdDispatch(cmd_buf_, static_cast<std::uint32_t>(height), 1, 1);
+
+          VkMemoryBarrier bar {};
+          bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+          bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+          bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+          vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0, 1, &bar, 0, nullptr, 0, nullptr);
+        }
+
+        pc.stage = 1;
+        vkCmdPushConstants(cmd_buf_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_buf_, static_cast<std::uint32_t>(tiles_x), static_cast<std::uint32_t>(tiles_y), 1);
+
+        VkMemoryBarrier end_bar {};
+        end_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        end_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        end_bar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &end_bar, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cmd_buf_);
+
+        vkResetFences(device_, 1, &fence_);
+        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS ||
+            vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+          has_prev_ = false;
+          prev_row_hashes_.clear();
+          return false;
+        }
+
+        if (!assemble_encoded_packet(
+              width, height, total_tiles, frame_id, capture_ts_us, hash_algo,
+              is_keyframe, frame_hash, copy_rects, out_packet, out_stats)) {
+          return false;
+        }
+
+        std::swap(curr_, prev_);
+        prev_row_hashes_.swap(curr_row_hashes_);
+        update_descriptors();
+        has_prev_ = true;
+        width_ = width;
+        height_ = height;
+        return true;
+      }
+
+    private:
+      struct dmabuf_cache_entry_t {
+        std::uint64_t dev = 0;
+        std::uint64_t ino = 0;
+        std::uint64_t modifier = 0;
+        std::uint32_t fourcc = 0;
+        std::uint32_t pitch0 = 0;
+        std::uint32_t offset0 = 0;
+        int width = 0;
+        int height = 0;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      };
+
+      static constexpr std::size_t kMaxDmabufCacheEntries = 3;
+
+      static void fill_push_constants(
+        vulkan_push_t &pc,
+        int width,
+        int height,
+        int tiles_x,
+        int tiles_y,
+        bool is_keyframe,
+        const std::vector<copy_rect_t> &copy_rects
+      ) {
+        pc = vulkan_push_t {};
+        pc.width = static_cast<std::uint32_t>(width);
+        pc.height = static_cast<std::uint32_t>(height);
+        pc.tiles_x = static_cast<std::uint32_t>(tiles_x);
+        pc.tiles_y = static_cast<std::uint32_t>(tiles_y);
+        pc.is_keyframe = is_keyframe ? 1u : 0u;
+        pc.copy_rect_count = static_cast<std::uint32_t>(std::min<std::size_t>(copy_rects.size(), MAX_COPY_RECTS));
+        if (pc.copy_rect_count > 0) {
+          pc.rects0[0] = copy_rects[0].src_x; pc.rects0[1] = copy_rects[0].src_y;
+          pc.rects0[2] = copy_rects[0].dst_x; pc.rects0[3] = copy_rects[0].dst_y;
+          pc.sizes0[0] = copy_rects[0].w; pc.sizes0[1] = copy_rects[0].h;
+        }
+        if (pc.copy_rect_count > 1) {
+          pc.sizes0[2] = copy_rects[1].src_x; pc.sizes0[3] = copy_rects[1].src_y;
+          pc.rects1[0] = copy_rects[1].dst_x; pc.rects1[1] = copy_rects[1].dst_y;
+          pc.rects1[2] = copy_rects[1].w; pc.rects1[3] = copy_rects[1].h;
+        }
+        if (pc.copy_rect_count > 2) {
+          pc.rects2[0] = copy_rects[2].src_x; pc.rects2[1] = copy_rects[2].src_y;
+          pc.rects2[2] = copy_rects[2].dst_x; pc.rects2[3] = copy_rects[2].dst_y;
+          pc.sizes2[0] = copy_rects[2].w; pc.sizes2[1] = copy_rects[2].h;
+        }
+        if (pc.copy_rect_count > 3) {
+          pc.sizes2[2] = copy_rects[3].src_x; pc.sizes2[3] = copy_rects[3].src_y;
+          pc.rects3[0] = copy_rects[3].dst_x; pc.rects3[1] = copy_rects[3].dst_y;
+          pc.rects3[2] = copy_rects[3].w; pc.rects3[3] = copy_rects[3].h;
+        }
+      }
+
+      bool assemble_encoded_packet(
+        int width,
+        int height,
+        std::size_t total_tiles,
+        std::uint64_t frame_id,
+        std::uint64_t capture_ts_us,
+        hash_algo_e hash_algo,
+        bool is_keyframe,
+        const std::array<std::uint8_t, 32> &frame_hash,
+        const std::vector<copy_rect_t> &copy_rects,
+        std::vector<std::uint8_t> &out_packet,
+        encode_stats_t *out_stats
+      ) {
         const auto *slots = static_cast<const std::uint8_t *>(slots_.mapped);
         const std::size_t copy_bytes = copy_rects.size() * COPY_RECT_WIRE_SIZE;
         const std::size_t bitmap_bytes = (total_tiles + 7u) / 8u;
@@ -564,22 +950,185 @@ namespace sds::lossless {
           p += TILE_HEADER_SIZE + ref.plen;
         }
 
-        std::swap(curr_, prev_);
-        if (use_cpu_shadow) {
-          prev_cpu_.swap(curr_cpu_);
-        }
-        update_descriptors();
-        has_prev_ = true;
-        width_ = width;
-        height_ = height;
-
         if (out_stats) {
           *out_stats = stats;
         }
         return true;
       }
 
-    private:
+      int query_modifier_plane_count(VkFormat format, std::uint64_t modifier) const {
+        VkDrmFormatModifierPropertiesListEXT mod_list {};
+        mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 fmt_props2 {};
+        fmt_props2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fmt_props2.pNext = &mod_list;
+        vkGetPhysicalDeviceFormatProperties2(phys_, format, &fmt_props2);
+        if (mod_list.drmFormatModifierCount == 0) {
+          return 0;
+        }
+        std::vector<VkDrmFormatModifierPropertiesEXT> props(mod_list.drmFormatModifierCount);
+        mod_list.pDrmFormatModifierProperties = props.data();
+        vkGetPhysicalDeviceFormatProperties2(phys_, format, &fmt_props2);
+        for (const auto &mp : props) {
+          if (mp.drmFormatModifier == modifier) {
+            return static_cast<int>(mp.drmFormatModifierPlaneCount);
+          }
+        }
+        return 0;
+      }
+
+      void destroy_dmabuf_entry(dmabuf_cache_entry_t &e) {
+        if (device_ == VK_NULL_HANDLE) {
+          return;
+        }
+        if (e.image != VK_NULL_HANDLE) {
+          vkDestroyImage(device_, e.image, nullptr);
+          e.image = VK_NULL_HANDLE;
+        }
+        if (e.mem != VK_NULL_HANDLE) {
+          vkFreeMemory(device_, e.mem, nullptr);
+          e.mem = VK_NULL_HANDLE;
+        }
+      }
+
+      void clear_dmabuf_cache() {
+        for (auto &e : dmabuf_cache_) {
+          destroy_dmabuf_entry(e);
+        }
+        dmabuf_cache_.clear();
+      }
+
+      dmabuf_cache_entry_t *get_or_import_dmabuf(const dmabuf_frame_t &frame) {
+        if (frame.dev != 0 && frame.ino != 0) {
+          for (auto it = dmabuf_cache_.begin(); it != dmabuf_cache_.end(); ++it) {
+            if (it->dev == frame.dev && it->ino == frame.ino &&
+                it->modifier == frame.modifier && it->fourcc == frame.fourcc &&
+                it->width == frame.width && it->height == frame.height &&
+                it->pitch0 == frame.pitches[0] && it->offset0 == frame.offsets[0]) {
+              if (it != dmabuf_cache_.begin()) {
+                dmabuf_cache_.splice(dmabuf_cache_.begin(), dmabuf_cache_, it);
+              }
+              return &dmabuf_cache_.front();
+            }
+          }
+        }
+
+        const int dup_fd = dup(frame.fds[0]);
+        if (dup_fd < 0) {
+          return nullptr;
+        }
+
+        VkMemoryFdPropertiesKHR fd_props {};
+        fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        if (get_mem_fd_props_) {
+          get_mem_fd_props_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fd_props);
+        }
+
+        VkExternalMemoryImageCreateInfo ext_ci {};
+        ext_ci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        ext_ci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        std::array<VkSubresourceLayout, 4> drm_layouts {};
+        VkImageDrmFormatModifierExplicitCreateInfoEXT drm_ci {};
+        drm_ci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+
+        if (frame.modifier == DRM_FORMAT_MOD_INVALID) {
+          close(dup_fd);
+          return nullptr;
+        }
+
+        const int avail_planes = static_cast<int>(std::clamp<std::uint32_t>(frame.plane_count, 1u, 4u));
+        const int expected = query_modifier_plane_count(VK_FORMAT_B8G8R8A8_UNORM, frame.modifier);
+        if (expected != 1 || avail_planes < 1) {
+          close(dup_fd);
+          return nullptr;
+        }
+        drm_layouts[0].offset = frame.offsets[0];
+        drm_layouts[0].rowPitch = frame.pitches[0];
+        drm_ci.drmFormatModifier = frame.modifier;
+        drm_ci.drmFormatModifierPlaneCount = 1u;
+        drm_ci.pPlaneLayouts = drm_layouts.data();
+        ext_ci.pNext = &drm_ci;
+        const VkImageTiling tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+
+        VkImageCreateInfo img_ci {};
+        img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        img_ci.pNext = &ext_ci;
+        img_ci.imageType = VK_IMAGE_TYPE_2D;
+        img_ci.format = VK_FORMAT_B8G8R8A8_UNORM;
+        img_ci.extent = {static_cast<std::uint32_t>(frame.width), static_cast<std::uint32_t>(frame.height), 1u};
+        img_ci.mipLevels = 1;
+        img_ci.arrayLayers = 1;
+        img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        img_ci.tiling = tiling;
+        img_ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        img_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkImage img = VK_NULL_HANDLE;
+        if (vkCreateImage(device_, &img_ci, nullptr, &img) != VK_SUCCESS) {
+          close(dup_fd);
+          return nullptr;
+        }
+
+        VkMemoryRequirements mem_req {};
+        vkGetImageMemoryRequirements(device_, img, &mem_req);
+        const std::uint32_t type_mask = fd_props.memoryTypeBits ? (fd_props.memoryTypeBits & mem_req.memoryTypeBits) : mem_req.memoryTypeBits;
+        const std::uint32_t effective_mask = type_mask ? type_mask : mem_req.memoryTypeBits;
+        std::uint32_t mem_idx = find_memory_type(effective_mask, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mem_idx == UINT32_MAX) {
+          mem_idx = find_memory_type(effective_mask, 0);
+        }
+        if (mem_idx == UINT32_MAX) {
+          close(dup_fd);
+          vkDestroyImage(device_, img, nullptr);
+          return nullptr;
+        }
+
+        VkImportMemoryFdInfoKHR import_fd {};
+        import_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        import_fd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        import_fd.fd = dup_fd;
+
+        VkMemoryAllocateInfo alloc_info {};
+        alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        alloc_info.pNext = &import_fd;
+        alloc_info.allocationSize = mem_req.size;
+        alloc_info.memoryTypeIndex = mem_idx;
+
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(device_, &alloc_info, nullptr, &mem) != VK_SUCCESS) {
+          close(dup_fd);
+          vkDestroyImage(device_, img, nullptr);
+          return nullptr;
+        }
+        if (vkBindImageMemory(device_, img, mem, 0) != VK_SUCCESS) {
+          vkFreeMemory(device_, mem, nullptr);
+          vkDestroyImage(device_, img, nullptr);
+          return nullptr;
+        }
+
+        while (dmabuf_cache_.size() >= kMaxDmabufCacheEntries) {
+          destroy_dmabuf_entry(dmabuf_cache_.back());
+          dmabuf_cache_.pop_back();
+        }
+
+        dmabuf_cache_.push_front(dmabuf_cache_entry_t {
+          .dev = frame.dev,
+          .ino = frame.ino,
+          .modifier = frame.modifier,
+          .fourcc = frame.fourcc,
+          .pitch0 = frame.pitches[0],
+          .offset0 = frame.offsets[0],
+          .width = frame.width,
+          .height = frame.height,
+          .image = img,
+          .mem = mem,
+          .layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        });
+        return &dmabuf_cache_.front();
+      }
+
       struct host_buf_t {
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -611,7 +1160,7 @@ namespace sds::lossless {
         VkBufferCreateInfo ci {};
         ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         ci.size = sz;
-        ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vkCreateBuffer(device_, &ci, nullptr, &out.buf) != VK_SUCCESS) {
           return false;
@@ -758,6 +1307,12 @@ namespace sds::lossless {
       int height_ = 0;
       bool has_prev_ = false;
       bool ready_ = false;
+      bool dmabuf_supported_ = false;
+      PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props_ = nullptr;
+      std::list<dmabuf_cache_entry_t> dmabuf_cache_;
+      std::vector<std::uint64_t> prev_row_hashes_;
+      std::vector<std::uint64_t> curr_row_hashes_;
+      std::string device_info_;
     };
 #endif
   }  // namespace

@@ -38,6 +38,9 @@
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "platform/linux/wayland_display_mode.h"
+#endif
 #ifdef SUNSHINE_BUILD_X11
   #include "platform/linux/x11_display_mode.h"
 #endif
@@ -1619,6 +1622,7 @@ namespace nvhttp {
       std::optional<std::string> encoder;
       std::optional<std::string> adapter;
       std::optional<std::string> capture_adapter;
+      std::optional<std::string> display_backend;
       bool hevc_requested = false;
       bool match_resolution = false;
       bool revert_resolution = false;
@@ -1791,6 +1795,9 @@ namespace nvhttp {
       append_token("host_encoder"sv);
       append_token("host_capture_adapter"sv);
       append_token("host_resolution"sv);
+      if (platf::available_display_backends().size() > 1) {
+        append_token("host_display_backend"sv);
+      }
       append_token("adaptive_tile_refinement"sv);
       if (config::sds.lossless_video) {
         append_token("lossless_video"sv);
@@ -1847,6 +1854,16 @@ namespace nvhttp {
         parsed.capture_adapter = std::move(validated);
       }
 
+      if (const auto db_it = args.find("sdsDisplayBackend"); db_it != args.end() && !db_it->second.empty()) {
+        if (db_it->second != "auto") {
+          const auto backends = platf::available_display_backends();
+          if (std::ranges::find(backends, db_it->second) == backends.end()) {
+            return set_bad_request("Invalid sdsDisplayBackend parameter");
+          }
+          parsed.display_backend = db_it->second;
+        }
+      }
+
       const auto parse_bool_arg = [&](const char *key, bool &out) -> bool {
         const auto it = args.find(key);
         if (it == args.end() || it->second.empty()) {
@@ -1870,26 +1887,40 @@ namespace nvhttp {
     }
 
     void apply_session_overrides(const parsed_session_overrides_t &overrides, const rtsp_stream::launch_session_t &launch_session) {
+      platf::set_session_display_backend_override(overrides.display_backend);
       platf::set_session_render_device_override(overrides.adapter);
       platf::set_session_capture_adapter_override(overrides.capture_adapter);
       video::set_session_encoder_override(overrides.encoder, overrides.hevc_requested, overrides.adapter.has_value());
-#ifdef SUNSHINE_BUILD_X11
       if (overrides.match_resolution && launch_session.width > 0 && launch_session.height > 0 && launch_session.fps > 0) {
-        if (!platf::x11_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution)) {
-          BOOST_LOG(warning) << "Host X11 resolution match skipped or refused for "
-                             << launch_session.width << 'x' << launch_session.height << '@' << launch_session.fps;
+        const auto active_backend = platf::active_display_backend();
+        bool matched = true;
+#ifdef SUNSHINE_BUILD_WAYLAND
+        if (active_backend == "wayland") {
+          matched = platf::wayland_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
+        } else
+#endif
+        {
+#ifdef SUNSHINE_BUILD_X11
+          matched = platf::x11_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
+#endif
+        }
+        if (!matched) {
+          BOOST_LOG(warning) << "Host resolution match skipped or refused for "
+                             << launch_session.width << 'x' << launch_session.height << '@' << launch_session.fps
+                             << " (" << active_backend << ')';
         }
       }
-#else
-      (void) launch_session;
-#endif
     }
 
     void revert_session_overrides_and_display() {
       display_device::revert_configuration();
+#ifdef SUNSHINE_BUILD_WAYLAND
+      platf::wayland_mode::revert_if_saved();
+#endif
 #ifdef SUNSHINE_BUILD_X11
       platf::x11_mode::revert_if_saved();
 #endif
+      platf::set_session_display_backend_override(std::nullopt);
       platf::set_session_capture_adapter_override(std::nullopt);
       video::clear_session_encoder_override();
       video::clear_session_packed_ycocgr_mode();
@@ -2016,6 +2047,17 @@ namespace nvhttp {
       tree.put("root.sdsEncoders", join_available_encoders());
       tree.put("root.sdsSoftwareCodecModeSupport", video::software_codec_mode_flags());
       tree.put("root.sdsLosslessBackends", sds::lossless::available_encoder_backends());
+      if (const auto backends = platf::available_display_backends(); !backends.empty()) {
+        std::string joined;
+        for (const auto &b : backends) {
+          if (!joined.empty()) {
+            joined.push_back(',');
+          }
+          joined += b;
+        }
+        tree.put("root.sdsDisplayBackends", joined);
+        tree.put("root.sdsDefaultDisplayBackend", platf::default_display_backend());
+      }
 
       pt::ptree adapters_tree;
       for (const auto &adapter : platf::enumerate_render_adapters()) {
