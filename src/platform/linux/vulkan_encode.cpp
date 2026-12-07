@@ -29,6 +29,7 @@ extern "C" {
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/video_colorspace.h"
+#include "vulkan_device_select.h"
 #include "vulkan_encode.h"
 
 // SPIR-V data generated at build time
@@ -42,129 +43,12 @@ using namespace std::literals;
 namespace vk {
 
   /**
-   * @brief Find Vulkan physical device matching a render node path.
-   *
-   * @param devs List of Vulkan physical devices.
-   * @param render_path Path to render node (e.g. /dev/dri/renderD128).
-   * @return Matching device, or devs[0] if no match found.
-   */
-  static VkPhysicalDevice find_device_by_render_node(const std::vector<VkPhysicalDevice> &devs, const std::string &render_path) {
-    if (render_path.empty() || render_path[0] != '/') {
-      return devs[0];
-    }
-
-    struct stat node_stat;
-    if (stat(render_path.c_str(), &node_stat) != 0) {
-      return devs[0];
-    }
-
-    auto target_major = major(node_stat.st_rdev);
-    auto target_minor = minor(node_stat.st_rdev);
-
-    for (const auto &dev : devs) {
-      VkPhysicalDeviceDrmPropertiesEXT drm = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-      VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-      props2.pNext = &drm;
-      vkGetPhysicalDeviceProperties2(dev, &props2);
-
-      if (drm.hasRender && drm.renderMajor == (int64_t) target_major && drm.renderMinor == (int64_t) target_minor) {
-        return dev;
-      }
-    }
-
-    return devs[0];
-  }
-
-  /**
-   * @brief Query supported modifiers for a single format.
-   *
-   * @param phys_dev Vulkan physical device.
-   * @param vk_fmt Vulkan format to query.
-   * @return Vector of supported modifiers, or empty if none.
-   */
-  static std::vector<std::uint64_t> query_format_modifiers(VkPhysicalDevice phys_dev, VkFormat vk_fmt) {
-    VkDrmFormatModifierPropertiesListEXT mod_list = {.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
-    VkFormatProperties2 fmt_props2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
-    fmt_props2.pNext = &mod_list;
-
-    vkGetPhysicalDeviceFormatProperties2(phys_dev, vk_fmt, &fmt_props2);
-
-    if (mod_list.drmFormatModifierCount == 0) {
-      return {};
-    }
-
-    std::vector<VkDrmFormatModifierPropertiesEXT> mod_props(mod_list.drmFormatModifierCount);
-    mod_list.pDrmFormatModifierProperties = mod_props.data();
-    vkGetPhysicalDeviceFormatProperties2(phys_dev, vk_fmt, &fmt_props2);
-
-    std::vector<std::uint64_t> modifiers;
-    modifiers.reserve(mod_props.size());
-    for (const auto &mp : mod_props) {
-      // Only include modifiers that support sampled images (needed for compute shader input)
-      if (mp.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
-        modifiers.push_back(mp.drmFormatModifier);
-      }
-    }
-
-    return modifiers;
-  }
-
-  /**
    * @brief Query DRM format modifiers supported by the Vulkan driver for common capture formats.
-   *
-   * Creates a temporary Vulkan instance and physical device to query modifier support
-   * via VK_EXT_image_drm_format_modifier extension.
    *
    * @return Map of DRM format to supported modifiers, or empty map if query fails.
    */
   std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers() {
-    std::map<std::uint32_t, std::vector<std::uint64_t>> result;
-
-    // Create temporary Vulkan instance
-    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion = VK_API_VERSION_1_1;
-
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ci.pApplicationInfo = &app;
-    VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) {
-      BOOST_LOG(warning) << "[vulkan] Failed to create instance for modifier query"sv;
-      return result;
-    }
-
-    // Get physical devices
-    uint32_t count = 0;
-    vkEnumeratePhysicalDevices(inst, &count, nullptr);
-    if (count == 0) {
-      vkDestroyInstance(inst, nullptr);
-      return result;
-    }
-
-    std::vector<VkPhysicalDevice> devs(count);
-    vkEnumeratePhysicalDevices(inst, &count, devs.data());
-
-    // Find the device matching the render node that will be used for encoding
-    VkPhysicalDevice phys_dev = find_device_by_render_node(devs, platf::resolve_render_device());
-
-    // Common capture formats (ARGB/XRGB variants)
-    static const std::array<std::pair<uint32_t, VkFormat>, 4> formats_to_query = {{
-      {DRM_FORMAT_ARGB8888, VK_FORMAT_B8G8R8A8_UNORM},
-      {DRM_FORMAT_XRGB8888, VK_FORMAT_B8G8R8A8_UNORM},
-      {DRM_FORMAT_ABGR8888, VK_FORMAT_R8G8B8A8_UNORM},
-      {DRM_FORMAT_XBGR8888, VK_FORMAT_R8G8B8A8_UNORM},
-    }};
-
-    for (const auto &[drm_fmt, vk_fmt] : formats_to_query) {
-      auto modifiers = query_format_modifiers(phys_dev, vk_fmt);
-      if (!modifiers.empty()) {
-        BOOST_LOG(debug) << "[vulkan] Format 0x"sv << std::hex << drm_fmt << std::dec
-                         << " has "sv << modifiers.size() << " supported modifiers"sv;
-        result[drm_fmt] = std::move(modifiers);
-      }
-    }
-
-    vkDestroyInstance(inst, nullptr);
-    return result;
+    return platf::vk_select::get_supported_capture_modifiers(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
   }
 
   /**
@@ -311,75 +195,10 @@ namespace vk {
     return requested_level;
   }
 
-  // Match a DRI render node path to a Vulkan device index via VK_EXT_physical_device_drm.
-  // Returns the index as a string (e.g. "1"), or empty string if no match.
-  // Result is cached since render device doesn't change during runtime.
-  static std::string find_vulkan_index_for_render_node(const char *render_path) {
-    // Cache result to avoid repeated Vulkan instance creation (~10-20ms overhead)
-    static std::string cached_result;
-    static std::string cached_path;
-    static bool cached = false;
-
-    if (cached && cached_path == render_path) {
-      return cached_result;
-    }
-
-    struct stat node_stat;
-    if (stat(render_path, &node_stat) < 0) {
-      return {};
-    }
-
-    auto target_major = major(node_stat.st_rdev);
-    auto target_minor = minor(node_stat.st_rdev);
-
-    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion = VK_API_VERSION_1_1;
-
-    static const std::array<const char *, 1> instance_exts = {VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME};
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ci.pApplicationInfo = &app;
-    ci.enabledExtensionCount = instance_exts.size();
-    ci.ppEnabledExtensionNames = instance_exts.data();
-    VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) {
-      // Retry without the extension for loaders that don't support it
-      ci.enabledExtensionCount = 0;
-      ci.ppEnabledExtensionNames = nullptr;
-      if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) {
-        return {};
-      }
-    }
-
-    uint32_t count = 0;
-    vkEnumeratePhysicalDevices(inst, &count, nullptr);
-    std::vector<VkPhysicalDevice> devs(count);
-    vkEnumeratePhysicalDevices(inst, &count, devs.data());
-
-    std::string result;
-    for (uint32_t i = 0; i < count; i++) {
-      VkPhysicalDeviceDrmPropertiesEXT drm = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-      VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-      props2.pNext = &drm;
-      vkGetPhysicalDeviceProperties2(devs[i], &props2);
-      if (drm.hasRender && drm.renderMajor == (int64_t) target_major && drm.renderMinor == (int64_t) target_minor) {
-        result = std::to_string(i);
-        break;
-      }
-    }
-    vkDestroyInstance(inst, nullptr);
-
-    // Cache the result
-    cached_path = render_path;
-    cached_result = result;
-    cached = true;
-
-    return result;
-  }
-
   static int create_vulkan_hwdevice(AVBufferRef **hw_device_buf) {
     // Resolve render device path to Vulkan device index
     if (auto render_path = platf::resolve_render_device(); render_path[0] == '/') {
-      if (auto idx = find_vulkan_index_for_render_node(render_path.c_str()); !idx.empty() && av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, idx.c_str(), nullptr, 0) >= 0) {
+      if (auto idx = platf::vk_select::find_vulkan_index_string_for_render_node(render_path.c_str()); !idx.empty() && av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, idx.c_str(), nullptr, 0) >= 0) {
         return 0;
       }
     } else {

@@ -1706,6 +1706,32 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### lossless_zero_copy
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Control whether Wayland SDLL v1 lossless capture imports DMA-BUF frames directly on Vulkan GPU without copying pixels to system RAM first.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            auto
+            @endcode</td>
+    </tr>
+    <tr>
+        <td rowspan="2">Choices</td>
+        <td>auto</td>
+        <td>Use direct DMA-BUF GPU import on Wayland when the pinned Vulkan device supports external DMA-BUF import and CPU encoding is not forced, falling back automatically to system memory capture on error.</td>
+    </tr>
+    <tr>
+        <td>disabled</td>
+        <td>Always capture lossless frames into system memory.</td>
+    </tr>
+</table>
+
 ## Network
 
 ### upnp

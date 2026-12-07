@@ -5,12 +5,16 @@
 #pragma once
 
 // standard includes
+#include <algorithm>
 #include <bitset>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 // lib includes
 #include <boost/core/noncopyable.hpp>
@@ -573,6 +577,196 @@ namespace platf {
     std::uint16_t hot_x {0};  ///< Hotspot X offset in pixels.
     std::uint16_t hot_y {0};  ///< Hotspot Y offset in pixels.
     std::vector<std::uint8_t> bgra;  ///< Un-premultiplied straight-alpha BGRA8 pixel data.
+  };
+
+  /**
+   * @brief Convert one premultiplied ARGB8888/XRGB8888 32-bit pixel into straight-alpha BGRA8 bytes.
+   *
+   * @param argb Pixel packed as (A<<24)|(R<<16)|(G<<8)|B.
+   * @param force_opaque True for XRGB8888 where the top byte is ignored and alpha is 255.
+   * @param[out] dst_bgra Destination 4-byte BGRA pixel.
+   * @param[in,out] any_visible Set to true if the pixel has non-zero alpha.
+   */
+  inline void unpremultiply_argb32_to_bgra(
+    std::uint32_t argb,
+    bool force_opaque,
+    std::uint8_t dst_bgra[4],
+    bool &any_visible
+  ) {
+    const std::uint8_t a = force_opaque ? 0xFFu : static_cast<std::uint8_t>((argb >> 24) & 0xFFu);
+    std::uint8_t r = static_cast<std::uint8_t>((argb >> 16) & 0xFFu);
+    std::uint8_t g = static_cast<std::uint8_t>((argb >> 8) & 0xFFu);
+    std::uint8_t b = static_cast<std::uint8_t>(argb & 0xFFu);
+    if (a == 0u) {
+      r = 0u;
+      g = 0u;
+      b = 0u;
+    } else if (a < 255u) {
+      r = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(r) * 255 + (a / 2)) / a));
+      g = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(g) * 255 + (a / 2)) / a));
+      b = static_cast<std::uint8_t>(std::min<int>(255, (static_cast<int>(b) * 255 + (a / 2)) / a));
+    }
+    if (a > 0u) {
+      any_visible = true;
+    }
+    dst_bgra[0] = b;
+    dst_bgra[1] = g;
+    dst_bgra[2] = r;
+    dst_bgra[3] = a;
+  }
+
+  /**
+   * @brief Convert a strided premultiplied ARGB8888/XRGB8888 image into a straight-alpha BGRA8 @ref cursor_shape_t.
+   *
+   * Crops sprites larger than @ref cursor_shape_t::max_dim and clears pixels if all alpha values are 0.
+   *
+   * @param src Pointer to top-left pixel bytes (little-endian 32-bit ARGB/XRGB words).
+   * @param stride_bytes Source row pitch in bytes.
+   * @param raw_w Source width in pixels.
+   * @param raw_h Source height in pixels.
+   * @param xhot Hotspot X offset in pixels.
+   * @param yhot Hotspot Y offset in pixels.
+   * @param force_opaque True for XRGB8888, false for ARGB8888.
+   * @param serial Serial to record on @p out.
+   * @param[out] out Populated cursor shape.
+   */
+  inline void cursor_shape_from_argb32(
+    const std::uint8_t *src,
+    int stride_bytes,
+    int raw_w,
+    int raw_h,
+    int xhot,
+    int yhot,
+    bool force_opaque,
+    std::uint32_t serial,
+    cursor_shape_t &out
+  ) {
+    out = cursor_shape_t {};
+    out.serial = serial;
+    const int w = std::clamp(raw_w, 0, static_cast<int>(cursor_shape_t::max_dim));
+    const int h = std::clamp(raw_h, 0, static_cast<int>(cursor_shape_t::max_dim));
+    if (w <= 0 || h <= 0 || !src || stride_bytes < w * 4) {
+      return;
+    }
+
+    out.width = static_cast<std::uint16_t>(w);
+    out.height = static_cast<std::uint16_t>(h);
+    out.hot_x = static_cast<std::uint16_t>(std::clamp(xhot, 0, w - 1));
+    out.hot_y = static_cast<std::uint16_t>(std::clamp(yhot, 0, h - 1));
+    out.bgra.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+
+    bool any_visible = false;
+    for (int y = 0; y < h; ++y) {
+      const std::uint8_t *src_row = src + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride_bytes);
+      std::uint8_t *dst_row = out.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
+      for (int x = 0; x < w; ++x) {
+        std::uint32_t argb = 0;
+        std::memcpy(&argb, src_row + static_cast<std::size_t>(x) * 4u, sizeof(argb));
+        unpremultiply_argb32_to_bgra(argb, force_opaque, dst_row + static_cast<std::size_t>(x) * 4u, any_visible);
+      }
+    }
+
+    out.visible = any_visible;
+    if (!any_visible) {
+      out.width = 0;
+      out.height = 0;
+      out.hot_x = 0;
+      out.hot_y = 0;
+      out.bgra.clear();
+    }
+  }
+
+  /**
+   * @brief Tracks cursor shape updates and bumps the serial only when pixels, size, or hotspot change.
+   */
+  class cursor_shape_tracker_t {
+  public:
+    /**
+     * @brief Record a newly captured shape, bumping the serial only on actual content/size/hotspot changes.
+     *
+     * @param candidate Newly converted cursor shape (its incoming serial is ignored).
+     * @return True when the stored shape or serial changed.
+     */
+    bool update(cursor_shape_t candidate) {
+      const std::uint64_t hash = hash_shape(candidate);
+      if (has_shape_ && hash == last_hash_ && shapes_match(candidate, last_)) {
+        return false;
+      }
+      if (++next_serial_ == 0u) {
+        ++next_serial_;
+      }
+      candidate.serial = next_serial_;
+      last_ = std::move(candidate);
+      last_hash_ = hash;
+      has_shape_ = true;
+      return true;
+    }
+
+    /**
+     * @brief Reset tracked shape state while keeping serial progression monotonic.
+     */
+    void reset() {
+      has_shape_ = false;
+      last_ = cursor_shape_t {};
+      last_hash_ = 0;
+    }
+
+    /**
+     * @brief Copy the latest tracked shape into @p out, applying @p entered visibility gating.
+     *
+     * @param entered Whether the pointer is currently inside the captured area.
+     * @param[out] out Populated with the current cursor shape.
+     * @return True when a shape has been captured, false if none is available yet.
+     */
+    bool read(bool entered, cursor_shape_t &out) const {
+      if (!has_shape_) {
+        return false;
+      }
+      out = last_;
+      out.visible = entered && last_.visible;
+      return true;
+    }
+
+    [[nodiscard]] bool has_shape() const {
+      return has_shape_;
+    }
+
+    [[nodiscard]] std::uint32_t current_serial() const {
+      return last_.serial;
+    }
+
+  private:
+    static std::uint64_t hash_shape(const cursor_shape_t &s) {
+      std::uint64_t h = 14695981039346656037ull;
+      const auto mix = [&h](std::uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+      };
+      mix(s.visible ? 1ull : 0ull);
+      mix(s.width);
+      mix(s.height);
+      mix(s.hot_x);
+      mix(s.hot_y);
+      mix(s.bgra.size());
+      for (const std::uint8_t b : s.bgra) {
+        mix(b);
+      }
+      return h;
+    }
+
+    static bool shapes_match(const cursor_shape_t &a, const cursor_shape_t &b) {
+      return a.visible == b.visible &&
+             a.width == b.width &&
+             a.height == b.height &&
+             a.hot_x == b.hot_x &&
+             a.hot_y == b.hot_y &&
+             a.bgra == b.bgra;
+    }
+
+    bool has_shape_ {false};  ///< True once at least one shape has been recorded.
+    std::uint32_t next_serial_ {0};  ///< Monotonic serial assigned on content changes.
+    std::uint64_t last_hash_ {0};  ///< FNV-1a hash of `last_` for fast unchanged checks.
+    cursor_shape_t last_ {};  ///< Latest captured cursor shape.
   };
 
   /**

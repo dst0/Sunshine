@@ -67,6 +67,9 @@
 #ifdef SUNSHINE_BUILD_X11
   #include "x11_display_mode.h"
 #endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "wayland_cursor.h"
+#endif
 #include "src/compat/boost_process.h"
 #include "src/config.h"
 #include "src/entry_handler.h"
@@ -1468,8 +1471,19 @@ namespace platf {
   }
 
   std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
+    const auto backend = active_display_backend();
 #ifdef SUNSHINE_BUILD_X11
-    if (sources[source::X11] && active_display_backend() == "x11") {
+    if (sources[source::X11] && backend == "x11") {
+      return x11::make_cursor_shape_source();
+    }
+#endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+    if (sources[source::WAYLAND] && (backend.empty() || backend == "wayland")) {
+      return wl::make_cursor_shape_source();
+    }
+#endif
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11]) {
       return x11::make_cursor_shape_source();
     }
 #endif

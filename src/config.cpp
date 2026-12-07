@@ -904,6 +904,7 @@ namespace config {
     true,  // lossless_video
     "auto",  // lossless_encoder
     -1,  // lossless_hybrid_max_cpu_tiles: adaptive auto
+    "auto",  // lossless_zero_copy
     1024 * 1024,  // clipboard_text_max: 1 MiB
     16 * 1024 * 1024,  // clipboard_image_max: 16 MiB
     10,  // clipboard_rate per second
@@ -1838,6 +1839,12 @@ namespace config {
       } else {
         sds.lossless_hybrid_max_cpu_tiles = static_cast<int>(parsed);
       }
+    }
+    string_f(vars, "lossless_zero_copy", sds.lossless_zero_copy);
+    if (!sds.lossless_zero_copy.empty() && sds.lossless_zero_copy != "auto" &&
+        sds.lossless_zero_copy != "disabled") {
+      BOOST_LOG(warning) << "Invalid lossless_zero_copy value '"sv << sds.lossless_zero_copy << "', falling back to 'auto'"sv;
+      sds.lossless_zero_copy = "auto";
     }
     byte_size_between(vars, "clipboard_text_max", sds.clipboard_text_max, {1, 16 * MiB});
     byte_size_between(vars, "clipboard_image_max", sds.clipboard_image_max, {1, 64 * MiB});

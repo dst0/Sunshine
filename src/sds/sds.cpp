@@ -2902,6 +2902,28 @@ namespace sds {
         }
       }
 
+      void submit_lossless_dmabuf(
+        std::shared_ptr<const void> owner,
+        const lossless::dmabuf_frame_t &frame,
+        std::uint64_t capture_ts_us
+      ) {
+        if (!shut_down_.load(std::memory_order_acquire) && lossless_stream_) {
+          lossless_stream_->submit_dmabuf_frame(std::move(owner), frame, capture_ts_us);
+        }
+      }
+
+      [[nodiscard]] bool lossless_prefers_cpu() const {
+        return !shut_down_.load(std::memory_order_acquire) &&
+               lossless_stream_ != nullptr &&
+               lossless_stream_->prefers_cpu();
+      }
+
+      [[nodiscard]] bool lossless_dmabuf_failed() const {
+        return !shut_down_.load(std::memory_order_acquire) &&
+               lossless_stream_ != nullptr &&
+               lossless_stream_->dmabuf_failed();
+      }
+
       [[nodiscard]] bool lossless_client_cursor_requested() const {
         return !shut_down_.load(std::memory_order_acquire) &&
                lossless_stream_ != nullptr &&
@@ -3126,6 +3148,48 @@ namespace sds {
     if (const auto runtime = current(); runtime) {
       runtime->submit_lossless_bgra_shared(std::move(owner), bgra, stride, width, height, capture_ts_us);
     }
+  }
+
+  void submit_lossless_dmabuf_frame(
+    std::shared_ptr<const void> owner,
+    const lossless::dmabuf_frame_t &frame,
+    std::uint64_t capture_ts_us
+  ) {
+    if (!lossless_enabled_atomic.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (const auto runtime = current(); runtime) {
+      runtime->submit_lossless_dmabuf(std::move(owner), frame, capture_ts_us);
+    }
+  }
+
+  bool lossless_zero_copy_supported() {
+    if (config::sds.lossless_zero_copy == "disabled") {
+      return false;
+    }
+    if (const auto runtime = current(); runtime && runtime->lossless_prefers_cpu()) {
+      return false;
+    }
+    static std::mutex probe_mutex;
+    static std::string cached_render;
+    static bool cached_valid = false;
+    static bool cached_supported = false;
+    const std::string render = platf::resolve_render_device();
+    std::lock_guard lock {probe_mutex};
+    if (!cached_valid || cached_render != render) {
+      auto enc = lossless::make_gpu_encoder_backend();
+      cached_supported = (enc != nullptr && enc->supports_dmabuf());
+      cached_render = render;
+      cached_valid = true;
+    }
+    return cached_supported;
+  }
+
+  bool lossless_dmabuf_failed() {
+    if (const auto runtime = current(); runtime) {
+      return runtime->lossless_dmabuf_failed();
+    }
+    return false;
   }
 
   bool lossless_client_cursor_requested() {

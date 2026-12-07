@@ -262,6 +262,25 @@ namespace sds {
   );
 
   /**
+   * @brief Zero-copy non-blocking Linux DMA-BUF submission for SDLL v1 lossless video streaming.
+   */
+  void submit_lossless_dmabuf_frame(
+    std::shared_ptr<const void> owner,
+    const lossless::dmabuf_frame_t &frame,
+    std::uint64_t capture_ts_us
+  );
+
+  /**
+   * @brief True when the host GPU lossless encoder supports direct DMA-BUF zero-copy for this session.
+   */
+  bool lossless_zero_copy_supported();
+
+  /**
+   * @brief True when the lossless worker hit a DMA-BUF encode error and capture should fall back to RAM.
+   */
+  bool lossless_dmabuf_failed();
+
+  /**
    * @brief Check whether the active SDLL v1 client requested client-side hardware cursor rendering.
    */
   bool lossless_client_cursor_requested();
