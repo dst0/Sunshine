@@ -10,12 +10,15 @@
 #include "sds_test_utils.h"
 
 // standard includes
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -23,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -36,6 +40,7 @@
 // local includes
 #include <src/config.h>
 #include <src/crypto.h>
+#include <src/httpcommon.h>
 #include <src/nvhttp.h>
 #include <src/sds/http.h>
 #include <src/sds/lossless_codec.h>
@@ -215,6 +220,24 @@ namespace {
       return true;
     }
 
+    /** @brief Read one complete SDCU cursor packet. */
+    bool read_cursor_packet(sds::lossless::cursor_packet_t &out, std::chrono::seconds timeout = 5s) {
+      std::vector<std::uint8_t> head;
+      if (!read_exact(sds::lossless::CURSOR_HEADER_SIZE, head, timeout)) {
+        return false;
+      }
+      std::uint32_t shape_len = 0;
+      if (!sds::lossless::parse_cursor_header(head.data(), head.size(), out, shape_len)) {
+        return false;
+      }
+      std::vector<std::uint8_t> shape;
+      if (shape_len > 0 && !read_exact(shape_len, shape, timeout)) {
+        return false;
+      }
+      head.insert(head.end(), shape.begin(), shape.end());
+      return sds::lossless::parse_cursor_packet(head.data(), head.size(), out);
+    }
+
     /** @brief Wait for the server to close the upgraded TLS stream. */
     bool wait_closed(std::chrono::seconds timeout = 5s) {
       while (read_more(timeout)) {
@@ -288,6 +311,83 @@ namespace {
   };
 
   /**
+   * @brief Send the lossless upgrade request, optionally followed by pipelined bytes, and read the response head.
+   *
+   * @param peer Connected peer.
+   * @param pipelined Bytes written in the same write right after the request.
+   * @return Response head, or empty on failure.
+   */
+  std::string upgrade_lossless(lossless_peer_t &peer, std::string_view pipelined = {}) {
+    std::string request =
+      "GET /sds/v1/lossless-stream HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\n"
+      "Upgrade: sds-lossless-v1\r\n"
+      "Connection: Upgrade\r\n"
+      "\r\n";
+    request.append(pipelined);
+    peer.send(request);
+    std::string head;
+    if (peer.error || !peer.read_http_head(head)) {
+      return {};
+    }
+    return head;
+  }
+
+  /**
+   * @brief Serialize one SDLL control message.
+   *
+   * @param type Message type.
+   * @param arg Argument.
+   * @return Wire bytes.
+   */
+  std::string control_bytes(sds::lossless::control_msg_e type, std::uint32_t arg) {
+    std::array<std::uint8_t, sds::lossless::CONTROL_MSG_SIZE> bytes {};
+    sds::lossless::serialize_control_msg(type, arg, bytes.data());
+    return std::string {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+  }
+
+  /**
+   * @brief Poll a condition until it holds.
+   *
+   * @param predicate Condition.
+   * @param limit Maximum wait.
+   * @return Whether the condition held in time.
+   */
+  bool wait_until(const std::function<bool()> &predicate, std::chrono::milliseconds limit = 3000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (predicate()) {
+        return true;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    return predicate();
+  }
+
+  /**
+   * @brief Submit one frame until the attached stream starts sending it.
+   *
+   * The 101 can reach the client before the host attaches the stream, and a frame submitted
+   * before that is dropped.
+   *
+   * @param peer Upgraded peer.
+   * @param frame BGRA pixels.
+   * @param w Width.
+   * @param h Height.
+   * @param ts Capture timestamp.
+   * @return Whether frame bytes arrived in time.
+   */
+  bool submit_until_sent(lossless_peer_t &peer, const std::vector<std::uint8_t> &frame, int w, int h, std::uint64_t ts) {
+    return wait_until([&]() {
+      sds::submit_lossless_bgra_frame(frame.data(), w * 4, w, h, ts);
+      return wait_until([&]() {
+        return peer.frame_bytes_waiting();
+      },
+                        100ms);
+    });
+  }
+
+  /**
    * @brief Paired HTTPS server with the sds routes and a plain HTTP server with the guard.
    */
   class SdsHttpTest: public BaseTest {
@@ -338,6 +438,14 @@ namespace {
         return !lossless_sessions.empty();
       };
       deps.lossless_config = [this](std::string_view cert, std::uint8_t &hash_algo, std::string &encoder_pref) {
+        std::function<void()> hook;
+        {
+          std::lock_guard lock {mutex};
+          hook = lossless_config_hook;
+        }
+        if (hook) {
+          hook();
+        }
         std::lock_guard lock {mutex};
         const auto it = lossless_sessions.find(std::string {cert});
         if (it == lossless_sessions.end()) {
@@ -550,6 +658,7 @@ namespace {
     std::mutex mutex;  ///< Protects streaming.
     std::set<std::string> streaming;  ///< Active streams.
     std::map<std::string, lossless_session_cfg_t> lossless_sessions;  ///< Active lossless sessions by cert.
+    std::function<void()> lossless_config_hook;  ///< Runs (on the HTTP thread) when an upgrade reads its lossless configuration.
     std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope;  ///< HTTPS handler scope.
     std::unique_ptr<SimpleWeb::ServerBase<nvhttp::SunshineHTTPS>> https_server;  ///< Paired server.
     std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTP>> http_server;  ///< Plain server.
@@ -578,6 +687,11 @@ namespace {
       transport_limits.bytes = 96 * 1024;
       transport_limits.client_bytes = 64 * 1024;
       transport_limits.content_timeout = 5;
+    }
+
+    void configure_transport_server() override {
+      // These tests keep verified sockets idle before their first request.
+      https_server->config.timeout_handshake_ms = 10000;
     }
   };
 
@@ -617,6 +731,160 @@ namespace {
     }
     std::mutex retained_mutex;  ///< Protects the test observer.
     std::shared_ptr<sds::http::https_server_t::Request> retained;  ///< Independent Request owner.
+  };
+
+  /** @brief Silent TCP peers that never start TLS, each bound to a chosen loopback source address. */
+  struct silent_peers_t {
+    /**
+     * @brief Connect sockets that send nothing.
+     *
+     * @param source Local source address (any 127.0.0.0/8 address works on Linux).
+     * @param port Server port.
+     * @param count Number of sockets.
+     */
+    void open(const char *source, unsigned short port, int count) {
+      for (int i = 0; i < count; ++i) {
+        auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+        boost::system::error_code ec;
+        socket->open(boost::asio::ip::tcp::v4(), ec);
+        socket->bind({boost::asio::ip::make_address(source), 0}, ec);
+        socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+        ASSERT_FALSE(ec) << source << ": " << ec.message();
+        socket->non_blocking(true);
+        sockets.push_back(std::move(socket));
+      }
+    }
+
+    /**
+     * @brief Count sockets the server has not closed yet.
+     *
+     * @return Open sockets.
+     */
+    std::size_t open_count() {
+      std::size_t open = 0;
+      for (auto &socket : sockets) {
+        std::array<char, 64> buffer {};
+        boost::system::error_code ec;
+        socket->read_some(boost::asio::buffer(buffer), ec);
+        if (ec == boost::asio::error::would_block) {
+          ++open;
+        }
+      }
+      return open;
+    }
+
+    /**
+     * @brief Wait until the server closed every socket.
+     *
+     * @param limit Maximum wait.
+     * @return Time until all were closed, or no value on timeout.
+     */
+    std::optional<std::chrono::steady_clock::duration> wait_all_closed(std::chrono::seconds limit) {
+      const auto started = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() - started < limit) {
+        if (open_count() == 0) {
+          return std::chrono::steady_clock::now() - started;
+        }
+        std::this_thread::sleep_for(20ms);
+      }
+      return std::nullopt;
+    }
+
+    boost::asio::io_context io;  ///< Socket context (never run).
+    std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> sockets;  ///< Connected sockets.
+  };
+
+  /** @brief Production server plus two GameStream-style handlers that expose handler concurrency. */
+  class SdsSerializedHandlersHttpTest: public SdsHttpTest {
+  protected:
+    void configure_transport_server() override {
+      https_server->resource["^/test-hold$"]["GET"] = [this](auto response, auto) {
+        entered.set_value();
+        released.wait();
+        response->write(SimpleWeb::StatusCode::success_ok, "held");
+      };
+      https_server->resource["^/test-probe$"]["GET"] = [this](auto response, auto) {
+        ++probes;
+        response->write(SimpleWeb::StatusCode::success_ok, "probe");
+      };
+    }
+
+    void TearDown() override {
+      release_hold();
+      SdsHttpTest::TearDown();
+    }
+
+    /** @brief Let `/test-hold` return. */
+    void release_hold() {
+      std::call_once(release_once, [this]() {
+        release.set_value();
+      });
+    }
+
+    std::promise<void> entered;  ///< Set when `/test-hold` runs.
+    std::promise<void> release;  ///< Ends `/test-hold`.
+    std::shared_future<void> released = release.get_future().share();  ///< Waited on by `/test-hold`.
+    std::once_flag release_once;  ///< Releases exactly once.
+    std::atomic_int probes {0};  ///< `/test-probe` executions.
+  };
+
+  /**
+   * @brief Small pre-auth pool and short deadlines; loopback aliases stand in for separate LAN hosts.
+   */
+  class SdsPreAuthHttpTest: public SdsHttpTest {
+  protected:
+    void configure_transport_limits() override {
+      transport_limits.pre_auth_connections = 16;
+      transport_limits.pre_auth_per_source = 4;
+      transport_limits.pre_auth_lifetime = 1500ms;
+      transport_limits.pre_auth_loopback_is_one_source = false;
+    }
+
+    void configure_transport_server() override {
+      https_server->config.timeout_handshake_ms = 1000;
+    }
+  };
+
+  /** @brief Opens silent (or stalled) sockets from rotating loopback aliases until stopped. */
+  class connect_flood_t {
+  public:
+    /**
+     * @brief Start flooding.
+     *
+     * @param port Server port.
+     * @param sources Source addresses used in turn.
+     * @param interval Pause between connections.
+     * @param payload Bytes written right after connecting, then the socket stalls (e.g. the start
+     *        of a TLS record to stall a handshake); empty for silent sockets.
+     */
+    connect_flood_t(unsigned short port, std::vector<std::string> sources, std::chrono::milliseconds interval, std::string payload = {}):
+        thread_([this, port, sources = std::move(sources), interval, payload = std::move(payload)](std::stop_token stop) {
+          boost::asio::io_context io;
+          std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+          for (std::size_t i = 0; !stop.stop_requested(); ++i) {
+            auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
+            boost::system::error_code ec;
+            socket->open(boost::asio::ip::tcp::v4(), ec);
+            socket->bind({boost::asio::ip::make_address(sources[i % sources.size()]), 0}, ec);
+            socket->connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+            if (!ec && !payload.empty()) {
+              boost::asio::write(*socket, boost::asio::buffer(payload), ec);
+            }
+            if (!ec) {
+              held.push_back(std::move(socket));
+              ++opened;
+            }
+            if (held.size() > 400) {
+              held.erase(held.begin(), held.begin() + 200);
+            }
+            std::this_thread::sleep_for(interval);
+          }
+        }) {}
+
+    std::atomic_size_t opened {0};  ///< Connections opened so far.
+
+  private:
+    std::jthread thread_;  ///< Flooding thread.
   };
 
   /** @brief Two large outputs fit globally, only one fits per certificate. */
@@ -688,7 +956,9 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   raw_peer_t first(https_port, client_a);
   raw_peer_t second(https_port, client_a);
   raw_peer_t third(https_port, client_a);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 3; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 3 && usage.pre_auth_connections == 0;
+  }));
   raw_peer_t denied_client(https_port, client_a);
   denied_client.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_EQ(denied_client.drain(), 0u);
@@ -696,10 +966,180 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   raw_peer_t other(https_port, client_b);
   ASSERT_FALSE(other.error);
   ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 4; }));
+  // The verified-connection budget is charged after client verification, so a fifth verified
+  // socket finishes TLS and is then closed without serving a request.
   raw_peer_t denied_global(https_port, client_b);
-  EXPECT_TRUE(denied_global.error) << "global cap must refuse before TLS processing";
+  denied_global.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_EQ(denied_global.drain(), 0u);
+  EXPECT_NE(denied_global.error, boost::asio::error::timed_out);
   first.reset(); second.reset(); third.reset(); other.reset();
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.pre_auth_connections == 0;
+  }));
+}
+
+TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
+  // An unpaired LAN peer opens more silent sockets than the whole 64-connection budget.
+  silent_peers_t attacker;
+  attacker.open("127.0.0.2", https_port, 80);
+  // Loopback is one source (like the paired clients here): let every accept callback run, so
+  // the newest sockets of that source are the clients' own.
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 72;
+  }));
+
+  // Paired clients still connect and complete requests.
+  auto a = client(&client_a);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);
+  auto b = client(&client_b);
+  EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200);
+
+  // The 2 s handshake deadline closes the silent sockets that were admitted (well before the
+  // 5 s request timeout that used to bound them); the others were refused at once.
+  const auto closed_after = attacker.wait_all_closed(6s);
+  ASSERT_TRUE(closed_after) << attacker.open_count() << " silent sockets still open";
+  EXPECT_LT(*closed_after, 4s);
+}
+
+TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
+  silent_peers_t peers;
+  peers.open("127.0.0.2", https_port, 10);
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 4 && usage.pre_auth_evicted == 6;
+  }))
+    << "per-source cap";
+  peers.open("127.0.0.3", https_port, 10);
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 8;
+  }));
+  for (const auto *source : {"127.0.0.4", "127.0.0.5", "127.0.0.6"}) {
+    peers.open(source, https_port, 10);
+  }
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 16;
+  }))
+    << "pool cap across sources";
+  EXPECT_EQ(transport->usage().connections, 0u) << "unverified sockets never charge the verified budget";
+
+  // The handshake deadline releases every admitted silent socket.
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 0;
+  }));
+  EXPECT_TRUE(peers.wait_all_closed(3s));
+
+  // A verified socket moves to the verified budget and frees its pre-auth slot.
+  raw_peer_t verified(https_port, client_a);
+  ASSERT_FALSE(verified.error);
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 1 && usage.pre_auth_connections == 0;
+  }));
+}
+
+TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
+  // A LAN peer with four addresses keeps its sockets filling the pool and opens new ones all the
+  // time, so freed slots are contested; newcomers displace the heaviest sources' oldest sockets.
+  silent_peers_t peers;
+  for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    peers.open(source, https_port, 6);
+  }
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 16;
+  }));
+  connect_flood_t flood {https_port, {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}, 5ms};
+
+  for (int round = 0; round < 5; ++round) {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200) << "round " << round;
+    auto b = client(&client_b);
+    EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200) << "round " << round;
+    std::this_thread::sleep_for(300ms);
+  }
+  EXPECT_GT(flood.opened.load(), 100u);
+  EXPECT_GT(transport->usage().pre_auth_evicted, 50u);
+}
+
+TEST_F(SdsPreAuthHttpTest, StalledHandshakeFloodFromManyAliasesCannotLockOutPairedClients) {
+  // Eight addresses keep starting TLS handshakes and stalling them after a record header, more
+  // than twice the pool. A stalled handshake must stay evictable, so paired clients get in.
+  std::vector<std::string> aliases;
+  for (int i = 2; i < 10; ++i) {
+    aliases.push_back(std::format("127.0.0.{}", i));
+  }
+  connect_flood_t flood {https_port, aliases, 2ms, std::string {"\x16\x03\x01", 3}};
+  std::this_thread::sleep_for(500ms);
+
+  for (int round = 0; round < 5; ++round) {
+    auto a = client(&client_a);
+    EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200) << "round " << round;
+    auto b = client(&client_b);
+    EXPECT_EQ(send(*b, "GET", "/serverinfo").status, 200) << "round " << round;
+    std::this_thread::sleep_for(200ms);
+  }
+  EXPECT_GT(flood.opened.load(), 200u);
+  EXPECT_LE(transport->usage().pre_auth_connections, 32u);
+}
+
+TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {
+  // Any local user can bind every 127.0.0.0/8 address: together they get one source's share.
+  silent_peers_t peers;
+  for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {
+    peers.open(source, https_port, 10);
+  }
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.pre_auth_connections == 8 && usage.pre_auth_evicted == 32;
+  }));
+  EXPECT_LE(transport->usage().pre_auth_connections, 8u);
+  auto a = client(&client_a);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/capabilities").status, 200);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersRunOneAtATimeWhileSdsStaysConcurrent) {
+  auto holder = client(&client_a);
+  auto held = std::async(std::launch::async, [&]() {
+    return send(*holder, "GET", "/test-hold");
+  });
+  ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+  auto prober = client(&client_b);
+  auto probe = std::async(std::launch::async, [&]() {
+    return send(*prober, "GET", "/test-probe");
+  });
+  EXPECT_EQ(probe.wait_for(300ms), std::future_status::timeout) << "a second GameStream handler must wait for the running one";
+  EXPECT_EQ(probes.load(), 0);
+
+  // `/sds` only enqueues work and never waits for a GameStream handler.
+  auto sds_client = client(&client_b);
+  EXPECT_EQ(send(*sds_client, "GET", "/sds/v1/capabilities").status, 200);
+
+  release_hold();
+  ASSERT_EQ(held.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(held.get().status, 200);
+  ASSERT_EQ(probe.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(probe.get().status, 200);
+  EXPECT_EQ(probes.load(), 1);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, GameStreamHandlersShareTheHostStateLockWithTheWebUi) {
+  for (const auto *path : {"/sds", "/sds/v1/events", "/pair"}) {
+    EXPECT_TRUE(nvhttp::handler_runs_outside_host_state_lock(path)) << path;
+  }
+  for (const auto *path : {"/launch", "/resume", "/cancel", "/serverinfo", "/applist", "/sdsx", "/pairing"}) {
+    EXPECT_FALSE(nvhttp::handler_runs_outside_host_state_lock(path)) << path;
+  }
+
+  auto prober = client(&client_a);
+  std::future<result_t> probe;
+  {
+    const auto host_state = http::lock_host_state();
+    probe = std::async(std::launch::async, [&]() {
+      return send(*prober, "GET", "/test-probe");
+    });
+    EXPECT_EQ(probe.wait_for(300ms), std::future_status::timeout) << "a Web UI writer holding the lock delays GameStream handlers";
+    auto sds_client = client(&client_b);
+    EXPECT_EQ(send(*sds_client, "GET", "/sds/v1/capabilities").status, 200);
+  }
+  ASSERT_EQ(probe.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(probe.get().status, 200);
 }
 
 TEST_F(SdsHttpTest, AmbiguousFramingAndOversizedHeadersCloseBeforeDispatch) {
@@ -1150,11 +1590,327 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
   std::string upgrade_head2;
   ASSERT_TRUE(peer2.read_http_head(upgrade_head2));
   ASSERT_TRUE(upgrade_head2.starts_with("HTTP/1.1 101 ")) << upgrade_head2;
+  // The 101 can arrive before the host attached the stream; the re-sent last frame only goes
+  // to the attached stream.
+  ASSERT_TRUE(peer2.read_sdll_frame(pkt, hdr));
   EXPECT_FALSE(sds::lossless_client_cursor_requested());
+  EXPECT_FALSE(sds::submit_lossless_cursor(cur_pkt));
+  EXPECT_TRUE(peer.wait_closed());
 
   // Stop the lossless session and verify the upgraded TLS stream closes cleanly.
   set_lossless_session(client_a.cert_pem, false);
   EXPECT_TRUE(peer2.wait_closed());
+}
+
+TEST_F(SdsHttpTest, LosslessZeroCopyPipelineKeepsFramesInFlightAndRetainedFramesBounded) {
+  using sds::lossless::control_msg_e;
+  // "auto" selects the hybrid encoder (CPU for small damage, GPU if one exists).
+  set_lossless_session(client_a.cert_pem, true, sds::lossless::hash_algo_e::crc32c, "auto");
+  lossless_peer_t peer(https_port, client_a);
+  ASSERT_FALSE(peer.error);
+  ASSERT_TRUE(upgrade_lossless(peer).starts_with("HTTP/1.1 101 "));
+
+  const int w = 128;
+  const int h = 64;
+  const int stride = w * 4;
+  // Every index is a different frame: a 16x16 block moves and changes colour.
+  const auto frame = [&](int index) {
+    auto buf = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(stride) * h);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+        const bool block = y >= 8 && y < 24 && x >= (index * 16) % (w - 16) && x < (index * 16) % (w - 16) + 16;
+        (*buf)[off + 0] = static_cast<std::uint8_t>(block ? index * 37 : x * 3 + y);
+        (*buf)[off + 1] = static_cast<std::uint8_t>(block ? 255 - index : x + y * 5);
+        (*buf)[off + 2] = static_cast<std::uint8_t>(block ? index * 11 : x * 7);
+        (*buf)[off + 3] = 255;
+      }
+    }
+    return buf;
+  };
+  // The capture path hands the stream a reference to its own image; track every one.
+  std::vector<std::weak_ptr<const void>> retained;
+  const auto submit = [&](int index) {
+    auto buf = frame(index);
+    retained.emplace_back(buf);
+    sds::submit_lossless_bgra_frame_shared(buf, buf->data(), stride, w, h, 1000u + static_cast<std::uint64_t>(index));
+  };
+  const auto live = [&]() {
+    return std::count_if(retained.begin(), retained.end(), [](const auto &owner) {
+      return !owner.expired();
+    });
+  };
+
+  sds::lossless::cpu_decoder_t dec(2);
+  std::vector<std::uint8_t> pkt;
+  sds::lossless::frame_header_t hdr {};
+  const auto read_and_decode = [&]() {
+    sds::lossless::decode_stats_t stats {};
+    return peer.read_sdll_frame(pkt, hdr) && dec.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats) && stats.hash_matched;
+  };
+  const auto control = [&](control_msg_e type, std::uint64_t arg) {
+    peer.send(control_bytes(type, static_cast<std::uint32_t>(arg)));
+  };
+
+  submit(0);
+  ASSERT_TRUE(read_and_decode());
+  const auto id1 = hdr.frame_id;
+  // The client's first ACK turns on pacing; the keyframe it then requests proves it was applied.
+  control(control_msg_e::ack_frame, 0);
+  control(control_msg_e::request_keyframe, 0);
+  ASSERT_TRUE(read_and_decode());
+  EXPECT_NE(hdr.flags & sds::lossless::FLAG_KEYFRAME, 0u);
+
+  // Two frames are in flight: nothing more goes out however many frames arrive, and the stream
+  // keeps only the newest one besides the last encoded frame.
+  for (int i = 1; i <= 40; ++i) {
+    submit(i);
+  }
+  std::this_thread::sleep_for(250ms);
+  EXPECT_FALSE(peer.frame_bytes_waiting());
+  EXPECT_LE(live(), 3);
+
+  // One ACK frees one slot, and the newest frame (not a backlog) goes out.
+  control(control_msg_e::ack_frame, id1);
+  ASSERT_TRUE(read_and_decode());
+  EXPECT_EQ(hdr.capture_ts_us, 1040u);
+  submit(41);
+  std::this_thread::sleep_for(200ms);
+  EXPECT_FALSE(peer.frame_bytes_waiting());
+  control(control_msg_e::ack_frame, hdr.frame_id);
+  ASSERT_TRUE(read_and_decode());
+  EXPECT_EQ(hdr.capture_ts_us, 1041u);
+  control(control_msg_e::ack_frame, hdr.frame_id);
+
+  // Static frames (same RGB) are skipped and use neither the window nor a frame id.
+  for (int k = 0; k < 4; ++k) {
+    submit(41);
+    std::this_thread::sleep_for(30ms);
+  }
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(peer.frame_bytes_waiting());
+  submit(42);
+  ASSERT_TRUE(read_and_decode());
+  EXPECT_EQ(hdr.capture_ts_us, 1042u);
+  const auto id_a = hdr.frame_id;
+  submit(43);
+  ASSERT_TRUE(read_and_decode());
+  EXPECT_EQ(hdr.capture_ts_us, 1043u);
+  EXPECT_EQ(hdr.frame_id, id_a + 1);
+  submit(44);
+  std::this_thread::sleep_for(200ms);
+  EXPECT_FALSE(peer.frame_bytes_waiting()) << "the two changed frames fill the window";
+  control(control_msg_e::ack_frame, id_a);
+  ASSERT_TRUE(read_and_decode());
+  EXPECT_EQ(hdr.capture_ts_us, 1044u);
+  EXPECT_LE(live(), 3);
+
+  // Ending the session releases every frame the stream still held.
+  set_lossless_session(client_a.cert_pem, false);
+  EXPECT_TRUE(peer.wait_closed());
+  EXPECT_TRUE(wait_until([&]() {
+    return live() == 0;
+  }))
+    << live() << " frames still retained";
+}
+
+TEST_F(SdsHttpTest, LosslessCursorPacketsGoOnlyToTheStreamThatNegotiatedThemAndAreRateLimited) {
+  using sds::lossless::control_msg_e;
+  sds::lossless::cursor_packet_t hidden;
+  hidden.serial = 1;
+  sds::lossless::cursor_packet_t shape;
+  shape.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+  shape.serial = 2;
+  shape.width = 8;
+  shape.height = 8;
+  shape.hot_x = 2;
+  shape.hot_y = 3;
+  shape.bgra.assign(8u * 8u * 4u, 0x5Au);
+
+  set_lossless_session(client_a.cert_pem, true);
+  // A paired, streaming client without a lossless session cannot upgrade, so it negotiates nothing.
+  {
+    lossless_peer_t outsider(https_port, client_b);
+    ASSERT_FALSE(outsider.error);
+    const auto head = upgrade_lossless(outsider, control_bytes(control_msg_e::set_cursor_mode, 1));
+    EXPECT_NE(head.find("HTTP/1.1 409 "), std::string::npos) << head;
+  }
+  EXPECT_FALSE(sds::lossless_client_cursor_requested());
+
+  lossless_peer_t a(https_port, client_a);
+  ASSERT_FALSE(a.error);
+  ASSERT_TRUE(upgrade_lossless(a).starts_with("HTTP/1.1 101 "));
+  const int w = 64;
+  const int h = 32;
+  const std::vector<std::uint8_t> f(static_cast<std::size_t>(w) * h * 4u, 0x30u);
+  sds::submit_lossless_bgra_frame(f.data(), w * 4, w, h, 1);
+  std::vector<std::uint8_t> pkt;
+  sds::lossless::frame_header_t hdr {};
+  ASSERT_TRUE(a.read_sdll_frame(pkt, hdr));
+
+  // Nothing is sent before the stream negotiates the cursor.
+  EXPECT_FALSE(sds::submit_lossless_cursor(shape));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(a.frame_bytes_waiting());
+
+  a.send(control_bytes(control_msg_e::set_cursor_mode, 1) + control_bytes(control_msg_e::request_keyframe, 0));
+  ASSERT_TRUE(a.read_sdll_frame(pkt, hdr));
+  ASSERT_TRUE(sds::lossless_client_cursor_requested());
+  ASSERT_TRUE(sds::submit_lossless_cursor(shape));
+  sds::lossless::cursor_packet_t got;
+  ASSERT_TRUE(a.read_cursor_packet(got));
+  EXPECT_EQ(got.serial, 2u);
+  EXPECT_EQ(got.width, 8u);
+  EXPECT_EQ(got.hot_y, 3u);
+  EXPECT_EQ(got.bgra, shape.bgra);
+
+  // A burst is capped by the stream's packet bucket.
+  int sent = 0;
+  for (int i = 0; i < 40; ++i) {
+    if (sds::submit_lossless_cursor(hidden)) {
+      ++sent;
+    }
+  }
+  EXPECT_GE(sent, 1);
+  EXPECT_LE(sent, static_cast<int>(sds::lossless::cursor_send_budget_t::kPacketBurst));
+  for (int i = 0; i < sent; ++i) {
+    ASSERT_TRUE(a.read_cursor_packet(got)) << i;
+    EXPECT_EQ(got.flags, 0u);
+    EXPECT_TRUE(got.bgra.empty());
+  }
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(a.frame_bytes_waiting());
+
+  // Another client with its own lossless session takes the stream over: A's negotiation does not carry over.
+  set_lossless_session(client_b.cert_pem, true);
+  lossless_peer_t b(https_port, client_b);
+  ASSERT_FALSE(b.error);
+  ASSERT_TRUE(upgrade_lossless(b).starts_with("HTTP/1.1 101 "));
+  EXPECT_TRUE(a.wait_closed());
+  // A's last frame is not re-sent to B: B's first frame is a keyframe of a frame captured after it took over.
+  std::this_thread::sleep_for(150ms);
+  EXPECT_FALSE(b.frame_bytes_waiting());
+  const std::vector<std::uint8_t> fb(f.size(), 0x61u);
+  sds::submit_lossless_bgra_frame(fb.data(), w * 4, w, h, 2);
+  ASSERT_TRUE(b.read_sdll_frame(pkt, hdr));
+  EXPECT_EQ(hdr.capture_ts_us, 2u);
+  EXPECT_NE(hdr.flags & sds::lossless::FLAG_KEYFRAME, 0u);
+  {
+    sds::lossless::cpu_decoder_t dec_b(1);
+    sds::lossless::decode_stats_t stats {};
+    ASSERT_TRUE(dec_b.decode_frame(pkt.data(), pkt.size(), true, nullptr, &stats));
+    EXPECT_TRUE(stats.hash_matched);
+    ASSERT_NE(dec_b.current_bgra(), nullptr);
+    EXPECT_EQ(dec_b.current_bgra()[0], 0x61u);
+  }
+  EXPECT_FALSE(sds::lossless_client_cursor_requested());
+  EXPECT_FALSE(sds::submit_lossless_cursor(shape));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(b.frame_bytes_waiting());
+
+  // Control bytes pipelined right behind the upgrade request belong to that stream and count.
+  lossless_peer_t b2(https_port, client_b);
+  ASSERT_FALSE(b2.error);
+  ASSERT_TRUE(upgrade_lossless(b2, control_bytes(control_msg_e::set_cursor_mode, 1)).starts_with("HTTP/1.1 101 "));
+  ASSERT_TRUE(b2.read_sdll_frame(pkt, hdr));
+  EXPECT_TRUE(b.wait_closed());
+  EXPECT_TRUE(wait_until([]() {
+    return sds::lossless_client_cursor_requested();
+  }));
+  EXPECT_TRUE(sds::submit_lossless_cursor(shape));
+  ASSERT_TRUE(b2.read_cursor_packet(got));
+  EXPECT_EQ(got.serial, 2u);
+
+  // Ending B's session closes its stream and the negotiation goes with it.
+  set_lossless_session(client_b.cert_pem, false);
+  EXPECT_TRUE(b2.wait_closed());
+  EXPECT_FALSE(sds::lossless_client_cursor_requested());
+  EXPECT_FALSE(sds::submit_lossless_cursor(shape));
+  set_lossless_session(client_a.cert_pem, false);
+}
+
+TEST_F(SdsBoundedBodyHttpTest, LosslessUpgradesKeepTheirConnectionSlotAndFreeItWhenReplaced) {
+  set_lossless_session(client_a.cert_pem, true);
+  auto current = std::make_unique<lossless_peer_t>(https_port, client_a);
+  ASSERT_FALSE(current->error);
+  ASSERT_TRUE(upgrade_lossless(*current).starts_with("HTTP/1.1 101 "));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 1 && usage.pre_auth_connections == 0;
+  }));
+
+  // The upgraded socket stays charged to the client's verified-connection budget (3 here).
+  raw_peer_t second(https_port, client_a);
+  raw_peer_t third(https_port, client_a);
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 3;
+  }));
+  raw_peer_t denied(https_port, client_a);
+  denied.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_EQ(denied.drain(), 0u);
+  EXPECT_NE(denied.error, boost::asio::error::timed_out);
+  second.reset();
+  third.reset();
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 1;
+  }));
+
+  // Re-upgrading (as a client does to renegotiate) more often than the cap replaces the stream
+  // and frees the replaced stream's slot every time.
+  for (int round = 0; round < 5; ++round) {
+    auto next = std::make_unique<lossless_peer_t>(https_port, client_a);
+    ASSERT_FALSE(next->error) << round;
+    ASSERT_TRUE(upgrade_lossless(*next).starts_with("HTTP/1.1 101 ")) << round;
+    EXPECT_TRUE(current->wait_closed()) << round;
+    current = std::move(next);
+    EXPECT_TRUE(wait_usage([](auto usage) {
+      return usage.connections == 1;
+    }))
+      << round;
+  }
+
+  // Ending the session closes the stream and returns its slot.
+  set_lossless_session(client_a.cert_pem, false);
+  EXPECT_TRUE(current->wait_closed());
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.pre_auth_connections == 0 && usage.requests == 0 && usage.bytes == 0;
+  }));
+}
+
+TEST_F(SdsHttpTest, ALosslessSessionThatEndsDuringItsUpgradeLeavesNoStreamAttached) {
+  set_lossless_session(client_a.cert_pem, true);
+  // The session ends after the handler's first check, before the stream is attached; its
+  // refresh (on the control worker) has nothing to detach yet.
+  {
+    std::lock_guard lock {mutex};
+    lossless_config_hook = [this]() {
+      std::lock_guard inner {mutex};
+      lossless_sessions.erase(client_a.cert_pem);
+    };
+  }
+  lossless_peer_t peer(https_port, client_a);
+  ASSERT_FALSE(peer.error);
+  ASSERT_TRUE(upgrade_lossless(peer).starts_with("HTTP/1.1 101 "));
+  EXPECT_TRUE(peer.wait_closed()) << "the handler checks the session again and detaches the stream";
+  EXPECT_TRUE(wait_until([]() {
+    return !sds::lossless_wanted();
+  }));
+  {
+    std::lock_guard lock {mutex};
+    lossless_config_hook = nullptr;
+  }
+
+  // A session that stays active keeps its stream.
+  set_lossless_session(client_a.cert_pem, true);
+  lossless_peer_t kept(https_port, client_a);
+  ASSERT_FALSE(kept.error);
+  ASSERT_TRUE(upgrade_lossless(kept).starts_with("HTTP/1.1 101 "));
+  const std::vector<std::uint8_t> f(64u * 32u * 4u, 0x22u);
+  ASSERT_TRUE(submit_until_sent(kept, f, 64, 32, 1));
+  std::vector<std::uint8_t> pkt;
+  sds::lossless::frame_header_t hdr {};
+  EXPECT_TRUE(kept.read_sdll_frame(pkt, hdr));
+  set_lossless_session(client_a.cert_pem, false);
+  EXPECT_TRUE(kept.wait_closed());
 }
 
 TEST_F(SdsHttpTest, MetricsEndpointRequiresMtlsAndActiveStreamAndNeverExposesPlainHttp) {
@@ -1202,4 +1958,51 @@ TEST_F(SdsHttpTest, MetricsEndpointRequiresMtlsAndActiveStreamAndNeverExposesPla
     }
   }
   EXPECT_GT(saw_429, 0);
+}
+
+TEST_F(SdsHttpTest, MetricsRequestsGoThroughTheDispatcherAndPipelineOfEverySdsRequest) {
+  auto a = client(&client_a);
+  // Dispatcher checks run before the pipeline (and before the metrics bucket is charged).
+  for (const auto *method : {"PUT", "POST", "DELETE"}) {
+    EXPECT_EQ(send(*a, method, "/sds/v1/metrics").status, 405) << method;
+  }
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/metrics?x=1&x=2").status, 400);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/metrics/extra").status, 404);
+
+  // Step 7: within the server's buffer limit but above the small-body limit.
+  const auto too_large = send(*a, "GET", "/sds/v1/metrics", std::string(sds::SMALL_BODY_MAX + 1, 'm'));
+  EXPECT_EQ(too_large.status, 413);
+  EXPECT_EQ(nlohmann::json::parse(too_large.body)["error"], "too_large");
+
+  const auto ok = send(*a, "GET", "/sds/v1/metrics");
+  ASSERT_EQ(ok.status, 200) << ok.body;
+  EXPECT_EQ(ok.header.find("Content-Type")->second, "application/json");
+
+  // A client unpaired while its keep-alive connection stays open loses access immediately.
+  ASSERT_TRUE(nvhttp::set_client_enabled(uuid_a, false));
+  const auto disabled = send(*a, "GET", "/sds/v1/metrics");
+  EXPECT_EQ(disabled.status, 401);
+  EXPECT_EQ(nlohmann::json::parse(disabled.body)["error"], "unauthorized");
+  EXPECT_EQ(disabled.body.find("ram_bytes"), std::string::npos);
+}
+
+TEST_F(SdsSerializedHandlersHttpTest, MetricsAreAnsweredWhileAGameStreamHandlerHoldsTheHostStateLock) {
+  auto holder = client(&client_a);
+  auto held = std::async(std::launch::async, [&]() {
+    return send(*holder, "GET", "/test-hold");
+  });
+  ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+  // The metrics endpoint runs on the SDS file worker and never takes the host-state lock.
+  auto poller = client(&client_b);
+  auto metrics = std::async(std::launch::async, [&]() {
+    return send(*poller, "GET", "/sds/v1/metrics");
+  });
+  ASSERT_EQ(metrics.wait_for(5s), std::future_status::ready) << "a metrics poll must not wait for a GameStream handler";
+  const auto reply = metrics.get();
+  EXPECT_EQ(reply.status, 200) << reply.body;
+
+  release_hold();
+  ASSERT_EQ(held.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(held.get().status, 200);
 }

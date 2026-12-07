@@ -6,11 +6,13 @@
 
 // standard includes
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +70,21 @@ namespace webui_auth {
    * @brief Maximum number of cached successful verifications.
    */
   constexpr std::size_t VERIFICATION_CACHE_SIZE = 64;
+
+  /**
+   * @brief Name of the session cookie issued after a successful login.
+   */
+  constexpr std::string_view SESSION_COOKIE = "sds_session";
+
+  /**
+   * @brief Idle lifetime of a session token (renewed each time it is accepted).
+   */
+  constexpr auto SESSION_IDLE_TTL = std::chrono::hours {1};
+
+  /**
+   * @brief Maximum number of live session tokens (the oldest are dropped).
+   */
+  constexpr std::size_t SESSION_STORE_SIZE = 64;
 
   /**
    * @brief Result of checking a password against a stored hash.
@@ -187,11 +204,65 @@ namespace webui_auth {
     void record_failure(const std::string &source, clock::time_point now);
 
     /**
+     * @brief Count a credential presented while the source is locked out.
+     * @details Counted against the source only (it renews the source's lockout window), not
+     *          against the global ceiling, so it cannot lock out other sources.
+     *
+     * @param source Source key.
+     * @param now Current time.
+     */
+    void record_locked_attempt(const std::string &source, clock::time_point now);
+
+    /**
      * @brief Forget the failures of a source after a successful login.
      *
      * @param source Source key.
+     * @param forget_failures `false` keeps the history (loopback is shared by every local user,
+     *        so the admin's own logins must not erase another local user's failed guesses).
      */
-    void record_success(const std::string &source);
+    void record_success(const std::string &source, bool forget_failures = true);
+
+    /**
+     * @brief Result of try_begin().
+     */
+    enum class begin_e {
+      started,  ///< The caller may evaluate one password and must call finish().
+      busy,  ///< Another attempt of this source is in progress, or in-progress attempts could reach the global ceiling: wait_for_finish().
+      locked,  ///< The source or every source is locked out.
+    };
+
+    /**
+     * @brief Reserve one password evaluation for a source.
+     * @details The attempt counts like a failure until finish(), and a source evaluates at most
+     *          one password at a time, so parallel guesses cannot all pass the lockout check before
+     *          the first failure is recorded.
+     *
+     * @param source Source key.
+     * @param now Current time.
+     * @param remaining Set to the remaining lockout (whole seconds) when the result is `locked`.
+     * @param generation Set to the finish() count, for wait_for_finish() after `busy`.
+     * @return Whether the attempt started.
+     */
+    begin_e try_begin(const std::string &source, clock::time_point now, std::chrono::seconds &remaining, std::uint64_t &generation);
+
+    /**
+     * @brief Complete an attempt started by try_begin() and wake waiting attempts.
+     *
+     * @param source Source key.
+     * @param success Whether the password matched.
+     * @param forget_failures Forwarded to record_success() on success.
+     * @param now Current time (used for a failure).
+     */
+    void finish(const std::string &source, bool success, bool forget_failures, clock::time_point now);
+
+    /**
+     * @brief Wait until any attempt finishes after `generation` was read.
+     *
+     * @param generation Value returned through try_begin().
+     * @param deadline Give up at this time.
+     * @return `true` when an attempt finished, `false` on timeout.
+     */
+    bool wait_for_finish(std::uint64_t generation, clock::time_point deadline);
 
     /**
      * @brief Forget all state.
@@ -213,6 +284,7 @@ namespace webui_auth {
       std::vector<clock::time_point> failures;  ///< Failure times within the window.
       clock::time_point locked_until {};  ///< End of the current lockout.
       clock::time_point last_seen {};  ///< Time of the last failure, used for eviction.
+      bool in_flight = false;  ///< A password of this source is being evaluated.
     };
 
     /**
@@ -222,11 +294,30 @@ namespace webui_auth {
      */
     void make_room(clock::time_point now);
 
+    /**
+     * @brief record_failure() while the mutex is held.
+     *
+     * @param source Source key.
+     * @param now Current time.
+     */
+    void record_failure_locked(const std::string &source, clock::time_point now);
+
+    /**
+     * @brief record_success() while the mutex is held.
+     *
+     * @param source Source key.
+     * @param forget_failures Whether to forget the source's failures.
+     */
+    void record_success_locked(const std::string &source, bool forget_failures);
+
     limiter_config_t config_;  ///< Enforced limits.
     std::mutex mutex_;  ///< Protects all state below.
+    std::condition_variable finished_cv_;  ///< Signalled by finish().
     std::map<std::string, source_state_t> sources_;  ///< State per source.
     std::vector<clock::time_point> global_failures_;  ///< Failure times from all sources within the window.
     clock::time_point global_locked_until_ {};  ///< End of the global lockout.
+    std::size_t global_in_flight_ = 0;  ///< Attempts between try_begin() and finish().
+    std::uint64_t finished_ = 0;  ///< Number of finish() calls (wake-up generation).
   };
 
   /**
@@ -255,24 +346,55 @@ namespace webui_auth {
   struct result_t {
     outcome_e outcome;  ///< What happened.
     std::chrono::seconds retry_after {0};  ///< Remaining lockout when `outcome` is `locked_out`.
+    std::string session_token {};  ///< Session token to send in a cookie on success: a new one, or the accepted one whose idle lifetime was just renewed (empty when none).
   };
 
   /**
    * @brief Authenticate a Web UI request against the configured credentials.
-   * @details Applies the login limiter before evaluating anything, reuses cached successful
-   *          verifications, records failures, and transparently upgrades legacy password hashes
-   *          in the credentials file after a successful login.
+   * @details While a source is locked out, only a session token issued by an earlier
+   *          successful login of this same Authorization header is accepted (an unguessable
+   *          credential, so the lockout cannot be bypassed by probing); every other attempt is
+   *          refused unevaluated and counted. Otherwise reuses cached successful verifications,
+   *          applies the login limiter before evaluating any password, records failures, issues
+   *          a session token after a successful login and transparently upgrades legacy password
+   *          hashes.
    *
    * @param authorization Authorization header value, if present.
    * @param remote Remote address of the request.
+   * @param session_token Value of the session cookie, if present.
    * @return Authentication result.
    */
-  result_t authenticate(std::optional<std::string_view> authorization, const boost::asio::ip::address &remote);
+  result_t authenticate(std::optional<std::string_view> authorization, const boost::asio::ip::address &remote, std::optional<std::string_view> session_token = std::nullopt);
+
+  /**
+   * @brief `Set-Cookie` value carrying a session token (HttpOnly, Secure, SameSite=Strict).
+   *
+   * @param token Token from result_t::session_token.
+   * @return Header value.
+   */
+  std::string session_cookie_header(std::string_view token);
+
+  /**
+   * @brief Extract the session token from a `Cookie` header value.
+   *
+   * @param cookie_header `Cookie` header value.
+   * @return Token, or no value when the cookie is absent or malformed.
+   */
+  std::optional<std::string> session_token_from_cookie(std::string_view cookie_header);
 
   /**
    * @brief Drop all cached successful verifications (call after the credentials change).
    */
   void clear_verification_cache();
+
+  /**
+   * @brief Lock guarding `config::sunshine` username, password hash and salt.
+   * @details authenticate() reads them under a shared lock; anything that replaces them (saving
+   *          new credentials, the legacy-hash upgrade) holds it exclusively.
+   *
+   * @return Process-wide reader/writer lock.
+   */
+  std::shared_mutex &credentials_mutex();
 
 #ifdef SUNSHINE_TESTS
   /**

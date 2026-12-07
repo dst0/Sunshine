@@ -89,6 +89,12 @@ namespace {
       app.name = "Desktop";
       app.id = "42";
       apps.push_back(std::move(app));
+      // A slow prep command keeps proc_t::execute() running long enough for parallel requests to overlap.
+      proc::ctx_t slow;
+      slow.name = "Slow start";
+      slow.id = "43";
+      slow.prep_cmds.emplace_back("sleep 0.5", "", false);
+      apps.push_back(std::move(slow));
       proc::proc = proc::proc_t(std::move(env), std::move(apps));
 
       nvhttp::test_support::reset_client_state();
@@ -112,6 +118,7 @@ namespace {
       https_server_->resource["^/resume$"]["GET"] = [this](auto resp, auto req) {
         nvhttp::test_support::resume_https(host_audio_, std::move(resp), std::move(req));
       };
+      https_server_->resource["^/cancel$"]["GET"] = nvhttp::test_support::cancel_https;
 
       std::promise<unsigned short> port_promise;
       auto port_future = port_promise.get_future();
@@ -447,4 +454,49 @@ TEST_F(SdsLosslessNvhttpTest, ResumeNegotiatesLosslessParamsAndRejectsInvalidOrC
     EXPECT_EQ(r.status_code, 400);
     EXPECT_EQ(r.status_message, "Invalid sdsLosslessEncoder parameter");
   }
+}
+
+TEST_F(SdsLosslessNvhttpTest, ParallelLaunchResumeAndCancelLeaveConsistentState) {
+  // Each request uses its own connection, so the HTTP server runs the handlers on parallel threads.
+  const std::string launch_slow = "/launch?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=43&corever=1&mode=1920x1080x60&sdsLosslessMode=1";
+  constexpr int launches = 4;
+  std::vector<std::future<xml_reply_t>> replies;
+  replies.reserve(launches);
+  for (int i = 0; i < launches; ++i) {
+    replies.push_back(std::async(std::launch::async, [this, &launch_slow]() {
+      return get_xml(launch_slow);
+    }));
+  }
+  int started = 0;
+  int refused = 0;
+  for (auto &reply : replies) {
+    const auto r = reply.get();
+    if (r.status_code == 200) {
+      ++started;
+    } else if (r.status_code == 400 && r.status_message == "An app is already running on this host") {
+      ++refused;
+    }
+  }
+  EXPECT_EQ(started, 1) << "the app must start exactly once";
+  EXPECT_EQ(refused, launches - 1);
+  EXPECT_EQ(proc::proc.running(), 43);
+  EXPECT_NE(rtsp_stream::test_support::pop_launch_session(), nullptr);
+  EXPECT_EQ(rtsp_stream::test_support::pop_launch_session(), nullptr) << "one launch session per started app";
+
+  // Cancels racing a resume: whichever order they run in, the app ends up terminated once.
+  std::vector<std::future<xml_reply_t>> mixed;
+  mixed.push_back(std::async(std::launch::async, [this]() {
+    return get_xml("/cancel");
+  }));
+  mixed.push_back(std::async(std::launch::async, [this]() {
+    return get_xml(resume_path("&sdsLosslessMode=1"));
+  }));
+  mixed.push_back(std::async(std::launch::async, [this]() {
+    return get_xml("/cancel");
+  }));
+  for (auto &reply : mixed) {
+    EXPECT_EQ(reply.get().http_status, 200);
+  }
+  EXPECT_EQ(proc::proc.running(), 0);
+  rtsp_stream::test_support::pop_launch_session();
 }

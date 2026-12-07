@@ -32,6 +32,138 @@
 #endif
 
 namespace sds::file_clipboard {
+  namespace {
+    constexpr std::uint64_t staging_headroom = 64ull * 1024 * 1024;  ///< Minimum free space kept by every stage.
+
+#ifdef SUNSHINE_TESTS
+    /**
+     * @brief Simulated free space for tests.
+     *
+     * @return Override storage.
+     */
+    std::optional<std::uint64_t> &free_space_override() {
+      static std::optional<std::uint64_t> value;
+      return value;
+    }
+
+    /**
+     * @brief Mutex for @ref free_space_override.
+     *
+     * @return Mutex.
+     */
+    std::mutex &free_space_override_mutex() {
+      static std::mutex mutex;
+      return mutex;
+    }
+#endif
+
+#ifdef __linux__
+    /**
+     * @brief Apply the test override (if any) to a measured free-space value.
+     *
+     * @param measured Measured free bytes.
+     * @return Free bytes to use.
+     */
+    std::optional<std::uint64_t> reported_free_space(std::optional<std::uint64_t> measured) {
+  #ifdef SUNSHINE_TESTS
+      std::lock_guard lock {free_space_override_mutex()};
+      if (free_space_override()) {
+        return free_space_override();
+      }
+  #endif
+      return measured;
+    }
+#endif
+  }  // namespace
+
+#ifdef SUNSHINE_TESTS
+  void set_free_space_override_for_testing(std::optional<std::uint64_t> bytes) {
+    std::lock_guard lock {free_space_override_mutex()};
+    free_space_override() = bytes;
+  }
+#endif
+
+  std::uint64_t staging_floor(std::uint64_t min_free_bytes) {
+    return std::max(min_free_bytes, staging_headroom);
+  }
+
+  /**
+   * @brief Counters shared by a staging budget and its reservations.
+   */
+  struct staging_reservation_t::state_t {
+    mutable std::mutex mutex;  ///< Protects the counters.
+    std::uint64_t global_max = 0;  ///< Declared bytes across all clients.
+    std::uint64_t client_max = 0;  ///< Declared bytes per client.
+    std::uint64_t reserved = 0;  ///< Declared bytes held.
+    std::uint64_t unwritten = 0;  ///< Held bytes not yet written.
+    std::map<std::string, std::uint64_t, std::less<>> clients;  ///< Declared bytes per client (erased at zero).
+  };
+
+  staging_reservation_t::~staging_reservation_t() {
+    if (!state_) {
+      return;
+    }
+    std::lock_guard lock {state_->mutex};
+    state_->reserved -= bytes_;
+    state_->unwritten -= unwritten_;
+    if (const auto it = state_->clients.find(client_); it != state_->clients.end()) {
+      it->second -= bytes_;
+      if (it->second == 0) {
+        state_->clients.erase(it);
+      }
+    }
+  }
+
+  void staging_reservation_t::written(std::uint64_t bytes) {
+    if (!state_) {
+      return;
+    }
+    std::lock_guard lock {state_->mutex};
+    const auto done = std::min(bytes, unwritten_);
+    unwritten_ -= done;
+    state_->unwritten -= done;
+  }
+
+  staging_budget_t::staging_budget_t(std::uint64_t global_max, std::uint64_t client_max):
+      state_(std::make_shared<staging_reservation_t::state_t>()) {
+    state_->global_max = global_max;
+    state_->client_max = client_max;
+  }
+
+  std::shared_ptr<staging_reservation_t> staging_budget_t::reserve(const std::string &client, std::uint64_t bytes) {
+    std::lock_guard lock {state_->mutex};
+    const auto it = state_->clients.find(client);
+    const auto held = it == state_->clients.end() ? 0 : it->second;
+    if (bytes > state_->global_max - state_->reserved || bytes > state_->client_max - held) {
+      return nullptr;
+    }
+    auto reservation = std::make_shared<staging_reservation_t>();
+    reservation->state_ = state_;
+    reservation->client_ = client;
+    reservation->bytes_ = bytes;
+    reservation->unwritten_ = bytes;
+    state_->reserved += bytes;
+    state_->unwritten += bytes;
+    state_->clients[client] += bytes;
+    return reservation;
+  }
+
+  std::uint64_t staging_budget_t::reserved() const {
+    std::lock_guard lock {state_->mutex};
+    return state_->reserved;
+  }
+
+  std::uint64_t staging_budget_t::reserved(const std::string &client) const {
+    std::lock_guard lock {state_->mutex};
+    const auto it = state_->clients.find(client);
+    return it == state_->clients.end() ? 0 : it->second;
+  }
+
+  std::uint64_t staging_budget_t::unwritten() const {
+    std::lock_guard lock {state_->mutex};
+    return state_->unwritten;
+  }
+
   std::optional<std::string> new_epoch() {
     std::array<unsigned char, 16> bytes;
     if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
@@ -50,7 +182,7 @@ namespace sds::file_clipboard {
     constexpr std::string_view stage_prefix = "sds-file-clipboard-";
     constexpr std::string_view lazy_stage_dir = "sds-clipboard-stage";
     constexpr std::string_view lazy_prefix = "sds-lazy-";
-    constexpr std::uint64_t stage_headroom_bytes = 64ull * 1024 * 1024;
+    constexpr std::uint64_t stage_headroom_bytes = staging_headroom;
 
     bool forbidden_component(std::string_view prev_part, std::string_view part) {
       if (part.empty() || part == "." || part == ".." ||
@@ -158,6 +290,11 @@ namespace sds::file_clipboard {
     }
 
     std::optional<std::uint64_t> available_space(int dir_fd) {
+  #ifdef SUNSHINE_TESTS
+      if (const auto simulated = reported_free_space(std::nullopt)) {
+        return simulated;
+      }
+  #endif
       struct statvfs vfs {};
       if (fstatvfs(dir_fd, &vfs) != 0 || vfs.f_frsize == 0) {
         return std::nullopt;
@@ -730,7 +867,7 @@ namespace sds::file_clipboard {
       std::uint64_t min_free_bytes,
       const std::filesystem::path &override_base
     ) {
-      const std::uint64_t needed = required_bytes + std::max(min_free_bytes, stage_headroom_bytes);
+      const std::uint64_t needed = required_bytes + staging_floor(min_free_bytes);
       const auto try_base = [&](const std::filesystem::path &base_path, bool create_base) -> std::optional<stage_parent_t> {
         if (base_path.empty() || !base_path.is_absolute()) {
           return std::nullopt;
@@ -842,6 +979,10 @@ namespace sds::file_clipboard {
 
       void remove_file(std::string_view name) override {
         (void) dir_handle_->remove(name);
+      }
+
+      [[nodiscard]] std::optional<std::uint64_t> free_space() const override {
+        return reported_free_space(dir_handle_->free_space());
       }
 
     private:

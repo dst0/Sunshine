@@ -13,8 +13,9 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
-#include <future>
+#include <format>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <set>
@@ -41,6 +42,7 @@ using namespace std::literals;
 namespace {
   constexpr auto CERT_A = "cert-a";
   constexpr auto CERT_B = "cert-b";
+  constexpr auto CERT_C = "cert-c";
 
   /**
    * @brief Find a response header.
@@ -1568,4 +1570,279 @@ TEST_F(SdsModuleTest, UnifiedDropCommitsToInboxFallbackWithCollisionAndNoExecBit
     EXPECT_EQ(json_b["files"][0], "drop_item (1).bin");
     EXPECT_EQ(test_utils::sds::read_file(options.files.inbox / "drop_item (1).bin"), data_b);
   }
+}
+
+namespace {
+  /**
+   * @brief Body of a single-file drop.
+   *
+   * @param name File name.
+   * @param size Declared size.
+   * @return JSON body.
+   */
+  std::string drop_body(const std::string &name, std::uint64_t size) {
+    return nlohmann::json {{"nx", 0.5}, {"ny", 0.5}, {"name", name}, {"size", size}}.dump();
+  }
+}  // namespace
+
+TEST_F(SdsModuleTest, ParallelDropCreatesCannotExceedTheTransferCap) {
+  using enum sds::op_e;
+  // Hold the file worker so that every create passes the handler-time check before any registers.
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() {
+    released.wait();
+  }));
+  std::vector<std::future<sds::reply_t>> creates;
+  for (int i = 0; i < 4; ++i) {
+    creates.push_back(call_async(drop_create, req(CERT_A, {}, drop_body(std::format("drop{}.bin", i), 10))));
+  }
+  release.set_value();
+  int created = 0;
+  int limited = 0;
+  for (auto &create : creates) {
+    ASSERT_EQ(create.wait_for(5s), std::future_status::ready);
+    const auto reply = create.get();
+    created += reply.status == 201;
+    limited += reply.status == 429;
+  }
+  EXPECT_EQ(created, 2) << "drops and uploads share uploads_max";
+  EXPECT_EQ(limited, 2);
+
+  const nlohmann::json upload {{"name", "u.bin"}, {"size", 1}, {"sha256", test_utils::sds::sha256_hex("u")}};
+  EXPECT_EQ(call(upload_create, req(CERT_A, {}, upload.dump())).status, 429);
+}
+
+TEST_F(SdsModuleTest, DropStagingIsReservedAgainstPerClientAndGlobalBudgets) {
+  using enum sds::op_e;
+  add_client(CERT_C, "uuid-c");
+  const auto max = options.files.file_max;
+
+  const auto first = call(drop_create, req(CERT_A, {}, drop_body("big.bin", max)));
+  ASSERT_EQ(first.status, 201) << first.message;
+  const auto over_client = call(drop_create, req(CERT_A, {}, drop_body("more.bin", 1)));
+  EXPECT_EQ(over_client.status, 507) << "declared bytes beyond file_max per client";
+  EXPECT_EQ(over_client.error, "insufficient_space");
+
+  ASSERT_EQ(call(drop_create, req(CERT_B, {}, drop_body("big.bin", max))).status, 201);
+  EXPECT_EQ(call(drop_create, req(CERT_C, {}, drop_body("small.bin", 1))).status, 507) << "global budget is two maximum-size transfers";
+
+  // Cancelling releases the reservation.
+  auto cancel = req(CERT_A);
+  cancel.id = body_json(first)["id"].get<std::string>();
+  ASSERT_EQ(call(drop_cancel, std::move(cancel)).status, 200);
+  EXPECT_EQ(call(drop_create, req(CERT_C, {}, drop_body("small.bin", 1))).status, 201);
+}
+
+TEST_F(SdsModuleTest, DropStagingReservationsAreReleasedWhenTheStreamEnds) {
+  using enum sds::op_e;
+  const auto max = options.files.file_max;
+  sds::on_stream_state(CERT_A, true);
+  ASSERT_EQ(call(drop_create, req(CERT_A, {}, drop_body("big.bin", max))).status, 201);
+  EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("more.bin", 1))).status, 507);
+
+  set_streaming(CERT_A, false);
+  sds::on_stream_state(CERT_A, false);
+  sds::drain_for_test();
+  set_streaming(CERT_A, true);
+  sds::on_stream_state(CERT_A, true);
+  sds::drain_for_test();
+
+  EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("big.bin", max))).status, 201);
+}
+
+TEST_F(SdsModuleTest, StagedChunksKeepTheFreeSpaceFloorAndLeaveRoomForOtherReservations) {
+  using enum sds::op_e;
+  constexpr std::uint64_t MiB = 1024 * 1024;
+  const auto floor = sds::file_clipboard::staging_floor(options.files.min_free_space);
+  ASSERT_EQ(floor, 64 * MiB) << "a zero file_min_free_space still keeps the staging headroom";
+  const auto restore = util::fail_guard([]() {
+    sds::file_clipboard::set_free_space_override_for_testing(std::nullopt);
+  });
+
+  // Declared bytes not yet written count against later stages.
+  sds::file_clipboard::set_free_space_override_for_testing(floor + MiB + MiB / 2);
+  const auto first = call(drop_create, req(CERT_A, {}, drop_body("a.bin", MiB)));
+  ASSERT_EQ(first.status, 201) << first.message;
+  EXPECT_EQ(call(drop_create, req(CERT_B, {}, drop_body("b.bin", MiB))).status, 507);
+
+  // Every chunk re-checks the floor: space used by someone else since the drop was created is honoured.
+  const auto id = body_json(first)["id"].get<std::string>();
+  const std::string chunk(options.files.chunk_max, 'x');
+  sds::file_clipboard::set_free_space_override_for_testing(floor + chunk.size() - 1);
+  auto refused = req(CERT_A, {{"offset", "0"}});
+  refused.id = id;
+  refused.body = chunk;
+  const auto refused_reply = call(drop_chunk, std::move(refused));
+  EXPECT_EQ(refused_reply.status, 507);
+  EXPECT_EQ(refused_reply.error, "insufficient_space");
+
+  sds::file_clipboard::set_free_space_override_for_testing(floor + chunk.size());
+  auto accepted = req(CERT_A, {{"offset", "0"}});
+  accepted.id = id;
+  accepted.body = chunk;
+  EXPECT_EQ(call(drop_chunk, std::move(accepted)).status, 200);
+}
+
+/**
+ * @brief Module with the lazy file clipboard on and only client A streaming.
+ */
+class SdsLazyOfferModuleTest: public SdsModuleTest {
+protected:
+  void SetUp() override {
+    SdsModuleTest::SetUp();
+    sds::stop();
+    options.file_clipboard = true;
+    {
+      const std::lock_guard lock {clipboard->mutex};
+      clipboard->native_file_clipboard = true;
+    }
+    start();
+    // B passes request authorization but has no running stream, so A may publish offers.
+    sds::on_stream_state(CERT_A, true);
+    sds::drain_for_test();
+  }
+
+  /**
+   * @brief Publish a one-entry file offer from A and start its entry (creating the stage).
+   *
+   * @param offer_id Offer id.
+   * @param size Declared entry size.
+   */
+  void publish_and_start(const std::string &offer_id, std::uint64_t size) {
+    using enum sds::op_e;
+    auto put = req(CERT_A);
+    put.body = nlohmann::json {{"offer_id", offer_id}, {"kind", "files"}, {"entries", {{{"id", "e0"}, {"name", "big.bin"}, {"size", size}}}}}.dump();
+    ASSERT_EQ(call(clipboard_offer_put, std::move(put)).status, 200);
+    auto start_entry = req(CERT_A);
+    start_entry.id = offer_id;
+    start_entry.sub_id = "e0";
+    ASSERT_EQ(call(clipboard_offer_entry_start, std::move(start_entry)).status, 201);
+  }
+};
+
+TEST_F(SdsLazyOfferModuleTest, ClientOfferStagingSharesTheDropBudgetUntilReleased) {
+  using enum sds::op_e;
+  publish_and_start("offer_budget", options.files.file_max);
+  EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("more.bin", 1))).status, 507) << "the offer holds A's staging budget";
+
+  auto cancel = req(CERT_A);
+  cancel.id = "offer_budget";
+  ASSERT_EQ(call(clipboard_offer_cancel, std::move(cancel)).status, 200);
+  EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("more.bin", 1))).status, 201) << "cancelling released the reservation";
+}
+
+TEST_F(SdsLazyOfferModuleTest, OnlyThePublisherCanCancelAClipboardOffer) {
+  using enum sds::op_e;
+  publish_and_start("offer_owner", 1000);
+
+  auto foreign_cancel = req(CERT_B);
+  foreign_cancel.id = "offer_owner";
+  const auto refused = call(clipboard_offer_cancel, std::move(foreign_cancel));
+  EXPECT_EQ(refused.status, 404);
+  EXPECT_EQ(refused.error, "not_found");
+  auto still_open = req(CERT_A);
+  still_open.id = "offer_owner";
+  still_open.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(still_open)).status, 200) << "the offer survived another client's cancel";
+
+  auto own_cancel = req(CERT_A);
+  own_cancel.id = "offer_owner";
+  EXPECT_EQ(call(clipboard_offer_cancel, std::move(own_cancel)).status, 200);
+  auto gone = req(CERT_A);
+  gone.id = "offer_owner";
+  gone.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(gone)).status, 404);
+}
+
+TEST_F(SdsModuleTest, QueuedMetricsRequestsAreCheckedAgainAndShareThePendingWorkBudget) {
+  // The metrics rate limit has its own tests; keep it out of the way here.
+  sds::stop();
+  options.metrics_rate = 1000;
+  start();
+
+  // A metrics request queued behind file I/O is authorized again when it runs: an ended
+  // stream, an unpaired client and a reconnect (new authority) all stop it.
+  for (int revoke = 0; revoke < 3; ++revoke) {
+    add_client(CERT_A, "uuid-a");
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    bool opened = false;
+    auto cleanup = util::fail_guard([&]() {
+      if (!opened) {
+        release.set_value();
+      }
+    });
+    ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() {
+      released.wait();
+    }));
+    auto queued = call_async(sds::op_e::metrics, req(CERT_A));
+    EXPECT_EQ(queued.wait_for(20ms), std::future_status::timeout) << "metrics are sampled on the file worker";
+    std::future<sds::reply_t> fresh;
+    if (revoke == 0) {
+      set_streaming(CERT_A, false);
+    } else if (revoke == 1) {
+      std::lock_guard lock {mutex};
+      clients.erase(CERT_A);
+    } else {
+      set_streaming(CERT_A, false);
+      sds::on_stream_state(CERT_A, false);
+      set_streaming(CERT_A, true);
+      sds::on_stream_state(CERT_A, true);
+      fresh = call_async(sds::op_e::metrics, req(CERT_A));
+    }
+    opened = true;
+    release.set_value();
+    ASSERT_EQ(queued.wait_for(5s), std::future_status::ready);
+    const auto denied = queued.get();
+    EXPECT_EQ(denied.status, revoke == 1 ? 401 : 409) << revoke;
+    EXPECT_FALSE(denied.json.has_value()) << "no sample leaves for a revoked request";
+    if (fresh.valid()) {
+      ASSERT_EQ(fresh.wait_for(5s), std::future_status::ready);
+      const auto current = fresh.get();
+      EXPECT_EQ(current.status, 200) << "a request of the new stream uses the new authority";
+      ASSERT_TRUE(current.json.has_value());
+      EXPECT_TRUE(current.json->contains("ram_bytes"));
+    }
+    sds::drain_for_test();
+  }
+
+  // Metrics count against the client's pending work like any other queued request.
+  {
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    bool opened = false;
+    auto cleanup = util::fail_guard([&]() {
+      if (!opened) {
+        release.set_value();
+      }
+    });
+    ASSERT_TRUE(sds::post_to_file_worker_for_test([released]() {
+      released.wait();
+    }));
+    std::vector<std::future<sds::reply_t>> queued;
+    queued.push_back(call_async(sds::op_e::outbox_list, req(CERT_A)));
+    for (int i = 0; i < 3; ++i) {
+      queued.push_back(call_async(sds::op_e::metrics, req(CERT_A)));
+    }
+    const auto refused = call(sds::op_e::metrics);
+    EXPECT_EQ(refused.status, 429);
+    EXPECT_EQ(refused.message, "too much pending work");
+    EXPECT_EQ(call(sds::op_e::outbox_list).status, 429) << "metrics hold the same budget as file requests";
+    queued.push_back(call_async(sds::op_e::metrics, req(CERT_B)));  // another client's budget
+    opened = true;
+    release.set_value();
+    for (auto &reply : queued) {
+      ASSERT_EQ(reply.wait_for(5s), std::future_status::ready);
+      EXPECT_EQ(reply.get().status, 200);
+    }
+    EXPECT_EQ(call(sds::op_e::metrics).status, 200) << "the budget is returned when the work ran";
+  }
+
+  // The client's metrics bucket ends with its stream.
+  EXPECT_TRUE(sds::state_for_test(CERT_A).metrics_rate_bucket);
+  set_streaming(CERT_A, false);
+  sds::on_stream_state(CERT_A, false);
+  EXPECT_FALSE(sds::state_for_test(CERT_A).metrics_rate_bucket);
+  EXPECT_TRUE(sds::state_for_test(CERT_B).metrics_rate_bucket);
 }
