@@ -9,6 +9,7 @@
 
   #include <algorithm>
   #include <cerrno>
+  #include <chrono>
   #include <cstdint>
   #include <cstring>
   #include <memory>
@@ -173,9 +174,11 @@ namespace wl {
         if (stopped_) {
           reset_session();
           stopped_ = false;
+          next_session_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         }
 
-        if (pointer_ && !cursor_session_) {
+        if (pointer_ && !cursor_session_ &&
+            std::chrono::steady_clock::now() >= next_session_retry_) {
           ensure_session();
         }
 
@@ -260,12 +263,16 @@ namespace wl {
         struct pollfd pfd {};
         pfd.fd = wl_display_get_fd(display_);
         pfd.events = POLLIN;
-        if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        const int pr = ::poll(&pfd, 1, 0);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
           if (wl_display_read_events(display_) < 0) {
             return false;
           }
         } else {
           wl_display_cancel_read(display_);
+          if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            return false;
+          }
         }
 
         if (wl_display_dispatch_pending(display_) < 0) {
@@ -318,6 +325,14 @@ namespace wl {
         }
         constraints_ready_ = false;
         entered_ = false;
+        pending_w_ = 0;
+        pending_h_ = 0;
+        pending_has_argb_ = false;
+        pending_has_xrgb_ = false;
+        buf_w_ = 0;
+        buf_h_ = 0;
+        has_argb_ = false;
+        has_xrgb_ = false;
         pending_hot_x_ = 0;
         pending_hot_y_ = 0;
       }
@@ -592,6 +607,7 @@ namespace wl {
       bool has_xrgb_ {false};
       bool constraints_ready_ {false};
       bool stopped_ {false};
+      std::chrono::steady_clock::time_point next_session_retry_ {};
 
       int shm_fd_ {-1};
       std::size_t shm_size_ {0};

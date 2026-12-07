@@ -48,7 +48,9 @@ namespace vk {
    * @return Map of DRM format to supported modifiers, or empty map if query fails.
    */
   std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers() {
-    return platf::vk_select::get_supported_capture_modifiers(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+    return platf::vk_select::get_supported_capture_modifiers(
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+    );
   }
 
   /**
@@ -197,19 +199,22 @@ namespace vk {
 
   static int create_vulkan_hwdevice(AVBufferRef **hw_device_buf) {
     // Resolve render device path to Vulkan device index
-    if (auto render_path = platf::resolve_render_device(); render_path[0] == '/') {
+    const auto render_path = platf::resolve_render_device();
+    if (!render_path.empty() && render_path[0] == '/') {
       if (auto idx = platf::vk_select::find_vulkan_index_string_for_render_node(render_path.c_str()); !idx.empty() && av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, idx.c_str(), nullptr, 0) >= 0) {
         return 0;
       }
-    } else {
+    } else if (!render_path.empty()) {
       // Non-path: treat as device name substring or numeric index
       if (av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, render_path.c_str(), nullptr, 0) >= 0) {
         return 0;
       }
     }
-    // Final fallback: let FFmpeg pick default
-    if (av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, nullptr, nullptr, 0) >= 0) {
-      return 0;
+    // Only fall back to default FFmpeg selection when no explicit adapter/override is active.
+    if (config::video.adapter_name.empty() && (render_path.empty() || render_path == "/dev/dri/renderD128")) {
+      if (av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, nullptr, nullptr, 0) >= 0) {
+        return 0;
+      }
     }
     return -1;
   }

@@ -3164,7 +3164,7 @@ namespace sds {
   }
 
   bool lossless_zero_copy_supported() {
-    if (config::sds.lossless_zero_copy == "disabled") {
+    if (config::sds.lossless_zero_copy == "disabled" || config::sds.lossless_encoder == "cpu") {
       return false;
     }
     if (const auto runtime = current(); runtime && runtime->lossless_prefers_cpu()) {

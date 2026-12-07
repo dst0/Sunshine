@@ -9,6 +9,7 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
@@ -169,12 +170,16 @@ namespace platf::vk_select {
       return {};
     }
 
+    static std::mutex cache_mutex;
     static std::string cached_result;
     static std::string cached_path;
     static bool cached = false;
 
-    if (cached && cached_path == render_path) {
-      return cached_result;
+    {
+      std::lock_guard lock {cache_mutex};
+      if (cached && cached_path == render_path) {
+        return cached_result;
+      }
     }
 
     VkApplicationInfo app {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -201,9 +206,12 @@ namespace platf::vk_select {
     }
     vkDestroyInstance(inst, nullptr);
 
-    cached_path = render_path;
-    cached_result = result;
-    cached = true;
+    {
+      std::lock_guard lock {cache_mutex};
+      cached_path = render_path;
+      cached_result = result;
+      cached = true;
+    }
     return result;
   }
 
@@ -267,7 +275,13 @@ namespace platf::vk_select {
 
     const auto render_path = platf::resolve_render_device();
     const auto matched_idx = find_vulkan_index_for_render_node(devs, render_path);
-    VkPhysicalDevice phys_dev = matched_idx ? devs[*matched_idx] : devs[0];
+    if (!matched_idx) {
+      BOOST_LOG(warning) << "[vulkan] Render device ["sv << render_path
+                         << "] did not match any Vulkan physical device; refusing fallback"sv;
+      vkDestroyInstance(inst, nullptr);
+      return result;
+    }
+    VkPhysicalDevice phys_dev = devs[*matched_idx];
 
     static constexpr std::array<std::pair<std::uint32_t, VkFormat>, 4> formats_to_query {{
       {DRM_FORMAT_ARGB8888, VK_FORMAT_B8G8R8A8_UNORM},
