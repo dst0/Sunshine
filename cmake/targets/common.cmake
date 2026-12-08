@@ -1,6 +1,18 @@
 # common target definitions
 # this file will also load platform specific macros
 
+add_custom_target(sds_build_info_header ALL
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSDS_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+                "-DSDS_BINARY_DIR=${CMAKE_BINARY_DIR}"
+                "-DSDS_PROJECT_VERSION=${PROJECT_VERSION}"
+                "-DSDS_GITHUB_COMMIT=${GITHUB_COMMIT}"
+                "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+                -P "${CMAKE_SOURCE_DIR}/cmake/prep/generate_sds_build_info.cmake"
+        COMMENT "Refreshing generated SDS build info header"
+        VERBATIM)
+list(APPEND SUNSHINE_TARGET_DEPENDENCIES sds_build_info_header)
+
 if(APPLE AND NOT SUNSHINE_BUILD_HOMEBREW)
     add_executable(sunshine MACOSX_BUNDLE ${SUNSHINE_TARGET_FILES})
 else()
