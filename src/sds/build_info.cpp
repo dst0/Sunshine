@@ -32,8 +32,11 @@
 #ifdef __APPLE__
   #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__)
+  // sys/types.h must come before sys/sysctl.h on FreeBSD
+  // clang-format off
   #include <sys/types.h>
   #include <sys/sysctl.h>
+// clang-format on
 #endif
 
 // local includes
@@ -150,8 +153,7 @@ namespace sds {
         return {};
       }
       struct stat st {};
-      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-          static_cast<std::size_t>(st.st_size) > MAX_BUILD_INFO_FILE_BYTES) {
+      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || static_cast<std::size_t>(st.st_size) > MAX_BUILD_INFO_FILE_BYTES) {
         ::close(fd);
         return {};
       }
@@ -188,13 +190,7 @@ namespace sds {
         return {};
       }
       BY_HANDLE_FILE_INFORMATION info {};
-      if (GetFileType(h) != FILE_TYPE_DISK ||
-          !GetFileInformationByHandle(h, &info) ||
-          (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-          (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-          info.nFileSizeHigh != 0 ||
-          info.nFileSizeLow == 0 ||
-          info.nFileSizeLow > MAX_BUILD_INFO_FILE_BYTES) {
+      if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || info.nFileSizeHigh != 0 || info.nFileSizeLow == 0 || info.nFileSizeLow > MAX_BUILD_INFO_FILE_BYTES) {
         CloseHandle(h);
         return {};
       }
