@@ -131,7 +131,7 @@ namespace sds {
 #else
       std::array<char, 4096> buf {};
       const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
-      if (n <= 0 || static_cast<std::size_t>(n) >= buf.size()) {
+      if (n <= 0 || static_cast<std::size_t>(n) >= buf.size() - 1) {
         return std::nullopt;
       }
       buf[static_cast<std::size_t>(n)] = '\0';
@@ -153,7 +153,7 @@ namespace sds {
         return {};
       }
       struct stat st {};
-      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || static_cast<std::size_t>(st.st_size) > MAX_BUILD_INFO_FILE_BYTES) {
+      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || static_cast<std::uintmax_t>(st.st_size) > MAX_BUILD_INFO_FILE_BYTES) {
         ::close(fd);
         return {};
       }
@@ -180,7 +180,7 @@ namespace sds {
       const HANDLE h = CreateFileW(
         path.c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -204,6 +204,30 @@ namespace sds {
       out.resize(read_bytes);
       return out;
 #endif
+    }
+
+    build_info_t resolve_runtime_build_info() {
+      build_info_t info {
+        sanitize_build_commit(SDS_BUILD_COMMIT),
+        sanitize_build_version(SDS_BUILD_VERSION),
+      };
+      if (!info.commit.empty() && !info.version.empty()) {
+        return info;
+      }
+
+      if (const auto dir = current_executable_dir()) {
+        const auto parsed = read_build_info_from_dir(*dir);
+        const bool can_adopt_version = info.version.empty() &&
+                                       !parsed.version.empty() &&
+                                       (info.commit.empty() || parsed.commit.empty() || parsed.commit == info.commit);
+        if (info.commit.empty() && !parsed.commit.empty()) {
+          info.commit = parsed.commit;
+        }
+        if (can_adopt_version) {
+          info.version = parsed.version;
+        }
+      }
+      return info;
     }
 
 #ifdef SUNSHINE_TESTS
@@ -302,27 +326,8 @@ namespace sds {
     }
 #endif
 
-    build_info_t info {
-      sanitize_build_commit(SDS_BUILD_COMMIT),
-      sanitize_build_version(SDS_BUILD_VERSION),
-    };
-    if (!info.commit.empty() && !info.version.empty()) {
-      return info;
-    }
-
-    if (const auto dir = current_executable_dir()) {
-      const auto parsed = read_build_info_from_dir(*dir);
-      const bool can_adopt_version = info.version.empty() &&
-                                     !parsed.version.empty() &&
-                                     (info.commit.empty() || parsed.commit.empty() || parsed.commit == info.commit);
-      if (info.commit.empty() && !parsed.commit.empty()) {
-        info.commit = parsed.commit;
-      }
-      if (can_adopt_version) {
-        info.version = parsed.version;
-      }
-    }
-    return info;
+    static const build_info_t cached = resolve_runtime_build_info();
+    return cached;
   }
 
 #ifdef SUNSHINE_TESTS
