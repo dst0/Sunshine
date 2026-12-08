@@ -939,6 +939,14 @@ namespace platf {
     return {};
   }
 
+  bool ensure_display_backend_ready(const std::string &) {
+    return true;
+  }
+
+  bool ensure_active_display_backend() {
+    return true;
+  }
+
   std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
     return nullptr;
   }
