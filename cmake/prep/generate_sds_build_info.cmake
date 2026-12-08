@@ -6,6 +6,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
     cmake_minimum_required(VERSION 3.24)
 endif()
 
+# Validate and normalize a hexadecimal git commit hash into ${out_var}, or empty on invalid input.
 function(_sds_validate_commit out_var raw_val)
     string(STRIP "${raw_val}" _val)
     string(TOLOWER "${_val}" _val)
@@ -17,6 +18,7 @@ function(_sds_validate_commit out_var raw_val)
     endif()
 endfunction()
 
+# Validate a build version token (disallowing leading '-') into ${out_var}, or empty on invalid input.
 function(_sds_validate_version out_var raw_val)
     string(STRIP "${raw_val}" _val)
     string(LENGTH "${_val}" _len)
@@ -97,7 +99,7 @@ if(_sds_build_commit STREQUAL "")
 endif()
 
 set(_sds_build_version "")
-if(DEFINED ENV{SDS_BUILD_VERSION} AND NOT "$ENV{SDS_BUILD_VERSION}" STREQUAL "")
+if(DEFINED ENV{SDS_BUILD_VERSION} AND NOT "$ENV{SDS_BUILD_VERSION}" STREQUAL "")  # cmake-lint: disable=W0106
     _sds_validate_version(_sds_build_version "$ENV{SDS_BUILD_VERSION}")
 endif()
 if(_sds_build_version STREQUAL "" AND NOT "${_sds_project_version}" STREQUAL "")
@@ -109,6 +111,7 @@ string(CONCAT _sds_build_info_content
         "#pragma once\n"
         "#define SDS_BUILD_COMMIT \"@_sds_build_commit@\"\n"
         "#define SDS_BUILD_VERSION \"@_sds_build_version@\"\n")
-file(CONFIGURE OUTPUT "${_sds_binary_dir}/generated/sds_build_info.h"
+file(CONFIGURE  # cmake-lint: disable=E1126
+        OUTPUT "${_sds_binary_dir}/generated/sds_build_info.h"
         CONTENT "${_sds_build_info_content}"
         @ONLY)
