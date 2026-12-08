@@ -17,7 +17,7 @@ namespace sds {
    */
   struct build_info_t {
     std::string commit;  ///< Lowercase hex git commit SHA (7..64 chars), or empty.
-    std::string version;  ///< Sanitized build version token (`[A-Za-z0-9.+_-]{1,64}`), or empty.
+    std::string version;  ///< Sanitized build version token (`[A-Za-z0-9.+_][A-Za-z0-9.+_-]{0,63}`), or empty.
   };
 
   /**
@@ -29,7 +29,7 @@ namespace sds {
   std::string sanitize_build_commit(std::string_view raw);
 
   /**
-   * @brief Validate and trim a build version token (`[A-Za-z0-9.+_-]{1,64}`).
+   * @brief Validate and trim a build version token (`[A-Za-z0-9.+_][A-Za-z0-9.+_-]{0,63}`).
    *
    * @param raw Candidate version string.
    * @return Sanitized version string, or empty string when invalid.

@@ -16,43 +16,57 @@ if(DEFINED ENV{TAG})
     set(GITHUB_TAG $ENV{TAG})
 endif()
 
-# Check if env vars are defined before attempting to access them, variables will be defined even if blank
-if((DEFINED ENV{BRANCH}) AND (DEFINED ENV{BUILD_VERSION}))  # cmake-lint: disable=W0106
-    if((DEFINED ENV{BRANCH}) AND (NOT $ENV{BUILD_VERSION} STREQUAL ""))
-        # If BRANCH is defined and BUILD_VERSION is not empty, then we are building from CI
-        # If BRANCH is master we are building a push/release build
-        MESSAGE("Got from CI '$ENV{BRANCH}' branch and version '$ENV{BUILD_VERSION}'")
-        set(PROJECT_VERSION $ENV{BUILD_VERSION})
-        string(REGEX REPLACE "^v" "" PROJECT_VERSION ${PROJECT_VERSION})  # remove the v prefix if it exists
-        set(CMAKE_PROJECT_VERSION ${PROJECT_VERSION})  # cpack will use this to set the binary versions
+if(CMAKE_SCRIPT_MODE_FILE)
+    if(NOT DEFINED PROJECT_VERSION)
+        set(PROJECT_VERSION "0.0.0")
     endif()
+endif()
+
+# Check if env vars are defined before attempting to access them, variables will be defined even if blank
+if(DEFINED ENV{BRANCH} AND NOT "$ENV{BRANCH}" STREQUAL "" AND DEFINED ENV{BUILD_VERSION} AND NOT "$ENV{BUILD_VERSION}" STREQUAL "")  # cmake-lint: disable=W0106
+    # If BRANCH is defined and BUILD_VERSION is not empty, then we are building from CI
+    # If BRANCH is master we are building a push/release build
+    MESSAGE("Got from CI '$ENV{BRANCH}' branch and version '$ENV{BUILD_VERSION}'")
+    set(PROJECT_VERSION "$ENV{BUILD_VERSION}")
+    string(REGEX REPLACE "^v" "" PROJECT_VERSION "${PROJECT_VERSION}")  # remove the v prefix if it exists
+    set(CMAKE_PROJECT_VERSION "${PROJECT_VERSION}")  # cpack will use this to set the binary versions
 else()
     # Generate Sunshine Version based of the git tag
     # https://github.com/nocnokneo/cmake-git-versioning-example/blob/master/LICENSE
-    find_package(Git)
+    if(CMAKE_SCRIPT_MODE_FILE)
+        find_program(GIT_EXECUTABLE NAMES git)
+    else()
+        find_package(Git)
+    endif()
     if(GIT_EXECUTABLE)
         MESSAGE("${CMAKE_SOURCE_DIR}")
         get_filename_component(SRC_DIR "${CMAKE_SOURCE_DIR}" DIRECTORY)
         #Get current Branch
         execute_process(
-                COMMAND ${GIT_EXECUTABLE} rev-parse --abbrev-ref HEAD
+                COMMAND "${GIT_EXECUTABLE}" -c "safe.directory=${CMAKE_SOURCE_DIR}" rev-parse --abbrev-ref HEAD
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
                 OUTPUT_VARIABLE GIT_DESCRIBE_BRANCH
-                RESULT_VARIABLE GIT_DESCRIBE_ERROR_CODE
+                RESULT_VARIABLE GIT_DESCRIBE_BRANCH_ERROR_CODE
                 OUTPUT_STRIP_TRAILING_WHITESPACE
         )
         # Gather current commit
         execute_process(
-                COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
+                COMMAND "${GIT_EXECUTABLE}" -c "safe.directory=${CMAKE_SOURCE_DIR}" rev-parse --short HEAD
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
                 OUTPUT_VARIABLE GIT_DESCRIBE_VERSION
                 RESULT_VARIABLE GIT_DESCRIBE_ERROR_CODE
                 OUTPUT_STRIP_TRAILING_WHITESPACE
         )
         # Check if Dirty
         execute_process(
-                COMMAND ${GIT_EXECUTABLE} diff --quiet --exit-code
+                COMMAND "${GIT_EXECUTABLE}" -c "safe.directory=${CMAKE_SOURCE_DIR}" diff --quiet --exit-code
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
                 RESULT_VARIABLE GIT_IS_DIRTY
                 OUTPUT_STRIP_TRAILING_WHITESPACE
         )
+        if(GIT_DESCRIBE_BRANCH_ERROR_CODE)
+            set(GIT_DESCRIBE_ERROR_CODE "${GIT_DESCRIBE_BRANCH_ERROR_CODE}")
+        endif()
         if(NOT GIT_DESCRIBE_ERROR_CODE)
             MESSAGE("Sunshine Branch: ${GIT_DESCRIBE_BRANCH}")
             if(NOT GIT_DESCRIBE_BRANCH STREQUAL "master")
@@ -153,63 +167,12 @@ list(APPEND SUNSHINE_DEFINITIONS PROJECT_VERSION_COMMIT="${GITHUB_COMMIT}")
 
 # Write commit/version to a dedicated header instead of SUNSHINE_DEFINITIONS so updating
 # commit metadata during incremental builds recompiles only src/sds/build_info.cpp.
-function(_sds_validate_commit out_var raw_val)
-    string(STRIP "${raw_val}" _val)
-    string(TOLOWER "${_val}" _val)
-    string(LENGTH "${_val}" _len)
-    if(_val MATCHES "^[0-9a-f]+$" AND _len GREATER_EQUAL 7 AND _len LESS_EQUAL 64)
-        set(${out_var} "${_val}" PARENT_SCOPE)
-    else()
-        set(${out_var} "" PARENT_SCOPE)
-    endif()
-endfunction()
-
-function(_sds_validate_version out_var raw_val)
-    string(STRIP "${raw_val}" _val)
-    string(LENGTH "${_val}" _len)
-    if(_val MATCHES "^[A-Za-z0-9.+_-]+$" AND _len GREATER_EQUAL 1 AND _len LESS_EQUAL 64)
-        set(${out_var} "${_val}" PARENT_SCOPE)
-    else()
-        set(${out_var} "" PARENT_SCOPE)
-    endif()
-endfunction()
-
-set(_sds_build_commit "")
-if(DEFINED ENV{SDS_BUILD_COMMIT} AND NOT "$ENV{SDS_BUILD_COMMIT}" STREQUAL "")
-    _sds_validate_commit(_sds_build_commit "$ENV{SDS_BUILD_COMMIT}")
+if(NOT DEFINED SDS_SOURCE_DIR)
+    set(SDS_SOURCE_DIR "${CMAKE_SOURCE_DIR}")
 endif()
-if(_sds_build_commit STREQUAL "" AND DEFINED GITHUB_COMMIT AND NOT "${GITHUB_COMMIT}" STREQUAL "")
-    _sds_validate_commit(_sds_build_commit "${GITHUB_COMMIT}")
+if(NOT DEFINED SDS_BINARY_DIR)
+    set(SDS_BINARY_DIR "${CMAKE_BINARY_DIR}")
 endif()
-if(_sds_build_commit STREQUAL "")
-    find_package(Git QUIET)
-    if(GIT_EXECUTABLE)
-        execute_process(
-                COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
-                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-                OUTPUT_VARIABLE _sds_git_head
-                RESULT_VARIABLE _sds_git_rc
-                ERROR_QUIET
-                OUTPUT_STRIP_TRAILING_WHITESPACE
-        )
-        if(_sds_git_rc EQUAL 0)
-            _sds_validate_commit(_sds_build_commit "${_sds_git_head}")
-        endif()
-    endif()
-endif()
-
-set(_sds_build_version "")
-if(DEFINED ENV{SDS_BUILD_VERSION} AND NOT "$ENV{SDS_BUILD_VERSION}" STREQUAL "")
-    _sds_validate_version(_sds_build_version "$ENV{SDS_BUILD_VERSION}")
-elseif(DEFINED PROJECT_VERSION AND NOT "${PROJECT_VERSION}" STREQUAL "")
-    _sds_validate_version(_sds_build_version "${PROJECT_VERSION}")
-endif()
-
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
-string(CONCAT _sds_build_info_content
-        "#pragma once\n"
-        "#define SDS_BUILD_COMMIT \"@_sds_build_commit@\"\n"
-        "#define SDS_BUILD_VERSION \"@_sds_build_version@\"\n")
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/sds_build_info.h"
-        CONTENT "${_sds_build_info_content}"
-        @ONLY)
+set(SDS_PROJECT_VERSION "${PROJECT_VERSION}")
+set(SDS_GITHUB_COMMIT "${GITHUB_COMMIT}")
+include("${CMAKE_CURRENT_LIST_DIR}/generate_sds_build_info.cmake")
