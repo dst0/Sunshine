@@ -824,10 +824,20 @@ namespace proc {
   }
 
   namespace {
+    /**
+     * @brief Join a relative asset filename onto `config::assets_dir()` without duplicate separators.
+     *
+     * @param relative Asset filename relative to `config::assets_dir()`.
+     * @return Full asset file path.
+     */
     std::string asset_file_path(std::string_view relative) {
       const auto &base = config::assets_dir();
-      if (base == "/") {
-        return "/" + std::string {relative};
+#ifdef _WIN32
+      if (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
+#else
+      if (!base.empty() && base.back() == '/') {
+#endif
+        return base + std::string {relative};
       }
       return base + "/" + std::string {relative};
     }

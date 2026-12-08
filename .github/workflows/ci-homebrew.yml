@@ -195,7 +195,7 @@ jobs:
       - run: echo "::remove-matcher owner=gcc-strip3::"
 
       - name: Run Homebrew tests
-        if: matrix.release != true
+        if: matrix.release != true && github.repository == 'SunshineStream/Sunshine'
         env:
           ACTION_TESTPATH: ${{ steps.test.outputs.testpath }}
         run: |
@@ -260,6 +260,7 @@ jobs:
         if: >-
           always() &&
           matrix.release != true &&
+          github.repository == 'SunshineStream/Sunshine' &&
           (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -306,17 +307,17 @@ jobs:
 
           # update livecheck to check for latest stable or pre-release
           # shellcheck disable=SC1004
-          sed -i '/strategy :github_latest do |json, regex|/,/^    end$/c\
-              strategy :github_releases do |json, regex|\
-                json.map do |release|\
-                  next if release["draft"]\
+          sed -i '/strategy :github_latest do |json, regex|/,/^      end$/c\
+                strategy :github_releases do |json, regex|\
+                  json.map do |release|\
+                    next if release["draft"]\
           \
-                  match = release["tag_name"]&.match(regex)\
-                  next if match.blank?\
+                    match = release["tag_name"]&.match(regex)\
+                    next if match.blank?\
           \
-                  match[1]\
-                end\
-              end' $formula_file
+                    match[1]\
+                  end\
+                end' $formula_file
 
       - name: Upload Artifacts (Beta)
         if: matrix.release

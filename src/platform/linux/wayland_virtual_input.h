@@ -3,6 +3,9 @@
  */
 #pragma once
 
+#include "virtual-keyboard-unstable-v1.h"
+#include "wlr-virtual-pointer-unstable-v1.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -12,21 +15,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <linux/input-event-codes.h>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
-
-#include <linux/input-event-codes.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 #include <wayland-client.h>
-
-#include "virtual-keyboard-unstable-v1.h"
-#include "wlr-virtual-pointer-unstable-v1.h"
 
 namespace platf::wayland_virtual_input {
   /** @brief Validate SUNSHINE_PRIVATE_WAYLAND_INPUT / WAYLAND_DISPLAY confinement under /run/user/<uid>/<instance>-wayland/. */
@@ -99,113 +98,219 @@ namespace platf::wayland_virtual_input {
 
   /** @brief Translate a Moonlight Windows virtual key into a Linux evdev keycode. */
   inline std::uint32_t vk_to_evdev(std::uint16_t vk, bool extended) {
-    if (vk >= 0x31 && vk <= 0x39) return KEY_1 + (vk - 0x31);
-    if (vk == 0x30) return KEY_0;
-    if (vk >= 0x70 && vk <= 0x79) return KEY_F1 + (vk - 0x70);
-    if (vk == 0x7A) return KEY_F11;
-    if (vk == 0x7B) return KEY_F12;
-    if (vk >= 0x7C && vk <= 0x87) return KEY_F13 + (vk - 0x7C);
+    if (vk >= 0x31 && vk <= 0x39) {
+      return KEY_1 + (vk - 0x31);
+    }
+    if (vk == 0x30) {
+      return KEY_0;
+    }
+    if (vk >= 0x70 && vk <= 0x79) {
+      return KEY_F1 + (vk - 0x70);
+    }
+    if (vk == 0x7A) {
+      return KEY_F11;
+    }
+    if (vk == 0x7B) {
+      return KEY_F12;
+    }
+    if (vk >= 0x7C && vk <= 0x87) {
+      return KEY_F13 + (vk - 0x7C);
+    }
 
     switch (vk) {
-      case 0x41: return KEY_A;
-      case 0x42: return KEY_B;
-      case 0x43: return KEY_C;
-      case 0x44: return KEY_D;
-      case 0x45: return KEY_E;
-      case 0x46: return KEY_F;
-      case 0x47: return KEY_G;
-      case 0x48: return KEY_H;
-      case 0x49: return KEY_I;
-      case 0x4A: return KEY_J;
-      case 0x4B: return KEY_K;
-      case 0x4C: return KEY_L;
-      case 0x4D: return KEY_M;
-      case 0x4E: return KEY_N;
-      case 0x4F: return KEY_O;
-      case 0x50: return KEY_P;
-      case 0x51: return KEY_Q;
-      case 0x52: return KEY_R;
-      case 0x53: return KEY_S;
-      case 0x54: return KEY_T;
-      case 0x55: return KEY_U;
-      case 0x56: return KEY_V;
-      case 0x57: return KEY_W;
-      case 0x58: return KEY_X;
-      case 0x59: return KEY_Y;
-      case 0x5A: return KEY_Z;
+      case 0x41:
+        return KEY_A;
+      case 0x42:
+        return KEY_B;
+      case 0x43:
+        return KEY_C;
+      case 0x44:
+        return KEY_D;
+      case 0x45:
+        return KEY_E;
+      case 0x46:
+        return KEY_F;
+      case 0x47:
+        return KEY_G;
+      case 0x48:
+        return KEY_H;
+      case 0x49:
+        return KEY_I;
+      case 0x4A:
+        return KEY_J;
+      case 0x4B:
+        return KEY_K;
+      case 0x4C:
+        return KEY_L;
+      case 0x4D:
+        return KEY_M;
+      case 0x4E:
+        return KEY_N;
+      case 0x4F:
+        return KEY_O;
+      case 0x50:
+        return KEY_P;
+      case 0x51:
+        return KEY_Q;
+      case 0x52:
+        return KEY_R;
+      case 0x53:
+        return KEY_S;
+      case 0x54:
+        return KEY_T;
+      case 0x55:
+        return KEY_U;
+      case 0x56:
+        return KEY_V;
+      case 0x57:
+        return KEY_W;
+      case 0x58:
+        return KEY_X;
+      case 0x59:
+        return KEY_Y;
+      case 0x5A:
+        return KEY_Z;
 
-      case 0x60: return KEY_KP0;
-      case 0x61: return KEY_KP1;
-      case 0x62: return KEY_KP2;
-      case 0x63: return KEY_KP3;
-      case 0x64: return KEY_KP4;
-      case 0x65: return KEY_KP5;
-      case 0x66: return KEY_KP6;
-      case 0x67: return KEY_KP7;
-      case 0x68: return KEY_KP8;
-      case 0x69: return KEY_KP9;
+      case 0x60:
+        return KEY_KP0;
+      case 0x61:
+        return KEY_KP1;
+      case 0x62:
+        return KEY_KP2;
+      case 0x63:
+        return KEY_KP3;
+      case 0x64:
+        return KEY_KP4;
+      case 0x65:
+        return KEY_KP5;
+      case 0x66:
+        return KEY_KP6;
+      case 0x67:
+        return KEY_KP7;
+      case 0x68:
+        return KEY_KP8;
+      case 0x69:
+        return KEY_KP9;
 
-      case 0x08: return KEY_BACKSPACE;
-      case 0x09: return KEY_TAB;
-      case 0x0D: return extended ? KEY_KPENTER : KEY_ENTER;
+      case 0x08:
+        return KEY_BACKSPACE;
+      case 0x09:
+        return KEY_TAB;
+      case 0x0D:
+        return extended ? KEY_KPENTER : KEY_ENTER;
       case 0x10:
-      case 0xA0: return KEY_LEFTSHIFT;
-      case 0xA1: return KEY_RIGHTSHIFT;
+      case 0xA0:
+        return KEY_LEFTSHIFT;
+      case 0xA1:
+        return KEY_RIGHTSHIFT;
       case 0x11:
-      case 0xA2: return KEY_LEFTCTRL;
-      case 0xA3: return KEY_RIGHTCTRL;
+      case 0xA2:
+        return KEY_LEFTCTRL;
+      case 0xA3:
+        return KEY_RIGHTCTRL;
       case 0x12:
-      case 0xA4: return KEY_LEFTALT;
-      case 0xA5: return KEY_RIGHTALT;
-      case 0x13: return KEY_PAUSE;
-      case 0x14: return KEY_CAPSLOCK;
-      case 0x1B: return KEY_ESC;
-      case 0x20: return KEY_SPACE;
-      case 0x21: return KEY_PAGEUP;
-      case 0x22: return KEY_PAGEDOWN;
-      case 0x23: return KEY_END;
-      case 0x24: return KEY_HOME;
-      case 0x25: return KEY_LEFT;
-      case 0x26: return KEY_UP;
-      case 0x27: return KEY_RIGHT;
-      case 0x28: return KEY_DOWN;
-      case 0x2C: return KEY_SYSRQ;
-      case 0x2D: return KEY_INSERT;
-      case 0x2E: return KEY_DELETE;
-      case 0x5B: return KEY_LEFTMETA;
-      case 0x5C: return KEY_RIGHTMETA;
-      case 0x5D: return KEY_COMPOSE;
-      case 0x6A: return KEY_KPASTERISK;
-      case 0x6B: return KEY_KPPLUS;
-      case 0x6D: return KEY_KPMINUS;
-      case 0x6E: return KEY_KPDOT;
-      case 0x6F: return KEY_KPSLASH;
-      case 0x90: return KEY_NUMLOCK;
-      case 0x91: return KEY_SCROLLLOCK;
-      case 0xAD: return KEY_MUTE;
-      case 0xAE: return KEY_VOLUMEDOWN;
-      case 0xAF: return KEY_VOLUMEUP;
-      case 0xB0: return KEY_NEXTSONG;
-      case 0xB1: return KEY_PREVIOUSSONG;
-      case 0xB2: return KEY_STOPCD;
-      case 0xB3: return KEY_PLAYPAUSE;
-      case 0xBA: return KEY_SEMICOLON;
-      case 0xBB: return KEY_EQUAL;
-      case 0xBC: return KEY_COMMA;
-      case 0xBD: return KEY_MINUS;
-      case 0xBE: return KEY_DOT;
-      case 0xBF: return KEY_SLASH;
-      case 0xC0: return KEY_GRAVE;
-      case 0xDB: return KEY_LEFTBRACE;
-      case 0xDC: return KEY_BACKSLASH;
-      case 0xDD: return KEY_RIGHTBRACE;
-      case 0xDE: return KEY_APOSTROPHE;
-      case 0xE2: return KEY_102ND;
-      case 0x100: return KEY_UNDO;
-      case 0x101: return KEY_CUT;
-      case 0x102: return KEY_COPY;
-      case 0x103: return KEY_PASTE;
-      default: return 0;
+      case 0xA4:
+        return KEY_LEFTALT;
+      case 0xA5:
+        return KEY_RIGHTALT;
+      case 0x13:
+        return KEY_PAUSE;
+      case 0x14:
+        return KEY_CAPSLOCK;
+      case 0x1B:
+        return KEY_ESC;
+      case 0x20:
+        return KEY_SPACE;
+      case 0x21:
+        return KEY_PAGEUP;
+      case 0x22:
+        return KEY_PAGEDOWN;
+      case 0x23:
+        return KEY_END;
+      case 0x24:
+        return KEY_HOME;
+      case 0x25:
+        return KEY_LEFT;
+      case 0x26:
+        return KEY_UP;
+      case 0x27:
+        return KEY_RIGHT;
+      case 0x28:
+        return KEY_DOWN;
+      case 0x2C:
+        return KEY_SYSRQ;
+      case 0x2D:
+        return KEY_INSERT;
+      case 0x2E:
+        return KEY_DELETE;
+      case 0x5B:
+        return KEY_LEFTMETA;
+      case 0x5C:
+        return KEY_RIGHTMETA;
+      case 0x5D:
+        return KEY_COMPOSE;
+      case 0x6A:
+        return KEY_KPASTERISK;
+      case 0x6B:
+        return KEY_KPPLUS;
+      case 0x6D:
+        return KEY_KPMINUS;
+      case 0x6E:
+        return KEY_KPDOT;
+      case 0x6F:
+        return KEY_KPSLASH;
+      case 0x90:
+        return KEY_NUMLOCK;
+      case 0x91:
+        return KEY_SCROLLLOCK;
+      case 0xAD:
+        return KEY_MUTE;
+      case 0xAE:
+        return KEY_VOLUMEDOWN;
+      case 0xAF:
+        return KEY_VOLUMEUP;
+      case 0xB0:
+        return KEY_NEXTSONG;
+      case 0xB1:
+        return KEY_PREVIOUSSONG;
+      case 0xB2:
+        return KEY_STOPCD;
+      case 0xB3:
+        return KEY_PLAYPAUSE;
+      case 0xBA:
+        return KEY_SEMICOLON;
+      case 0xBB:
+        return KEY_EQUAL;
+      case 0xBC:
+        return KEY_COMMA;
+      case 0xBD:
+        return KEY_MINUS;
+      case 0xBE:
+        return KEY_DOT;
+      case 0xBF:
+        return KEY_SLASH;
+      case 0xC0:
+        return KEY_GRAVE;
+      case 0xDB:
+        return KEY_LEFTBRACE;
+      case 0xDC:
+        return KEY_BACKSLASH;
+      case 0xDD:
+        return KEY_RIGHTBRACE;
+      case 0xDE:
+        return KEY_APOSTROPHE;
+      case 0xE2:
+        return KEY_102ND;
+      case 0x100:
+        return KEY_UNDO;
+      case 0x101:
+        return KEY_CUT;
+      case 0x102:
+        return KEY_COPY;
+      case 0x103:
+        return KEY_PASTE;
+      default:
+        return 0;
     }
   }
 
@@ -227,16 +332,21 @@ namespace platf::wayland_virtual_input {
       } else if ((c0 & 0xE0) == 0xC0 && i + 1 < size && (p[i + 1] & 0xC0) == 0x80) {
         cp = ((c0 & 0x1FU) << 6) | (p[i + 1] & 0x3FU);
         len = 2;
-        if (cp < 0x80) cp = 0;
+        if (cp < 0x80) {
+          cp = 0;
+        }
       } else if ((c0 & 0xF0) == 0xE0 && i + 2 < size && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
         cp = ((c0 & 0x0FU) << 12) | ((p[i + 1] & 0x3FU) << 6) | (p[i + 2] & 0x3FU);
         len = 3;
-        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0;
-      } else if ((c0 & 0xF8) == 0xF0 && i + 3 < size && (p[i + 1] & 0xC0) == 0x80 &&
-                 (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+          cp = 0;
+        }
+      } else if ((c0 & 0xF8) == 0xF0 && i + 3 < size && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
         cp = ((c0 & 0x07U) << 18) | ((p[i + 1] & 0x3FU) << 12) | ((p[i + 2] & 0x3FU) << 6) | (p[i + 3] & 0x3FU);
         len = 4;
-        if (cp < 0x10000 || cp > 0x10FFFF) cp = 0;
+        if (cp < 0x10000 || cp > 0x10FFFF) {
+          cp = 0;
+        }
       } else {
         ++i;
         continue;
@@ -398,14 +508,12 @@ namespace platf::wayland_virtual_input {
       const auto uid = geteuid();
       std::string dir_path;
       std::string sock_path;
-      if (!target || !display ||
-          !validate_private_socket_paths(uid, target, display, xdg_runtime ? xdg_runtime : "", &dir_path, &sock_path)) {
+      if (!target || !display || !validate_private_socket_paths(uid, target, display, xdg_runtime ? xdg_runtime : "", &dir_path, &sock_path)) {
         return;
       }
 
       struct stat dir {}, sock {};
-      if (lstat(dir_path.c_str(), &dir) != 0 || !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0077) != 0 ||
-          lstat(sock_path.c_str(), &sock) != 0 || !S_ISSOCK(sock.st_mode) || sock.st_uid != uid || (sock.st_mode & 0077) != 0) {
+      if (lstat(dir_path.c_str(), &dir) != 0 || !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0077) != 0 || lstat(sock_path.c_str(), &sock) != 0 || !S_ISSOCK(sock.st_mode) || sock.st_uid != uid || (sock.st_mode & 0077) != 0) {
         return;
       }
 
@@ -430,7 +538,8 @@ namespace platf::wayland_virtual_input {
             );
           }
         },
-        .global_remove = [](void *, wl_registry *, std::uint32_t) {},
+        .global_remove = [](void *, wl_registry *, std::uint32_t) {
+        },
       };
 
       registry_ = wl_display_get_registry(display_.get());
@@ -471,7 +580,9 @@ namespace platf::wayland_virtual_input {
 
     void move(int dx, int dy) {
       const std::lock_guard lock {mutex_};
-      if (!pointer_) return;
+      if (!pointer_) {
+        return;
+      }
       zwlr_virtual_pointer_v1_motion(
         pointer_,
         now_ms(),
@@ -484,7 +595,9 @@ namespace platf::wayland_virtual_input {
 
     void absolute(float x, float y, int width, int height) {
       const std::lock_guard lock {mutex_};
-      if (!pointer_ || !std::isfinite(x) || !std::isfinite(y)) return;
+      if (!pointer_ || !std::isfinite(x) || !std::isfinite(y)) {
+        return;
+      }
       const std::uint32_t w = width > 0 ? static_cast<std::uint32_t>(width) : 1920u;
       const std::uint32_t h = height > 0 ? static_cast<std::uint32_t>(height) : 1080u;
       const auto cx = static_cast<std::uint32_t>(std::clamp(x, 0.f, static_cast<float>(w - 1)));
@@ -497,7 +610,9 @@ namespace platf::wayland_virtual_input {
     void button(int button, bool release) {
       constexpr std::array<std::uint32_t, 5> buttons {BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, BTN_EXTRA};
       const std::lock_guard lock {mutex_};
-      if (!pointer_ || button < 1 || button > static_cast<int>(buttons.size())) return;
+      if (!pointer_ || button < 1 || button > static_cast<int>(buttons.size())) {
+        return;
+      }
       zwlr_virtual_pointer_v1_button(
         pointer_,
         now_ms(),
@@ -510,12 +625,16 @@ namespace platf::wayland_virtual_input {
 
     void scroll(int distance, bool horizontal) {
       const std::lock_guard lock {mutex_};
-      if (!pointer_) return;
+      if (!pointer_) {
+        return;
+      }
       auto &remainder = horizontal ? horizontal_remainder_ : vertical_remainder_;
       const int total = remainder + std::clamp(distance, -32767, 32767);
       const int steps = total / 120;
       remainder = total % 120;
-      if (!steps) return;
+      if (!steps) {
+        return;
+      }
       // Positive Moonlight vertical distance scrolls up (negative Wayland axis).
       const int signed_steps = horizontal ? steps : -steps;
       const auto axis = horizontal ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL;
@@ -528,9 +647,13 @@ namespace platf::wayland_virtual_input {
 
     void key(std::uint16_t vk, bool release, bool extended) {
       const std::lock_guard lock {mutex_};
-      if (!keyboard_) return;
+      if (!keyboard_) {
+        return;
+      }
       const auto ev = vk_to_evdev(vk, extended);
-      if (!ev) return;
+      if (!ev) {
+        return;
+      }
       zwp_virtual_keyboard_v1_key(
         keyboard_,
         now_ms(),
@@ -544,9 +667,13 @@ namespace platf::wayland_virtual_input {
 
     void unicode(const char *utf8, int size) {
       const auto cps = decode_utf8_codepoints(utf8, size);
-      if (cps.empty()) return;
+      if (cps.empty()) {
+        return;
+      }
       const std::lock_guard lock {mutex_};
-      if (!keyboard_) return;
+      if (!keyboard_) {
+        return;
+      }
       constexpr std::uint32_t unicode_evdev_key = 240;  // KEY_UNKNOWN -> XKB <I248> (240 + 8)
       for (const auto cp : cps) {
         if (last_unicode_cp_ != cp) {
@@ -566,27 +693,34 @@ namespace platf::wayland_virtual_input {
   private:
     struct wl_disconnect_t {
       void operator()(wl_display *d) const {
-        if (d) wl_display_disconnect(d);
+        if (d) {
+          wl_display_disconnect(d);
+        }
       }
     };
 
     static std::uint32_t now_ms() {
       const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()
-      ).count();
+                        std::chrono::steady_clock::now().time_since_epoch()
+      )
+                        .count();
       return static_cast<std::uint32_t>(ms & 0xFFFFFFFFu);
     }
 
     bool upload_keymap(const std::string &keymap) {
       const int fd = memfd_create("sds-xkb-keymap", MFD_CLOEXEC);
-      if (fd < 0) return false;
+      if (fd < 0) {
+        return false;
+      }
       const std::size_t len = keymap.size() + 1;  // Include trailing NUL for XKB clients.
       std::size_t off = 0;
       bool ok = true;
       while (off < len) {
         const ssize_t n = ::write(fd, keymap.c_str() + off, len - off);
         if (n < 0) {
-          if (errno == EINTR) continue;
+          if (errno == EINTR) {
+            continue;
+          }
           ok = false;
           break;
         }
@@ -603,31 +737,63 @@ namespace platf::wayland_virtual_input {
 
     void update_modifiers(std::uint32_t ev, bool release) {
       auto set_bit = [&](std::uint32_t &mask, std::uint32_t bit, bool down) {
-        if (down) mask |= bit;
-        else mask &= ~bit;
+        if (down) {
+          mask |= bit;
+        } else {
+          mask &= ~bit;
+        }
       };
       switch (ev) {
-        case KEY_LEFTSHIFT: set_bit(lr_mod_bits_, 1u << 0, !release); break;
-        case KEY_RIGHTSHIFT: set_bit(lr_mod_bits_, 1u << 1, !release); break;
-        case KEY_LEFTCTRL: set_bit(lr_mod_bits_, 1u << 2, !release); break;
-        case KEY_RIGHTCTRL: set_bit(lr_mod_bits_, 1u << 3, !release); break;
-        case KEY_LEFTALT: set_bit(lr_mod_bits_, 1u << 4, !release); break;
-        case KEY_RIGHTALT: set_bit(lr_mod_bits_, 1u << 5, !release); break;
-        case KEY_LEFTMETA: set_bit(lr_mod_bits_, 1u << 6, !release); break;
-        case KEY_RIGHTMETA: set_bit(lr_mod_bits_, 1u << 7, !release); break;
+        case KEY_LEFTSHIFT:
+          set_bit(lr_mod_bits_, 1u << 0, !release);
+          break;
+        case KEY_RIGHTSHIFT:
+          set_bit(lr_mod_bits_, 1u << 1, !release);
+          break;
+        case KEY_LEFTCTRL:
+          set_bit(lr_mod_bits_, 1u << 2, !release);
+          break;
+        case KEY_RIGHTCTRL:
+          set_bit(lr_mod_bits_, 1u << 3, !release);
+          break;
+        case KEY_LEFTALT:
+          set_bit(lr_mod_bits_, 1u << 4, !release);
+          break;
+        case KEY_RIGHTALT:
+          set_bit(lr_mod_bits_, 1u << 5, !release);
+          break;
+        case KEY_LEFTMETA:
+          set_bit(lr_mod_bits_, 1u << 6, !release);
+          break;
+        case KEY_RIGHTMETA:
+          set_bit(lr_mod_bits_, 1u << 7, !release);
+          break;
         case KEY_CAPSLOCK:
-          if (!release) mods_locked_ ^= (1u << 1);  // Lock
+          if (!release) {
+            mods_locked_ ^= (1u << 1);  // Lock
+          }
           break;
         case KEY_NUMLOCK:
-          if (!release) mods_locked_ ^= (1u << 4);  // Mod2
+          if (!release) {
+            mods_locked_ ^= (1u << 4);  // Mod2
+          }
           break;
-        default: break;
+        default:
+          break;
       }
       mods_depressed_ = 0;
-      if (lr_mod_bits_ & ((1u << 0) | (1u << 1))) mods_depressed_ |= (1u << 0);  // Shift
-      if (lr_mod_bits_ & ((1u << 2) | (1u << 3))) mods_depressed_ |= (1u << 2);  // Control
-      if (lr_mod_bits_ & ((1u << 4) | (1u << 5))) mods_depressed_ |= (1u << 3);  // Mod1
-      if (lr_mod_bits_ & ((1u << 6) | (1u << 7))) mods_depressed_ |= (1u << 6);  // Mod4
+      if (lr_mod_bits_ & ((1u << 0) | (1u << 1))) {
+        mods_depressed_ |= (1u << 0);  // Shift
+      }
+      if (lr_mod_bits_ & ((1u << 2) | (1u << 3))) {
+        mods_depressed_ |= (1u << 2);  // Control
+      }
+      if (lr_mod_bits_ & ((1u << 4) | (1u << 5))) {
+        mods_depressed_ |= (1u << 3);  // Mod1
+      }
+      if (lr_mod_bits_ & ((1u << 6) | (1u << 7))) {
+        mods_depressed_ |= (1u << 6);  // Mod4
+      }
     }
 
     void reset_all() {

@@ -27,16 +27,20 @@ class Sunshine < Formula
   head "@GITHUB_CLONE_URL@", branch: "@GITHUB_DEFAULT_BRANCH@"
 
   # https://docs.brew.sh/Brew-Livecheck#githublatest-strategy-block
-  livecheck do
-    # Only the upstream repository publishes GitHub releases; on a fork in CI the github_latest lookup returns 404.
-    skip "No GitHub releases outside the upstream repository" if ENV.key?("GITHUB_REPOSITORY") && !ENV["GITHUB_REPOSITORY"].empty? && ENV["GITHUB_REPOSITORY"] != "SunshineStream/Sunshine"
-    url :stable
-    regex(/^v?(\d+\.\d+\.\d+)$/i)
-    strategy :github_latest do |json, regex|
-      match = json["tag_name"]&.match(regex)
-      next if match.blank?
+  if IS_UPSTREAM_REPO
+    livecheck do
+      url :stable
+      regex(/^v?(\d+\.\d+\.\d+)$/i)
+      strategy :github_latest do |json, regex|
+        match = json["tag_name"]&.match(regex)
+        next if match.blank?
 
-      match[1]
+        match[1]
+      end
+    end
+  else
+    livecheck do
+      skip "No GitHub releases outside the upstream repository"
     end
   end
 

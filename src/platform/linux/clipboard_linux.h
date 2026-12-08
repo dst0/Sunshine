@@ -169,6 +169,17 @@ namespace sds::clipboard {
       void record_own_write(std::string marker_mime, std::shared_ptr<owned_t> owned = {});
 
       /**
+       * @brief Update the owned payload stored for a pending own-selection marker.
+       *
+       * Replaces the pre-completion snapshot in `pending_own_markers` once a live lazy offer
+       * finishes staging its files or image descriptor.
+       *
+       * @param marker_mime Unique marker MIME identifying the pending entry.
+       * @param updated Completed payload to store.
+       */
+      void update_own_offer(std::string_view marker_mime, std::shared_ptr<owned_t> updated);
+
+      /**
        * @brief Consume a null selection event if it corresponds to an outstanding own clear.
        *
        * @return True when the null selection was an expected echo of our own clear.
@@ -190,6 +201,25 @@ namespace sds::clipboard {
         std::string_view active_marker = {}
       );
     };
+
+    /**
+     * @brief Return whether a matched compositor echo may restore backend ownership.
+     *
+     * Rejects echoes belonging to superseded data sources whose marker MIME does not match
+     * the currently active source marker.
+     *
+     * @param owning Current backend ownership state.
+     * @param has_source Whether the backend currently holds a live data source.
+     * @param active_source_marker Marker MIME of the live data source, or empty when none.
+     * @param matched_owned Payload matched in `own_selection_tracker_t`.
+     * @return True when ownership should be restored from `matched_owned`.
+     */
+    bool should_restore_own_selection(
+      bool owning,
+      bool has_source,
+      std::string_view active_source_marker,
+      const std::shared_ptr<owned_t> &matched_owned
+    );
 
     /**
      * @brief Create the Wayland wlr-data-control clipboard backend (own connection to WAYLAND_DISPLAY).

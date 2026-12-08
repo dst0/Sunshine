@@ -47,10 +47,10 @@ extern "C" {
 #endif
 
 #ifdef SUNSHINE_BUILD_WAYLAND
+  #include "platform/linux/graphics.h"
+
   #include <drm_fourcc.h>
   #include <sys/stat.h>
-
-  #include "platform/linux/graphics.h"
 #endif
 
 using namespace std::literals;
@@ -1606,8 +1606,8 @@ namespace video {
       last_probed_config_av1_mode = default_probe_snapshot.config_av1_mode;
     }
 
-    bool linux_has_nvidia_adapter() {
 #if defined(__linux__) || defined(linux) || defined(__linux) || defined(__FreeBSD__)
+    bool linux_has_nvidia_adapter() {
       std::error_code ec;
       if (std::filesystem::exists("/dev/nvidiactl", ec)) {
         return true;
@@ -1618,10 +1618,8 @@ namespace video {
         }
       }
       return false;
-#else
-      return true;
-#endif
     }
+#endif
   }  // namespace
 
   std::vector<std::string> available_encoders() {
@@ -1679,12 +1677,7 @@ namespace video {
       session_hevc_requested = false;
       session_adapter_overridden = false;
       const auto current_dev = platf::resolve_render_device();
-      if (last_probe_used_override &&
-          default_probe_snapshot.valid &&
-          default_probe_snapshot.render_device == current_dev &&
-          default_probe_snapshot.config_encoder == config::video.encoder &&
-          default_probe_snapshot.config_hevc_mode == config::video.hevc_mode &&
-          default_probe_snapshot.config_av1_mode == config::video.av1_mode) {
+      if (last_probe_used_override && default_probe_snapshot.valid && default_probe_snapshot.render_device == current_dev && default_probe_snapshot.config_encoder == config::video.encoder && default_probe_snapshot.config_hevc_mode == config::video.hevc_mode && default_probe_snapshot.config_av1_mode == config::video.av1_mode) {
         restore_default_snapshot_unlocked();
       } else if (last_probe_used_override) {
         chosen_encoder = nullptr;
@@ -2255,10 +2248,7 @@ namespace video {
       int logical_w,
       int logical_h
     ) {
-      if (encoder.name != "vaapi"sv ||
-          !encoder.hevc[encoder_t::PASSED] ||
-          !encoder.hevc[encoder_t::DYNAMIC_RANGE] ||
-          config.videoFormat != 1) {
+      if (encoder.name != "vaapi"sv || !encoder.hevc[encoder_t::PASSED] || !encoder.hevc[encoder_t::DYNAMIC_RANGE] || config.videoFormat != 1) {
         BOOST_LOG(error) << "Packed YCoCg-R P010 requires VAAPI HEVC 10-bit support"sv;
         return std::nullopt;
       }
@@ -3536,8 +3526,7 @@ namespace video {
               pkt.serial = cur_shape.serial;
               pkt.hot_x = cur_shape.hot_x;
               pkt.hot_y = cur_shape.hot_y;
-              if (cur_shape.visible && !cur_shape.bgra.empty() &&
-                  cur_shape.width > 0 && cur_shape.height > 0) {
+              if (cur_shape.visible && !cur_shape.bgra.empty() && cur_shape.width > 0 && cur_shape.height > 0) {
                 pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
                 pkt.width = cur_shape.width;
                 pkt.height = cur_shape.height;
@@ -3564,9 +3553,7 @@ namespace video {
           }
           if (use_dmabuf_capture && img->is_vram_only) {
             auto *desc = dynamic_cast<egl::img_descriptor_t *>(img.get());
-            if (desc && desc->sd.fds[0] >= 0 && desc->sd.width > 0 && desc->sd.height > 0 &&
-                desc->sd.pitches[0] >= static_cast<std::uint32_t>(desc->sd.width) * 4u &&
-                (desc->sd.fourcc == DRM_FORMAT_XRGB8888 || desc->sd.fourcc == DRM_FORMAT_ARGB8888)) {
+            if (desc && desc->sd.fds[0] >= 0 && desc->sd.width > 0 && desc->sd.height > 0 && desc->sd.pitches[0] >= static_cast<std::uint32_t>(desc->sd.width) * 4u && (desc->sd.fourcc == DRM_FORMAT_XRGB8888 || desc->sd.fourcc == DRM_FORMAT_ARGB8888)) {
               struct stat st {};
               std::uint64_t dev = 0;
               std::uint64_t ino = 0;
@@ -3614,8 +3601,7 @@ namespace video {
             }
           } else
 #endif
-          if (!img->is_vram_only && img->data && img->pixel_pitch == 4 &&
-              img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {
+            if (!img->is_vram_only && img->data && img->pixel_pitch == 4 && img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {
             const auto tp = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
             const auto ts = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count();
             sds::submit_lossless_bgra_frame_shared(

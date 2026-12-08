@@ -7,12 +7,18 @@
 
 #ifdef SUNSHINE_BUILD_WAYLAND
 
+  #include "src/config.h"
+  #include "src/logging.h"
+  #include "src/utility.h"
+
   #include <algorithm>
   #include <cerrno>
   #include <chrono>
   #include <cstdint>
   #include <cstring>
   #include <deque>
+  #include <ext-image-capture-source-v1.h>
+  #include <ext-image-copy-capture-v1.h>
   #include <memory>
   #include <poll.h>
   #include <string>
@@ -20,14 +26,7 @@
   #include <sys/mman.h>
   #include <unistd.h>
   #include <wayland-client.h>
-
-  #include <ext-image-capture-source-v1.h>
-  #include <ext-image-copy-capture-v1.h>
   #include <xdg-output-unstable-v1.h>
-
-  #include "src/config.h"
-  #include "src/logging.h"
-  #include "src/utility.h"
 
 using namespace std::literals;
 
@@ -183,8 +182,7 @@ namespace wl {
           next_session_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         }
 
-        if (pointer_ && !cursor_session_ &&
-            std::chrono::steady_clock::now() >= next_session_retry_) {
+        if (pointer_ && !cursor_session_ && std::chrono::steady_clock::now() >= next_session_retry_) {
           ensure_session();
         }
 
@@ -633,46 +631,58 @@ namespace wl {
 
     const wl_registry_listener kRegistryListener {
       .global = &wayland_cursor_shape_source_t::handle_global,
-      .global_remove = [](void *, wl_registry *, std::uint32_t) {},
+      .global_remove = [](void *, wl_registry *, std::uint32_t) {
+      },
     };
 
     const wl_seat_listener kSeatListener {
       .capabilities = &wayland_cursor_shape_source_t::handle_seat_capabilities,
-      .name = [](void *, wl_seat *, const char *) {},
+      .name = [](void *, wl_seat *, const char *) {
+      },
     };
 
     const zxdg_output_v1_listener kXdgOutputListener {
-      .logical_position = [](void *, zxdg_output_v1 *, std::int32_t, std::int32_t) {},
-      .logical_size = [](void *, zxdg_output_v1 *, std::int32_t, std::int32_t) {},
-      .done = [](void *, zxdg_output_v1 *) {},
+      .logical_position = [](void *, zxdg_output_v1 *, std::int32_t, std::int32_t) {
+      },
+      .logical_size = [](void *, zxdg_output_v1 *, std::int32_t, std::int32_t) {
+      },
+      .done = [](void *, zxdg_output_v1 *) {
+      },
       .name = [](void *data, zxdg_output_v1 *, const char *name) {
         if (name) {
           static_cast<output_entry_t *>(data)->name = name;
         }
       },
-      .description = [](void *, zxdg_output_v1 *, const char *) {},
+      .description = [](void *, zxdg_output_v1 *, const char *) {
+      },
     };
 
     const ext_image_copy_capture_cursor_session_v1_listener kCursorSessionListener {
       .enter = &wayland_cursor_shape_source_t::handle_cursor_enter,
       .leave = &wayland_cursor_shape_source_t::handle_cursor_leave,
-      .position = [](void *, ext_image_copy_capture_cursor_session_v1 *, std::int32_t, std::int32_t) {},
+      .position = [](void *, ext_image_copy_capture_cursor_session_v1 *, std::int32_t, std::int32_t) {
+      },
       .hotspot = &wayland_cursor_shape_source_t::handle_cursor_hotspot,
     };
 
     const ext_image_copy_capture_session_v1_listener kCaptureSessionListener {
       .buffer_size = &wayland_cursor_shape_source_t::handle_session_buffer_size,
       .shm_format = &wayland_cursor_shape_source_t::handle_session_shm_format,
-      .dmabuf_device = [](void *, ext_image_copy_capture_session_v1 *, wl_array *) {},
-      .dmabuf_format = [](void *, ext_image_copy_capture_session_v1 *, std::uint32_t, wl_array *) {},
+      .dmabuf_device = [](void *, ext_image_copy_capture_session_v1 *, wl_array *) {
+      },
+      .dmabuf_format = [](void *, ext_image_copy_capture_session_v1 *, std::uint32_t, wl_array *) {
+      },
       .done = &wayland_cursor_shape_source_t::handle_session_done,
       .stopped = &wayland_cursor_shape_source_t::handle_session_stopped,
     };
 
     const ext_image_copy_capture_frame_v1_listener kFrameListener {
-      .transform = [](void *, ext_image_copy_capture_frame_v1 *, std::uint32_t) {},
-      .damage = [](void *, ext_image_copy_capture_frame_v1 *, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {},
-      .presentation_time = [](void *, ext_image_copy_capture_frame_v1 *, std::uint32_t, std::uint32_t, std::uint32_t) {},
+      .transform = [](void *, ext_image_copy_capture_frame_v1 *, std::uint32_t) {
+      },
+      .damage = [](void *, ext_image_copy_capture_frame_v1 *, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {
+      },
+      .presentation_time = [](void *, ext_image_copy_capture_frame_v1 *, std::uint32_t, std::uint32_t, std::uint32_t) {
+      },
       .ready = &wayland_cursor_shape_source_t::handle_frame_ready,
       .failed = &wayland_cursor_shape_source_t::handle_frame_failed,
     };

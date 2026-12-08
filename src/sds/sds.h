@@ -300,6 +300,13 @@ namespace sds {
    */
   void drain_for_test();
 
+#ifdef SUNSHINE_TESTS
+  /**
+   * @brief Clear the cached microphone sink probe result so the next check re-probes (tests).
+   */
+  void invalidate_mic_sink_cache_for_test();
+#endif
+
   /**
    * @brief Queue a job on the file worker thread (tests use it to keep the worker busy).
    *

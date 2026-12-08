@@ -83,8 +83,10 @@ namespace sds {
 
     std::uint64_t prev_cpu_ns_ = 0;
     bool has_prev_cpu_ = false;
+#ifdef __linux__
     std::uint64_t prev_drm_engine_ns_ = 0;
     bool has_prev_drm_engine_ = false;
+#endif
     std::vector<std::uint64_t> last_nvml_timestamps_us_;
   };
 }  // namespace sds
