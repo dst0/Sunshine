@@ -5,30 +5,28 @@
 
 #include <algorithm>
 #include <array>
+#include <openssl/rand.h>
 #include <utility>
 
-#include <openssl/rand.h>
-
 #ifdef __linux__
+  #include "files.h"
+  #include "src/config.h"
+  #include "src/platform/common.h"
+
   #include <cerrno>
   #include <cstdlib>
   #include <fcntl.h>
   #include <filesystem>
+  #include <glib.h>
   #include <limits>
   #include <mutex>
+  #include <openssl/evp.h>
   #include <set>
   #include <sys/stat.h>
   #include <sys/statvfs.h>
   #include <type_traits>
   #include <unistd.h>
   #include <vector>
-
-  #include <glib.h>
-  #include <openssl/evp.h>
-
-  #include "files.h"
-  #include "src/config.h"
-  #include "src/platform/common.h"
 #endif
 
 namespace sds::file_clipboard {
@@ -185,14 +183,10 @@ namespace sds::file_clipboard {
     constexpr std::uint64_t stage_headroom_bytes = staging_headroom;
 
     bool forbidden_component(std::string_view prev_part, std::string_view part) {
-      if (part.empty() || part == "." || part == ".." ||
-          part.starts_with(stage_prefix) || part.starts_with(lazy_prefix) ||
-          part == lazy_stage_dir) {
+      if (part.empty() || part == "." || part == ".." || part.starts_with(stage_prefix) || part.starts_with(lazy_prefix) || part == lazy_stage_dir) {
         return true;
       }
-      if (part == ".ssh" || part == ".gnupg" || part == "Xauthority" ||
-          (prev_part == ".config" && (part == "sunshine" || part.ends_with("-sunshine"))) ||
-          (part.starts_with("sds-") && (part.ends_with("-sunshine") || part.ends_with("-display") || part.ends_with("-wayland")))) {
+      if (part == ".ssh" || part == ".gnupg" || part == "Xauthority" || (prev_part == ".config" && (part == "sunshine" || part.ends_with("-sunshine"))) || (part.starts_with("sds-") && (part.ends_with("-sunshine") || part.ends_with("-display") || part.ends_with("-wayland")))) {
         return true;
       }
       return false;
@@ -226,9 +220,7 @@ namespace sds::file_clipboard {
         }
         return path_is_or_under(norm_candidate, std::filesystem::path(val) / sub);
       };
-      if (check_env_sub("CONFIGURATION_DIRECTORY", "sunshine") ||
-          check_env_sub("XDG_CONFIG_HOME", "sunshine") ||
-          check_env_sub("HOME", ".config/sunshine")) {
+      if (check_env_sub("CONFIGURATION_DIRECTORY", "sunshine") || check_env_sub("XDG_CONFIG_HOME", "sunshine") || check_env_sub("HOME", ".config/sunshine")) {
         return true;
       }
 
@@ -268,8 +260,7 @@ namespace sds::file_clipboard {
           if (path_is_or_under(norm_candidate, configured)) {
             return true;
           }
-          if (configured.has_parent_path() && sensitive_sunshine_dir_name(configured.parent_path()) &&
-              path_is_or_under(norm_candidate, configured.parent_path())) {
+          if (configured.has_parent_path() && sensitive_sunshine_dir_name(configured.parent_path()) && path_is_or_under(norm_candidate, configured.parent_path())) {
             return true;
           }
         } else {
@@ -278,9 +269,7 @@ namespace sds::file_clipboard {
             if (path_is_or_under(norm_candidate, resolved)) {
               return true;
             }
-            if (configured.has_parent_path() && resolved.has_parent_path() &&
-                sensitive_sunshine_dir_name(resolved.parent_path()) &&
-                path_is_or_under(norm_candidate, resolved.parent_path())) {
+            if (configured.has_parent_path() && resolved.has_parent_path() && sensitive_sunshine_dir_name(resolved.parent_path()) && path_is_or_under(norm_candidate, resolved.parent_path())) {
               return true;
             }
           }
@@ -314,17 +303,33 @@ namespace sds::file_clipboard {
 
     class fd_t {
     public:
-      explicit fd_t(int n = -1): n_ {n} {}
-      ~fd_t() { if (n_ >= 0) close(n_); }
+      explicit fd_t(int n = -1):
+          n_ {n} {}
+
+      ~fd_t() {
+        if (n_ >= 0) {
+          close(n_);
+        }
+      }
+
       fd_t(const fd_t &) = delete;
       fd_t &operator=(const fd_t &) = delete;
-      fd_t(fd_t &&other) noexcept: n_ {std::exchange(other.n_, -1)} {}
+
+      fd_t(fd_t &&other) noexcept:
+          n_ {std::exchange(other.n_, -1)} {}
+
       fd_t &operator=(fd_t &&other) noexcept {
         std::swap(n_, other.n_);
         return *this;
       }
-      [[nodiscard]] int get() const { return n_; }
-      explicit operator bool() const { return n_ >= 0; }
+
+      [[nodiscard]] int get() const {
+        return n_;
+      }
+
+      explicit operator bool() const {
+        return n_ >= 0;
+      }
 
     private:
       int n_;
@@ -367,9 +372,15 @@ namespace sds::file_clipboard {
     }
 
     int hex_value(char c) {
-      if (c >= '0' && c <= '9') return c - '0';
-      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= '0' && c <= '9') {
+        return c - '0';
+      }
+      if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+      }
+      if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+      }
       return -1;
     }
 
@@ -382,12 +393,18 @@ namespace sds::file_clipboard {
       for (std::size_t i = 0; i < uri.size(); ++i) {
         char c = uri[i];
         if (c == '%') {
-          if (i + 2 >= uri.size()) return std::nullopt;
+          if (i + 2 >= uri.size()) {
+            return std::nullopt;
+          }
           const int hi = hex_value(uri[i + 1]), lo = hex_value(uri[i + 2]);
-          if (hi < 0 || lo < 0) return std::nullopt;
+          if (hi < 0 || lo < 0) {
+            return std::nullopt;
+          }
           c = static_cast<char>(hi * 16 + lo);
           i += 2;
-          if (c == '/' || c == '\0') return std::nullopt;
+          if (c == '/' || c == '\0') {
+            return std::nullopt;
+          }
         } else if (static_cast<unsigned char>(c) <= 0x20 || c == '#' || c == '?') {
           return std::nullopt;
         }
@@ -448,7 +465,9 @@ namespace sds::file_clipboard {
     }
 
     std::string encode(const std::vector<unsigned char> &bytes) {
-      if (bytes.empty()) return {};
+      if (bytes.empty()) {
+        return {};
+      }
       std::string out(4 * ((bytes.size() + 2) / 3) + 1, '\0');
       const auto n = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(out.data()), bytes.data(), static_cast<int>(bytes.size()));
       out.resize(static_cast<std::size_t>(n));
@@ -456,16 +475,27 @@ namespace sds::file_clipboard {
     }
 
     std::optional<std::vector<unsigned char>> decode(const std::string &data, std::size_t remaining) {
-      if (data.empty()) return std::vector<unsigned char> {};
-      if (data.size() % 4 || data.size() > 4 * ((remaining + 2) / 3)) return std::nullopt;
-      const auto padding = data.ends_with("==") ? 2 : data.ends_with("=") ? 1 : 0;
+      if (data.empty()) {
+        return std::vector<unsigned char> {};
+      }
+      if (data.size() % 4 || data.size() > 4 * ((remaining + 2) / 3)) {
+        return std::nullopt;
+      }
+      const auto padding = data.ends_with("==") ? 2 : data.ends_with("=") ? 1 :
+                                                                            0;
       const auto decoded_size = data.size() / 4 * 3 - padding;
-      if (decoded_size > remaining) return std::nullopt;
+      if (decoded_size > remaining) {
+        return std::nullopt;
+      }
       std::vector<unsigned char> bytes(data.size() / 4 * 3);
       const auto n = EVP_DecodeBlock(bytes.data(), reinterpret_cast<const unsigned char *>(data.data()), static_cast<int>(data.size()));
-      if (n < 0 || static_cast<std::size_t>(n) != bytes.size()) return std::nullopt;
+      if (n < 0 || static_cast<std::size_t>(n) != bytes.size()) {
+        return std::nullopt;
+      }
       bytes.resize(decoded_size);
-      if (encode(bytes) != data) return std::nullopt;
+      if (encode(bytes) != data) {
+        return std::nullopt;
+      }
       return bytes;
     }
 
@@ -475,9 +505,13 @@ namespace sds::file_clipboard {
       bool quoted = false, escaped = false;
       for (const char c : body) {
         if (quoted) {
-          if (escaped) escaped = false;
-          else if (c == '\\') escaped = true;
-          else if (c == '"') quoted = false;
+          if (escaped) {
+            escaped = false;
+          } else if (c == '\\') {
+            escaped = true;
+          } else if (c == '"') {
+            quoted = false;
+          }
         } else if (c == '"') {
           quoted = true;
         } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
@@ -485,11 +519,17 @@ namespace sds::file_clipboard {
         } else {
           // The schema has at most 16 flat file objects with two string values each.
           // Stop oversized token arrays before they can expand into a large JSON tree.
-          if (++structure > 128) return false;
+          if (++structure > 128) {
+            return false;
+          }
           if (c == '{' || c == '[') {
-            if (++depth > 3) return false;
+            if (++depth > 3) {
+              return false;
+            }
           } else if (c == '}' || c == ']') {
-            if (--depth < 0) return false;
+            if (--depth < 0) {
+              return false;
+            }
           } else if (c != ',' && c != ':') {
             return false;
           }
@@ -538,58 +578,79 @@ namespace sds::file_clipboard {
   }
 
   std::optional<nlohmann::json> read_offer(std::string_view offer, const std::function<bool()> &allowed) {
-    if (offer.size() > offer_max || !offer.starts_with("copy\n")) return std::nullopt;
+    if (offer.size() > offer_max || !offer.starts_with("copy\n")) {
+      return std::nullopt;
+    }
     offer.remove_prefix(5);
     auto entries = nlohmann::json::array();
     std::set<std::string> names;
     std::size_t remaining = bytes_max;
     while (!offer.empty()) {
-      if (entries.size() >= file_max || !allowed()) return std::nullopt;
+      if (entries.size() >= file_max || !allowed()) {
+        return std::nullopt;
+      }
       const auto end = offer.find('\n');
       auto uri = offer.substr(0, end);
-      if (uri.ends_with('\r')) uri.remove_suffix(1);
+      if (uri.ends_with('\r')) {
+        uri.remove_suffix(1);
+      }
       auto path = uri_path(uri);
-      if (!path) return std::nullopt;
+      if (!path) {
+        return std::nullopt;
+      }
       std::string name;
       auto file = source_file(*path, name);
       struct stat before {};
-      if (!file || !safe_name(name) || !names.insert(name_key(name)).second || fstat(file.get(), &before) ||
-          before.st_size < 0 || static_cast<std::uintmax_t>(before.st_size) > remaining) {
+      if (!file || !safe_name(name) || !names.insert(name_key(name)).second || fstat(file.get(), &before) || before.st_size < 0 || static_cast<std::uintmax_t>(before.st_size) > remaining) {
         return std::nullopt;
       }
       std::vector<unsigned char> data(static_cast<std::size_t>(before.st_size));
       std::size_t offset = 0;
       while (offset < data.size()) {
-        if (!allowed()) return std::nullopt;
+        if (!allowed()) {
+          return std::nullopt;
+        }
         const auto n = read(file.get(), data.data() + offset, std::min<std::size_t>(data.size() - offset, 64 * 1024));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return std::nullopt;
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
+        if (n <= 0) {
+          return std::nullopt;
+        }
         offset += static_cast<std::size_t>(n);
       }
       struct stat after {};
-      if (fstat(file.get(), &after) || before.st_size != after.st_size ||
-          before.st_ctim.tv_sec != after.st_ctim.tv_sec || before.st_ctim.tv_nsec != after.st_ctim.tv_nsec ||
-          before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec) {
+      if (fstat(file.get(), &after) || before.st_size != after.st_size || before.st_ctim.tv_sec != after.st_ctim.tv_sec || before.st_ctim.tv_nsec != after.st_ctim.tv_nsec || before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec) {
         return std::nullopt;
       }
       remaining -= data.size();
       entries.push_back({{"name", std::move(name)}, {"data", encode(data)}});
-      if (end == std::string_view::npos) break;
+      if (end == std::string_view::npos) {
+        break;
+      }
       offer.remove_prefix(end + 1);
     }
-    if (entries.empty() || !allowed()) return std::nullopt;
+    if (entries.empty() || !allowed()) {
+      return std::nullopt;
+    }
     return nlohmann::json {{"files", std::move(entries)}};
   }
 
   class stage_t {
   public:
-    explicit stage_t(fd_t root_fd, std::string name): root {std::move(root_fd)}, leaf {std::move(name)} {}
+    explicit stage_t(fd_t root_fd, std::string name):
+        root {std::move(root_fd)},
+        leaf {std::move(name)} {}
+
     ~stage_t() {
       if (root && !leaf.empty()) {
-        for (const auto &name : files) unlinkat(directory.get(), name.c_str(), 0);
+        for (const auto &name : files) {
+          unlinkat(directory.get(), name.c_str(), 0);
+        }
         unlinkat(root.get(), leaf.c_str(), AT_REMOVEDIR);
       }
     }
+
     fd_t root;
     std::string leaf;
     fd_t directory;
@@ -598,50 +659,83 @@ namespace sds::file_clipboard {
   };
 
   std::shared_ptr<const stage_t> stage(std::string_view body, const std::function<bool()> &allowed) {
-    if (!allowed() || body.size() > wire_max || !bounded_json_depth(body)) return {};
+    if (!allowed() || body.size() > wire_max || !bounded_json_depth(body)) {
+      return {};
+    }
     bool duplicate = false;
     std::array<std::set<std::string>, 4> keys;
     const auto parse = [&duplicate, &keys](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value) {
-      if (event == nlohmann::json::parse_event_t::object_start) keys.at(static_cast<std::size_t>(depth + 1)).clear();
-      if (event == nlohmann::json::parse_event_t::key && !keys.at(static_cast<std::size_t>(depth)).insert(value.get<std::string>()).second) duplicate = true;
+      if (event == nlohmann::json::parse_event_t::object_start) {
+        keys.at(static_cast<std::size_t>(depth + 1)).clear();
+      }
+      if (event == nlohmann::json::parse_event_t::key && !keys.at(static_cast<std::size_t>(depth)).insert(value.get<std::string>()).second) {
+        duplicate = true;
+      }
       return true;
     };
     const auto parsed = nlohmann::json::parse(body, parse, false);
-    if (duplicate || !parsed.is_object() || parsed.size() != 1 || !parsed.contains("files")) return {};
+    if (duplicate || !parsed.is_object() || parsed.size() != 1 || !parsed.contains("files")) {
+      return {};
+    }
     const auto &entries = parsed.at("files");
-    if (!entries.is_array() || entries.empty() || entries.size() > file_max) return {};
+    if (!entries.is_array() || entries.empty() || entries.size() > file_max) {
+      return {};
+    }
     auto root = secure_runtime();
     const auto token = new_epoch();
-    if (!root || !token) return {};
+    if (!root || !token) {
+      return {};
+    }
     const auto free_space = available_space(root.get());
-    if (!free_space || *free_space < stage_headroom_bytes) return {};
+    if (!free_space || *free_space < stage_headroom_bytes) {
+      return {};
+    }
     std::uint64_t free_remaining = *free_space;
     const auto leaf = std::string {stage_prefix} + *token;
-    if (mkdirat(root.get(), leaf.c_str(), 0700) != 0) return {};
+    if (mkdirat(root.get(), leaf.c_str(), 0700) != 0) {
+      return {};
+    }
     auto offer = std::make_shared<stage_t>(std::move(root), leaf);
     offer->directory = fd_t {openat(offer->root.get(), leaf.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
-    if (!private_node(offer->directory.get(), true)) return {};
+    if (!private_node(offer->directory.get(), true)) {
+      return {};
+    }
     std::size_t remaining = bytes_max;
     std::set<std::string> names;
     for (const auto &entry : entries) {
-      if (!allowed() || !entry.is_object() || entry.size() != 2 || !entry.contains("name") || !entry.at("name").is_string() ||
-          !entry.contains("data") || !entry.at("data").is_string()) return {};
+      if (!allowed() || !entry.is_object() || entry.size() != 2 || !entry.contains("name") || !entry.at("name").is_string() || !entry.contains("data") || !entry.at("data").is_string()) {
+        return {};
+      }
       const auto &name = entry.at("name").get_ref<const std::string &>();
-      if (!safe_name(name) || !names.insert(name_key(name)).second) return {};
+      if (!safe_name(name) || !names.insert(name_key(name)).second) {
+        return {};
+      }
       auto bytes = decode(entry.at("data").get_ref<const std::string &>(), remaining);
-      if (!bytes) return {};
-      if (free_remaining < stage_headroom_bytes || free_remaining - stage_headroom_bytes < bytes->size()) return {};
+      if (!bytes) {
+        return {};
+      }
+      if (free_remaining < stage_headroom_bytes || free_remaining - stage_headroom_bytes < bytes->size()) {
+        return {};
+      }
       free_remaining -= bytes->size();
       remaining -= bytes->size();
       fd_t fd {openat(offer->directory.get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
-      if (!fd) return {};
+      if (!fd) {
+        return {};
+      }
       offer->files.push_back(name);
       std::size_t offset = 0;
       while (offset < bytes->size()) {
-        if (!allowed()) return {};
+        if (!allowed()) {
+          return {};
+        }
         const auto n = write(fd.get(), bytes->data() + offset, std::min<std::size_t>(bytes->size() - offset, 64 * 1024));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return {};
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
+        if (n <= 0) {
+          return {};
+        }
         offset += static_cast<std::size_t>(n);
       }
       offer->offer += '\n';
@@ -668,6 +762,7 @@ namespace sds::file_clipboard {
         }
       }
     };
+
     using md_ctx_ptr = std::unique_ptr<EVP_MD_CTX, evp_ctx_deleter_t>;
 
     std::string digest_to_hex(std::span<const unsigned char> digest) {
@@ -757,8 +852,7 @@ namespace sds::file_clipboard {
         chunk_sha256_hex = *chunk_hex;
 
         if (offset == 0) {
-          if (md_ctx_ && EVP_DigestInit_ex(md_ctx_.get(), EVP_sha256(), nullptr) == 1 &&
-              (out.empty() || EVP_DigestUpdate(md_ctx_.get(), out.data(), out.size()) == 1)) {
+          if (md_ctx_ && EVP_DigestInit_ex(md_ctx_.get(), EVP_sha256(), nullptr) == 1 && (out.empty() || EVP_DigestUpdate(md_ctx_.get(), out.data(), out.size()) == 1)) {
             sequential_ok_ = true;
             hashed_until_ = out.size();
             cached_sha256_.reset();
@@ -792,8 +886,7 @@ namespace sds::file_clipboard {
           md_ctx_ptr copy {EVP_MD_CTX_new()};
           std::array<unsigned char, EVP_MAX_MD_SIZE> md {};
           unsigned int md_len = 0;
-          if (copy && EVP_MD_CTX_copy_ex(copy.get(), md_ctx_.get()) == 1 &&
-              EVP_DigestFinal_ex(copy.get(), md.data(), &md_len) == 1) {
+          if (copy && EVP_MD_CTX_copy_ex(copy.get(), md_ctx_.get()) == 1 && EVP_DigestFinal_ex(copy.get(), md.data(), &md_len) == 1) {
             cached_sha256_ = digest_to_hex(std::span<const unsigned char> {md.data(), md_len});
             out_hex = *cached_sha256_;
             return true;
@@ -1022,8 +1115,7 @@ namespace sds::file_clipboard {
       std::string name;
       auto fd = source_file(*path, name);
       struct stat st {};
-      if (!fd || !safe_name(name) || !names.insert(name_key(name)).second ||
-          ::fstat(fd.get(), &st) != 0 || st.st_size < 0) {
+      if (!fd || !safe_name(name) || !names.insert(name_key(name)).second || ::fstat(fd.get(), &st) != 0 || st.st_size < 0) {
         return std::nullopt;
       }
       const auto size = static_cast<std::uint64_t>(st.st_size);
@@ -1136,10 +1228,22 @@ namespace sds::file_clipboard {
     std::string offer = "copy";
   };
 
-  bool private_x11_enabled() { return false; }
-  std::optional<nlohmann::json> read_offer(std::string_view, const std::function<bool()> &) { return {}; }
-  std::shared_ptr<const stage_t> stage(std::string_view, const std::function<bool()> &) { return {}; }
-  std::string_view native_offer(const stage_t &stage) { return stage.offer; }
+  bool private_x11_enabled() {
+    return false;
+  }
+
+  std::optional<nlohmann::json> read_offer(std::string_view, const std::function<bool()> &) {
+    return {};
+  }
+
+  std::shared_ptr<const stage_t> stage(std::string_view, const std::function<bool()> &) {
+    return {};
+  }
+
+  std::string_view native_offer(const stage_t &stage) {
+    return stage.offer;
+  }
+
   std::shared_ptr<const stage_t> make_test_stage(std::string offer) {
     auto out = std::make_shared<stage_t>();
     out->offer = std::move(offer);

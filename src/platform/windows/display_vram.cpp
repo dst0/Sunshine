@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <span>
+#include <string>
 
 // platform includes
 #include <d3dcompiler.h>
@@ -31,16 +32,43 @@ extern "C" {
 #include "src/video.h"
 #include "utf_utils.h"
 
-#if !defined(SUNSHINE_SHADERS_DIR)  // for testing this needs to be defined in cmake as we don't do an install
-  /**
-   * @def SUNSHINE_SHADERS_DIR
-   * @brief Macro for SUNSHINE SHADERS DIR.
-   */
-  #define SUNSHINE_SHADERS_DIR SUNSHINE_ASSETS_DIR "/shaders/directx"
-#endif
 namespace platf {
   using namespace std::literals;
 }
+
+namespace platf::dxgi {
+  namespace {
+    /**
+     * @brief Return the directory containing compiled DirectX HLSL shaders.
+     *
+     * Uses `SUNSHINE_SHADERS_DIR` when explicitly defined for unit tests; otherwise joins
+     * runtime `config::assets_dir()` with `shaders/directx` without duplicate separators.
+     *
+     * @return Shaders directory path without a trailing separator.
+     */
+    const std::string &shaders_dir() {
+      static const std::string dir = []() -> std::string {
+#if defined(SUNSHINE_SHADERS_DIR)
+        std::string base {SUNSHINE_SHADERS_DIR};
+        while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+          if (base.size() == 3 && base[1] == ':') {
+            break;
+          }
+          base.pop_back();
+        }
+        return base;
+#else
+        const auto &assets = config::assets_dir();
+        if (!assets.empty() && (assets.back() == '/' || assets.back() == '\\')) {
+          return assets + "shaders/directx";
+        }
+        return assets + "/shaders/directx";
+#endif
+      }();
+      return dir;
+    }
+  }  // namespace
+}  // namespace platf::dxgi
 
 static void free_frame(AVFrame *frame) {
   av_frame_free(&frame);
@@ -2161,12 +2189,12 @@ namespace platf::dxgi {
 
 #ifndef DOXYGEN
   #define compile_vertex_shader_helper(x) \
-    if (!(x##_hlsl = compile_vertex_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) \
+    if (!(x##_hlsl = compile_vertex_shader((shaders_dir() + "/" #x ".hlsl").c_str()))) \
       return -1;
 #endif
 #ifndef DOXYGEN
   #define compile_pixel_shader_helper(x) \
-    if (!(x##_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) \
+    if (!(x##_hlsl = compile_pixel_shader((shaders_dir() + "/" #x ".hlsl").c_str()))) \
       return -1;
 #endif
 

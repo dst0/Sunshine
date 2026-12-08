@@ -93,21 +93,32 @@ TEST(SdsConfigByteSizeTest, ParsesBinarySuffixes) {
 }
 
 TEST_F(SdsConfigTest, AppliesAllKeys) {
+#ifdef _WIN32
+  constexpr std::string_view expected_inbox = "C:/srv/inbox";
+  constexpr std::string_view expected_outbox = "C:/srv/outbox";
+#else
+  constexpr std::string_view expected_inbox = "/srv/inbox";
+  constexpr std::string_view expected_outbox = "/srv/outbox";
+#endif
   config::apply_config_for_test(
-    "clipboard = disabled\n"
-    "file_transfer = off\n"
-    "mic_passthrough = false\n"
-    "clipboard_text_max = 2 MiB\n"
-    "clipboard_image_max = 32M\n"
-    "clipboard_rate = 20/s\n"
-    "file_max = 8G\n"
-    "file_chunk_max = 1M\n"
-    "file_uploads_max_concurrent = 4\n"
-    "file_min_free_space = 512M\n"
-    "file_upload_idle_timeout = 300s\n"
-    "file_inbox_dir = /srv/inbox\n"
-    "file_outbox_dir = /srv/outbox\n"
-    "sds_default_permissions = clipboard_read, file_download, bogus\n"
+    std::string {
+      "clipboard = disabled\n"
+      "file_transfer = off\n"
+      "mic_passthrough = false\n"
+      "clipboard_text_max = 2 MiB\n"
+      "clipboard_image_max = 32M\n"
+      "clipboard_rate = 20/s\n"
+      "file_max = 8G\n"
+      "file_chunk_max = 1M\n"
+      "file_uploads_max_concurrent = 4\n"
+      "file_min_free_space = 512M\n"
+      "file_upload_idle_timeout = 300s\n"
+      "file_inbox_dir = "
+    } +
+    std::string {expected_inbox} +
+    "\nfile_outbox_dir = " +
+    std::string {expected_outbox} +
+    "\nsds_default_permissions = clipboard_read, file_download, bogus\n"
   );
   EXPECT_FALSE(config::sds.clipboard);
   EXPECT_FALSE(config::sds.file_transfer);
@@ -120,8 +131,8 @@ TEST_F(SdsConfigTest, AppliesAllKeys) {
   EXPECT_EQ(config::sds.file_uploads_max_concurrent, 4);
   EXPECT_EQ(config::sds.file_min_free_space, 512ull * 1024 * 1024);
   EXPECT_EQ(config::sds.file_upload_idle_timeout, 300s);
-  EXPECT_EQ(config::sds.file_inbox_dir, "/srv/inbox");
-  EXPECT_EQ(config::sds.file_outbox_dir, "/srv/outbox");
+  EXPECT_EQ(config::sds.file_inbox_dir, expected_inbox);
+  EXPECT_EQ(config::sds.file_outbox_dir, expected_outbox);
   EXPECT_EQ(config::sds.default_permissions, (std::vector<std::string> {"clipboard_read", "file_download"}));
 
   config::apply_config_for_test("clipboard_rate = 7\nfile_upload_idle_timeout = 60\n");

@@ -4,9 +4,9 @@
  */
 #pragma once
 
-#include <memory>
-
 #include "src/platform/common.h"
+
+#include <memory>
 
 namespace wl {
 

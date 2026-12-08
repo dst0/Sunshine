@@ -13,6 +13,7 @@ TEST(TlsTestUtilsTest, PostQuantumGroupProbeMatchesTheOpenSslVersion) {
 }
 
 TEST(TlsTestUtilsTest, PostQuantumGroupProbeLeavesNoOpenSslErrors) {
+  ERR_clear_error();
   static_cast<void>(test_utils::tls::client_supports_x25519mlkem768());
   EXPECT_EQ(ERR_peek_error(), 0UL);
 }

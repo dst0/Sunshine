@@ -3,6 +3,12 @@
  * @brief Wayland wlr-data-control clipboard backend for the shared clipboard.
  */
 
+#include "clipboard_linux.h"
+#include "src/logging.h"
+#include "src/sds/clipboard_backend_util.h"
+#include "src/sds/file_clipboard.h"
+#include "wlr-data-control-unstable-v1.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11,29 +17,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/eventfd.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
-
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/eventfd.h>
-#include <unistd.h>
 #include <wayland-client.h>
-
-#include "clipboard_linux.h"
-#include "src/logging.h"
-#include "src/sds/clipboard_backend_util.h"
-#include "src/sds/file_clipboard.h"
-#include "wlr-data-control-unstable-v1.h"
 
 using namespace std::literals;
 
@@ -115,7 +114,9 @@ namespace sds::clipboard::wl {
         while (!tasks_.empty()) {
           auto t = std::move(tasks_.front());
           tasks_.pop_front();
-          if (t.cancel) t.cancel();
+          if (t.cancel) {
+            t.cancel();
+          }
         }
       }
 
@@ -255,9 +256,7 @@ namespace sds::clipboard::wl {
           plan.file_fd = -1;
           if (res.status == fdio::status_e::ok) {
             std::string raw(reinterpret_cast<const char *>(res.data.data()), res.data.size());
-            auto normalized = util::mime_equal(plan.file_mime, mime_uri_list)
-                                ? helpers::normalize_uri_list_offer(raw)
-                                : std::move(raw);
+            auto normalized = util::mime_equal(plan.file_mime, mime_uri_list) ? helpers::normalize_uri_list_offer(raw) : std::move(raw);
             if (!normalized.empty()) {
               out.file_offer = std::move(normalized);
             }
@@ -315,8 +314,12 @@ namespace sds::clipboard::wl {
         auto res = std::make_shared<std::promise<std::optional<std::uint64_t>>>();
         auto fut = res->get_future();
         const bool posted = post({
-          [this, res]() { res->set_value(generation_); },
-          [res]() { res->set_value(std::nullopt); },
+          [this, res]() {
+            res->set_value(generation_);
+          },
+          [res]() {
+            res->set_value(std::nullopt);
+          },
         });
         if (!posted || fut.wait_for(write_wait) != std::future_status::ready) {
           return std::nullopt;
@@ -346,7 +349,9 @@ namespace sds::clipboard::wl {
             }
             res->set_value(generation_);
           },
-          [res]() { res->set_value(std::nullopt); },
+          [res]() {
+            res->set_value(std::nullopt);
+          },
         });
         if (!posted || fut.wait_until(deadline) != std::future_status::ready) {
           return std::nullopt;
@@ -364,7 +369,9 @@ namespace sds::clipboard::wl {
                 }
                 done->set_value();
               },
-              [done]() { done->set_value(); },
+              [done]() {
+                done->set_value();
+              },
             })) {
           fut.wait_for(write_wait);
         }
@@ -396,7 +403,9 @@ namespace sds::clipboard::wl {
             }
             res->set_value(generation_);
           },
-          [res]() { res->set_value(std::nullopt); },
+          [res]() {
+            res->set_value(std::nullopt);
+          },
         });
         if (!posted || fut.wait_until(deadline) != std::future_status::ready) {
           return std::nullopt;
@@ -441,6 +450,7 @@ namespace sds::clipboard::wl {
                       updated->image_size = img_size;
                     }
                     updated->lazy->ready = true;
+                    own_tracker_.update_own_offer(updated->marker_mime, updated);
                     owned_ = std::move(updated);
                     flush_pending_lazy_sends();
                   } else {
@@ -449,7 +459,9 @@ namespace sds::clipboard::wl {
                 }
                 done->set_value();
               },
-              [done]() { done->set_value(); },
+              [done]() {
+                done->set_value();
+              },
             })) {
           fut.wait_for(write_wait);
         }
@@ -463,7 +475,8 @@ namespace sds::clipboard::wl {
               reject_pending_lazy_sends();
             }
           },
-          []() {},
+          []() {
+          },
         });
       }
 
@@ -476,7 +489,9 @@ namespace sds::clipboard::wl {
         {
           std::lock_guard lock(queue_mutex_);
           if (!running_.load(std::memory_order_acquire)) {
-            if (task.cancel) task.cancel();
+            if (task.cancel) {
+              task.cancel();
+            }
             return false;
           }
           tasks_.push_back(std::move(task));
@@ -517,7 +532,8 @@ namespace sds::clipboard::wl {
               );
             }
           },
-          .global_remove = [](void *, wl_registry *, std::uint32_t) {},
+          .global_remove = [](void *, wl_registry *, std::uint32_t) {
+          },
         };
 
         registry_ = wl_display_get_registry(display_);
@@ -602,7 +618,9 @@ namespace sds::clipboard::wl {
           const int timeout_ms = next_poll_timeout_ms();
           if (::poll(pfds, 2, timeout_ms) < 0) {
             wl_display_cancel_read(display_);
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+              continue;
+            }
             break;
           }
           if (pfds[0].revents & POLLIN) {
@@ -632,7 +650,9 @@ namespace sds::clipboard::wl {
         while (!remaining.empty()) {
           auto t = std::move(remaining.front());
           remaining.pop_front();
-          if (t.cancel) t.cancel();
+          if (t.cancel) {
+            t.cancel();
+          }
         }
         reject_pending_lazy_sends();
         cleanup_wl();
@@ -647,12 +667,16 @@ namespace sds::clipboard::wl {
         while (!batch.empty()) {
           auto t = std::move(batch.front());
           batch.pop_front();
-          if (t.run) t.run();
+          if (t.run) {
+            t.run();
+          }
         }
       }
 
       void on_data_offer(zwlr_data_control_offer_v1 *offer) {
-        if (!offer) return;
+        if (!offer) {
+          return;
+        }
         auto st = std::make_unique<offer_state_t>();
         st->proxy = offer;
         static const zwlr_data_control_offer_v1_listener offer_listener = {
@@ -667,7 +691,9 @@ namespace sds::clipboard::wl {
       }
 
       void discard_offer(zwlr_data_control_offer_v1 *offer) {
-        if (!offer) return;
+        if (!offer) {
+          return;
+        }
         pending_offers_.erase(offer);
         zwlr_data_control_offer_v1_destroy(offer);
       }
@@ -701,7 +727,7 @@ namespace sds::clipboard::wl {
         current_offer_proxy_ = st->proxy;
         current_offer_ = std::move(st);
         if (matched_owned) {
-          if (!owning_ && *matched_owned && source_ != nullptr) {
+          if (should_restore_own_selection(owning_, source_ != nullptr, active_source_marker_, *matched_owned)) {
             owning_ = true;
             owned_ = std::move(*matched_owned);
           }
@@ -740,6 +766,7 @@ namespace sds::clipboard::wl {
             zwlr_data_control_source_v1_destroy(source_);
             source_ = nullptr;
           }
+          active_source_marker_.clear();
           if (own_tracker_.record_null_clear_if_needed(had_selection)) {
             zwlr_data_control_device_v1_set_selection(device_, nullptr);
             wl_display_flush(display_);
@@ -795,6 +822,7 @@ namespace sds::clipboard::wl {
           zwlr_data_control_source_v1_destroy(source_);
         }
         source_ = new_src;
+        active_source_marker_ = next->marker_mime;
         owned_ = std::move(next);
         owning_ = true;
         return 0;
@@ -804,6 +832,7 @@ namespace sds::clipboard::wl {
         if (src == source_) {
           zwlr_data_control_source_v1_destroy(source_);
           source_ = nullptr;
+          active_source_marker_.clear();
           owning_ = false;
           owned_.reset();
           reject_pending_lazy_sends();
@@ -813,7 +842,9 @@ namespace sds::clipboard::wl {
       }
 
       void on_source_send(zwlr_data_control_source_v1 *src, std::string mime, int fd) {
-        if (fd < 0) return;
+        if (fd < 0) {
+          return;
+        }
         if (src != source_ || !owning_ || !owned_) {
           ::close(fd);
           return;
@@ -859,7 +890,9 @@ namespace sds::clipboard::wl {
         const auto now = steady::now();
         std::erase_if(pending_lazy_sends_, [now](const pending_send_t &s) {
           if (now >= s.deadline) {
-            if (s.fd >= 0) ::close(s.fd);
+            if (s.fd >= 0) {
+              ::close(s.fd);
+            }
             return true;
           }
           return false;
@@ -886,7 +919,9 @@ namespace sds::clipboard::wl {
 
       void reject_pending_lazy_sends() {
         for (auto &s : pending_lazy_sends_) {
-          if (s.fd >= 0) ::close(s.fd);
+          if (s.fd >= 0) {
+            ::close(s.fd);
+          }
         }
         pending_lazy_sends_.clear();
       }
@@ -947,8 +982,12 @@ namespace sds::clipboard::wl {
           while (off < owned->image_size) {
             const std::size_t to_read = std::min(buf.size(), owned->image_size - off);
             const ssize_t n = ::pread(owned->image_fd, buf.data(), to_read, static_cast<off_t>(off));
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
+            if (n < 0 && errno == EINTR) {
+              continue;
+            }
+            if (n <= 0) {
+              break;
+            }
             if (fdio::write_all(out_fd, std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n)), deadline) != fdio::status_e::ok) {
               break;
             }
@@ -995,6 +1034,7 @@ namespace sds::clipboard::wl {
         }
         owning_ = false;
         owned_.reset();
+        active_source_marker_.clear();
         own_tracker_ = {};
       }
 
@@ -1020,6 +1060,7 @@ namespace sds::clipboard::wl {
       std::uint64_t generation_ = 1;
       bool owning_ = false;
       std::shared_ptr<const owned_t> owned_;
+      std::string active_source_marker_;
       own_selection_tracker_t own_tracker_;
       std::vector<pending_send_t> pending_lazy_sends_;
     };
@@ -1053,6 +1094,18 @@ namespace sds::clipboard::wl {
     pending_own_markers.emplace_back(std::move(marker_mime), std::move(owned));
   }
 
+  void own_selection_tracker_t::update_own_offer(std::string_view marker_mime, std::shared_ptr<owned_t> updated) {
+    if (marker_mime.empty()) {
+      return;
+    }
+    for (auto &entry : pending_own_markers) {
+      if (entry.first == marker_mime) {
+        entry.second = std::move(updated);
+        break;
+      }
+    }
+  }
+
   bool own_selection_tracker_t::consume_null_selection() {
     if (pending_null_clears == 0) {
       return false;
@@ -1066,17 +1119,33 @@ namespace sds::clipboard::wl {
     std::string_view active_marker
   ) {
     for (auto it = pending_own_markers.begin(); it != pending_own_markers.end(); ++it) {
-      if (std::ranges::any_of(mimes, [&](const std::string &m) { return m == it->first; })) {
+      if (std::ranges::any_of(mimes, [&](const std::string &m) {
+            return m == it->first;
+          })) {
         auto matched = std::move(it->second);
         pending_own_markers.erase(pending_own_markers.begin(), std::next(it));
         return matched;
       }
     }
-    if (!active_marker.empty() &&
-        std::ranges::any_of(mimes, [&](const std::string &m) { return m == active_marker; })) {
+    if (!active_marker.empty() && std::ranges::any_of(mimes, [&](const std::string &m) {
+          return m == active_marker;
+        })) {
       return std::shared_ptr<owned_t> {};
     }
     return std::nullopt;
+  }
+
+  bool should_restore_own_selection(
+    bool owning,
+    bool has_source,
+    std::string_view active_source_marker,
+    const std::shared_ptr<owned_t> &matched_owned
+  ) {
+    return !owning &&
+           has_source &&
+           !active_source_marker.empty() &&
+           matched_owned != nullptr &&
+           matched_owned->marker_mime == active_source_marker;
   }
 
   std::unique_ptr<backend_t> make_backend() {
