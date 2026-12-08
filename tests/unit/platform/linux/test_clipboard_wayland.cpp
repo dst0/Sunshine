@@ -93,6 +93,113 @@ TEST(ClipboardWaylandTrackerTest, ConsumesStalePendingMarkersWhilePreservingNewe
   EXPECT_EQ(*active_match, nullptr);
 }
 
+TEST(ClipboardWaylandTrackerTest, SupersededOwnEchoDoesNotRestoreStaleOwnershipOrBlockNewerOffer) {
+  sds::clipboard::wl::own_selection_tracker_t tracker;
+  auto owned2 = std::make_shared<sds::clipboard::wl::owned_t>();
+  owned2->marker_mime = "application/x-sds-own-2";
+  owned2->item.text = "stale-two";
+
+  auto owned3 = std::make_shared<sds::clipboard::wl::owned_t>();
+  owned3->marker_mime = "application/x-sds-own-3";
+  owned3->item.text = "fresh-three";
+
+  // Publish own-2, receive an unrelated external selection, then supersede with own-3.
+  tracker.record_own_write(owned2->marker_mime, owned2);
+  EXPECT_FALSE(tracker.consume_own_offer({"text/plain"}).has_value());
+  tracker.record_own_write(owned3->marker_mime, owned3);
+
+  // An arriving echo of own-2 is consumed without restoring stale owned2 over own-3 or cleared state.
+  const auto match2 = tracker.consume_own_offer({"text/plain", "application/x-sds-own-2"}, owned3->marker_mime);
+  ASSERT_TRUE(match2.has_value());
+  EXPECT_EQ(*match2, owned2);
+  EXPECT_FALSE(sds::clipboard::wl::should_restore_own_selection(true, true, owned3->marker_mime, *match2));
+  EXPECT_FALSE(sds::clipboard::wl::should_restore_own_selection(false, true, owned3->marker_mime, *match2));
+  EXPECT_FALSE(sds::clipboard::wl::should_restore_own_selection(false, true, "", *match2));
+  EXPECT_FALSE(sds::clipboard::wl::should_restore_own_selection(false, false, owned3->marker_mime, *match2));
+
+  // own-3 remains queued so its later echo still resolves to owned3 and is eligible when active_source_marker matches.
+  ASSERT_EQ(tracker.pending_own_markers.size(), 1u);
+  EXPECT_EQ(tracker.pending_own_markers.front().first, owned3->marker_mime);
+  const auto match3 = tracker.consume_own_offer({"application/x-sds-own-3"}, owned3->marker_mime);
+  ASSERT_TRUE(match3.has_value());
+  EXPECT_EQ(*match3, owned3);
+  EXPECT_TRUE(sds::clipboard::wl::should_restore_own_selection(false, true, owned3->marker_mime, *match3));
+}
+
+TEST(ClipboardWaylandTrackerTest, ExternalOrNullSelectionPreservesActiveSourceMarkerForOwnEcho) {
+  sds::clipboard::wl::own_selection_tracker_t tracker;
+  auto owned1 = std::make_shared<sds::clipboard::wl::owned_t>();
+  owned1->marker_mime = "application/x-sds-own-1";
+  owned1->item.text = "superseded-one";
+
+  auto owned2 = std::make_shared<sds::clipboard::wl::owned_t>();
+  owned2->marker_mime = "application/x-sds-own-2";
+  owned2->item.text = "active-two";
+
+  // Publish own-1, supersede it with own-2 (live source_ with active_source_marker == own-2).
+  tracker.record_own_write(owned1->marker_mime, owned1);
+  tracker.record_own_write(owned2->marker_mime, owned2);
+  bool owning = true;
+  const bool has_source = true;
+  const std::string active_source_marker = owned2->marker_mime;
+
+  // An external or null selection arrives before own-2's echo: owning_ clears, active_source_marker_ remains intact.
+  EXPECT_FALSE(tracker.consume_own_offer({"text/plain;charset=utf-8"}).has_value());
+  EXPECT_FALSE(tracker.consume_null_selection());
+  owning = false;
+
+  // An echo for the older superseded marker must NOT restore ownership.
+  const auto match1 = tracker.consume_own_offer({"text/plain", owned1->marker_mime});
+  ASSERT_TRUE(match1.has_value());
+  EXPECT_EQ(*match1, owned1);
+  EXPECT_FALSE(sds::clipboard::wl::should_restore_own_selection(owning, has_source, active_source_marker, *match1));
+
+  // A subsequent compositor echo matching active_source_marker DOES restore ownership while source_ is alive.
+  const auto match2 = tracker.consume_own_offer({"text/plain", owned2->marker_mime});
+  ASSERT_TRUE(match2.has_value());
+  EXPECT_EQ(*match2, owned2);
+  EXPECT_TRUE(sds::clipboard::wl::should_restore_own_selection(owning, has_source, active_source_marker, *match2));
+}
+
+TEST(ClipboardWaylandTrackerTest, UpdateOwnOfferReplacesPendingLazySnapshotWithoutWeakeningMarkerCheck) {
+  sds::clipboard::wl::own_selection_tracker_t tracker;
+  auto initial = std::make_shared<sds::clipboard::wl::owned_t>();
+  initial->marker_mime = "application/x-sds-own-5";
+  initial->lazy = std::make_shared<sds::clipboard::wl::lazy_state_t>();
+  initial->lazy->offer_id = "offer-5";
+  initial->lazy->kind = "files";
+
+  auto other = std::make_shared<sds::clipboard::wl::owned_t>();
+  other->marker_mime = "application/x-sds-own-6";
+  other->item.text = "six";
+
+  tracker.record_own_write(initial->marker_mime, initial);
+  tracker.record_own_write(other->marker_mime, other);
+
+  auto completed = std::make_shared<sds::clipboard::wl::owned_t>();
+  completed->marker_mime = "application/x-sds-own-5";
+  completed->lazy = initial->lazy;
+  completed->lazy->ready = true;
+  completed->item.file_offer = "copy\nfile:///tmp/staged.bin";
+
+  // Updating an unknown marker must leave queued entries untouched.
+  tracker.update_own_offer("application/x-sds-own-999", completed);
+  tracker.update_own_offer(completed->marker_mime, completed);
+
+  // Echoing the updated marker returns the completed payload and still validates marker equality.
+  const auto matched = tracker.consume_own_offer({"x-special/gnome-copied-files", "application/x-sds-own-5"}, completed->marker_mime);
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_EQ(*matched, completed);
+  ASSERT_TRUE((*matched)->item.file_offer.has_value());
+  EXPECT_EQ(*(*matched)->item.file_offer, "copy\nfile:///tmp/staged.bin");
+  EXPECT_TRUE(sds::clipboard::wl::should_restore_own_selection(false, true, completed->marker_mime, *matched));
+  EXPECT_FALSE(sds::clipboard::wl::should_restore_own_selection(false, true, "application/x-sds-own-6", *matched));
+
+  const auto matched_other = tracker.consume_own_offer({"application/x-sds-own-6"}, other->marker_mime);
+  ASSERT_TRUE(matched_other.has_value());
+  EXPECT_EQ(*matched_other, other);
+}
+
 TEST(ClipboardWaylandTrackerTest, BoundsPendingMarkersToMaxCapacity) {
   sds::clipboard::wl::own_selection_tracker_t tracker;
   for (std::size_t i = 0; i < 40; ++i) {
@@ -125,7 +232,9 @@ TEST(ClipboardWaylandBackendTest, FailsToStartWithoutWaylandDisplay) {
   auto backend = sds::clipboard::wl::make_backend();
   ASSERT_TRUE(backend);
   EXPECT_EQ(backend->name(), "wayland");
-  EXPECT_LT(backend->start([]() {}), 0);
+  EXPECT_LT(backend->start([]() {
+  }),
+            0);
   EXPECT_FALSE(backend->read({100, 100}, 10ms));
   EXPECT_EQ(backend->write({.text = "x", .png = std::nullopt}), -1);
 }

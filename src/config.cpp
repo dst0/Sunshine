@@ -1682,38 +1682,79 @@ namespace config {
     return true;
   }
 
+  namespace {
+    /**
+     * @brief Return whether a path ends with a platform directory separator.
+     *
+     * @param path Path string to inspect.
+     * @return True if `path` ends with `/` (or `\\` on Windows).
+     */
+    bool ends_with_separator(std::string_view path) {
+      if (path.empty()) {
+        return false;
+      }
+#ifdef _WIN32
+      return path.back() == '/' || path.back() == '\\';
+#else
+      return path.back() == '/';
+#endif
+    }
+
+    /**
+     * @brief Strip redundant trailing directory separators while preserving filesystem roots.
+     *
+     * On POSIX, backslashes are valid filename characters and are never stripped.
+     *
+     * @param raw Path string to normalize.
+     * @return Normalized path string.
+     */
+    std::string trim_trailing_separators(std::string_view raw) {
+      std::string cleaned {raw};
+      while (cleaned.size() > 1 && ends_with_separator(cleaned)) {
+        const fs::path candidate {cleaned};
+        if (candidate == candidate.root_path() && cleaned.size() <= candidate.root_path().string().size()) {
+          break;
+        }
+        cleaned.pop_back();
+      }
+      return cleaned;
+    }
+
+    /**
+     * @brief Return the compile-time fallback assets directory with redundant trailing separators removed.
+     *
+     * @return Normalized `SUNSHINE_ASSETS_DIR` fallback string.
+     */
+    std::string default_assets_dir() {
+      return trim_trailing_separators(SUNSHINE_ASSETS_DIR);
+    }
+  }  // namespace
+
   std::string resolve_assets_dir(const char *env_value) {
     if (env_value == nullptr || *env_value == '\0') {
-      return SUNSHINE_ASSETS_DIR;
+      return default_assets_dir();
     }
 
     const std::string_view raw {env_value};
     const fs::path path {raw};
     if (!path.is_absolute()) {
       BOOST_LOG(warning) << "Ignoring SUNSHINE_ASSETS_DIR ["sv << raw << "]: path must be absolute"sv;
-      return SUNSHINE_ASSETS_DIR;
+      return default_assets_dir();
     }
 
     for (const auto &part : path) {
       if (part == "..") {
         BOOST_LOG(warning) << "Ignoring SUNSHINE_ASSETS_DIR ["sv << raw << "]: '..' path components are not allowed"sv;
-        return SUNSHINE_ASSETS_DIR;
+        return default_assets_dir();
       }
     }
 
-    std::string cleaned {raw};
-    while (cleaned.size() > 1 && (cleaned.back() == '/' || cleaned.back() == '\\')) {
-      const fs::path candidate {cleaned};
-      if (candidate == candidate.root_path() && cleaned.size() <= candidate.root_path().string().size()) {
-        break;
-      }
-      cleaned.pop_back();
-    }
+    std::string cleaned = trim_trailing_separators(raw);
 
     std::error_code ec;
     if (!fs::is_directory(fs::path {cleaned}, ec) || ec) {
       BOOST_LOG(warning) << "Ignoring SUNSHINE_ASSETS_DIR ["sv << raw << "]: not an existing directory"sv;
-      return SUNSHINE_ASSETS_DIR;
+      return default_assets_dir();
     }
     return cleaned;
   }
@@ -1725,7 +1766,10 @@ namespace config {
 
   std::string web_dir() {
     const auto &base = assets_dir();
-    return base == "/" ? std::string {"/web/"} : base + "/web/";
+    if (ends_with_separator(base)) {
+      return base + "web/";
+    }
+    return base + "/web/";
   }
 
   std::optional<std::uint64_t> parse_byte_size(std::string_view text) {
@@ -1886,8 +1930,7 @@ namespace config {
       }
     }
     string_f(vars, "lossless_zero_copy", sds.lossless_zero_copy);
-    if (!sds.lossless_zero_copy.empty() && sds.lossless_zero_copy != "auto" &&
-        sds.lossless_zero_copy != "disabled") {
+    if (!sds.lossless_zero_copy.empty() && sds.lossless_zero_copy != "auto" && sds.lossless_zero_copy != "disabled") {
       BOOST_LOG(warning) << "Invalid lossless_zero_copy value '"sv << sds.lossless_zero_copy << "', falling back to 'auto'"sv;
       sds.lossless_zero_copy = "auto";
     }

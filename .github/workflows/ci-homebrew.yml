@@ -306,17 +306,17 @@ jobs:
 
           # update livecheck to check for latest stable or pre-release
           # shellcheck disable=SC1004
-          sed -i '/strategy :github_latest do |json, regex|/,/^    end$/c\
-              strategy :github_releases do |json, regex|\
-                json.map do |release|\
-                  next if release["draft"]\
+          sed -i '/strategy :github_latest do |json, regex|/,/^      end$/c\
+                strategy :github_releases do |json, regex|\
+                  json.map do |release|\
+                    next if release["draft"]\
           \
-                  match = release["tag_name"]&.match(regex)\
-                  next if match.blank?\
+                    match = release["tag_name"]&.match(regex)\
+                    next if match.blank?\
           \
-                  match[1]\
-                end\
-              end' $formula_file
+                    match[1]\
+                  end\
+                end' $formula_file
 
       - name: Upload Artifacts (Beta)
         if: matrix.release

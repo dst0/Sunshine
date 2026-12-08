@@ -1402,6 +1402,9 @@ TEST_F(SdsModuleTest, StopReleasesParkedPollsAndRejectsLateWork) {
 }
 
 TEST_F(SdsModuleTest, LazyClipboardOfferStreamsClientToHostOnlyAfterPasteDemand) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   sds::stop();
   options.file_clipboard = true;
@@ -1504,6 +1507,9 @@ TEST_F(SdsModuleTest, LazyClipboardOfferStreamsClientToHostOnlyAfterPasteDemand)
 }
 
 TEST_F(SdsModuleTest, LazyClipboardOfferStreamsHostFilesAndLargePngInChunks) {
+#ifndef __linux__
+  GTEST_SKIP() << "capture_lazy_sources() is Linux-only";
+#endif
   using enum sds::op_e;
   sds::stop();
   options.file_clipboard = true;
@@ -1553,6 +1559,9 @@ TEST_F(SdsModuleTest, LazyClipboardOfferStreamsHostFilesAndLargePngInChunks) {
 }
 
 TEST_F(SdsModuleTest, UnifiedDropCommitsToInboxFallbackWithCollisionAndNoExecBits) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   const std::string data_a = test_utils::sds::random_bytes(5000, 12);
   const std::string data_b = test_utils::sds::random_bytes(3000, 34);
@@ -1610,6 +1619,9 @@ namespace {
 }  // namespace
 
 TEST_F(SdsModuleTest, ParallelDropCreatesCannotExceedTheTransferCap) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   // Hold the file worker so that every create passes the handler-time check before any registers.
   std::promise<void> release;
@@ -1638,6 +1650,9 @@ TEST_F(SdsModuleTest, ParallelDropCreatesCannotExceedTheTransferCap) {
 }
 
 TEST_F(SdsModuleTest, DropStagingIsReservedAgainstPerClientAndGlobalBudgets) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   add_client(CERT_C, "uuid-c");
   const auto max = options.files.file_max;
@@ -1659,6 +1674,9 @@ TEST_F(SdsModuleTest, DropStagingIsReservedAgainstPerClientAndGlobalBudgets) {
 }
 
 TEST_F(SdsModuleTest, DropStagingReservationsAreReleasedWhenTheStreamEnds) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   const auto max = options.files.file_max;
   sds::on_stream_state(CERT_A, true);
@@ -1676,6 +1694,9 @@ TEST_F(SdsModuleTest, DropStagingReservationsAreReleasedWhenTheStreamEnds) {
 }
 
 TEST_F(SdsModuleTest, StagedChunksKeepTheFreeSpaceFloorAndLeaveRoomForOtherReservations) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   constexpr std::uint64_t MiB = 1024 * 1024;
   const auto floor = sds::file_clipboard::staging_floor(options.files.min_free_space);
@@ -1746,6 +1767,9 @@ protected:
 };
 
 TEST_F(SdsLazyOfferModuleTest, ClientOfferStagingSharesTheDropBudgetUntilReleased) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   publish_and_start("offer_budget", options.files.file_max);
   EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("more.bin", 1))).status, 507) << "the offer holds A's staging budget";
@@ -1757,6 +1781,9 @@ TEST_F(SdsLazyOfferModuleTest, ClientOfferStagingSharesTheDropBudgetUntilRelease
 }
 
 TEST_F(SdsLazyOfferModuleTest, OnlyThePublisherCanCancelAClipboardOffer) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   publish_and_start("offer_owner", 1000);
 
@@ -1780,6 +1807,9 @@ TEST_F(SdsLazyOfferModuleTest, OnlyThePublisherCanCancelAClipboardOffer) {
 }
 
 TEST_F(SdsLazyOfferModuleTest, FailedCompleteReleasesStagingBudgetAndRetiresOffer) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   publish_and_start("offer_fail_complete", options.files.file_max);
 
@@ -1923,6 +1953,9 @@ TEST_F(SdsModuleTest, QueuedMetricsRequestsAreCheckedAgainAndShareThePendingWork
 }
 
 TEST_F(SdsModuleTest, LazyClipboardOffersIsolateClientsAndPreventDuplicateCompleteFail) {
+#ifndef __linux__
+  GTEST_SKIP() << "create_chunk_stage() is Linux-only";
+#endif
   using enum sds::op_e;
   sds::stop();
   options.file_clipboard = true;
