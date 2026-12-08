@@ -200,6 +200,36 @@ INSTANTIATE_TEST_SUITE_P(
       true,
       "Flatpak installer stops after udev reload failure"
     },
+    ExternalCommandTestData {
+      "bash tests/scripts/test_linux_build_rust.sh ready",
+      "linux",
+      true,
+      "Rust setup keeps a ready toolchain"
+    },
+    ExternalCommandTestData {
+      "bash tests/scripts/test_linux_build_rust.sh rustup-default-quirk",
+      "linux",
+      true,
+      "Rust setup tolerates packaged rustup default failure"
+    },
+    ExternalCommandTestData {
+      "bash tests/scripts/test_linux_build_rust.sh rustup-init",
+      "linux",
+      true,
+      "Rust setup falls back to pinned rustup init"
+    },
+    ExternalCommandTestData {
+      "bash tests/scripts/test_linux_build_rust.sh checksum-mismatch",
+      "linux",
+      true,
+      "Rust setup rejects rustup init checksum mismatch"
+    },
+    ExternalCommandTestData {
+      "bash tests/scripts/test_linux_build_rust.sh no-auto-install",
+      "linux",
+      true,
+      "Rust setup honors disabled dependency installation"
+    },
     // Cross-platform tests with xfail on Windows CI
     ExternalCommandTestData {
       SIMPLE_COMMAND,

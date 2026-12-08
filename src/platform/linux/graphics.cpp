@@ -1478,9 +1478,7 @@ namespace egl {
         return true;
       };
 
-      if (!link_program(3, 2, "cursor") ||
-          !link_program(2, 1, "ycocgr UV") ||
-          !link_program(1, 0, "ycocgr Y")) {
+      if (!link_program(3, 2, "cursor") || !link_program(2, 1, "ycocgr UV") || !link_program(1, 0, "ycocgr Y")) {
         return std::nullopt;
       }
     }

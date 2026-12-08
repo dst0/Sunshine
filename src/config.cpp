@@ -1813,8 +1813,7 @@ namespace config {
     bool_f(vars, "mic_passthrough", sds.mic_passthrough);
     bool_f(vars, "lossless_video", sds.lossless_video);
     string_f(vars, "lossless_encoder", sds.lossless_encoder);
-    if (!sds.lossless_encoder.empty() && sds.lossless_encoder != "auto" &&
-        sds.lossless_encoder != "gpu" && sds.lossless_encoder != "cpu") {
+    if (!sds.lossless_encoder.empty() && sds.lossless_encoder != "auto" && sds.lossless_encoder != "gpu" && sds.lossless_encoder != "cpu") {
       BOOST_LOG(warning) << "Invalid lossless_encoder value '"sv << sds.lossless_encoder << "', falling back to 'auto'"sv;
       sds.lossless_encoder = "auto";
     }
@@ -1832,8 +1831,7 @@ namespace config {
       }
       long parsed = 0;
       const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed, 10);
-      if (sv.empty() || ec != std::errc {} || ptr != sv.data() + sv.size() ||
-          parsed < -1L || parsed > 1000000L) {
+      if (sv.empty() || ec != std::errc {} || ptr != sv.data() + sv.size() || parsed < -1L || parsed > 1000000L) {
         BOOST_LOG(warning) << "Invalid lossless_hybrid_max_cpu_tiles value '"sv << hybrid_tiles_raw << "', falling back to -1 (adaptive)"sv;
         sds.lossless_hybrid_max_cpu_tiles = -1;
       } else {

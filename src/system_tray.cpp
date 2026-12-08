@@ -492,9 +492,9 @@ namespace system_tray {
         };
       } else {
         tray.notification_title = "Virtual HID Broker Is Unavailable";
-        tray.notification_text = "Install and start Virtual HID Broker to use virtual gamepads. Click to download.";
+        tray.notification_text = "Install and start Virtual HID Broker to use virtual gamepads. Click for instructions.";
         tray.notification_cb = []() {
-          tray_virtualhid_download_cb(nullptr);
+          launch_ui("/troubleshooting#virtualhid");
         };
       }
       tray.notification_icon = tray.allIconPaths[4];

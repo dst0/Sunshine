@@ -629,7 +629,7 @@ TEST_F(SystemTrayTest, ShowsMacBrokerLicenseAndAvailabilityWithOptionalStartupNo
   EXPECT_STREQ(menu[0].text, "Status: Unavailable");
   EXPECT_STREQ(menu[3].text, "License service: Unavailable");
   EXPECT_STREQ(tray_data.notification_title, "Virtual HID Broker Is Unavailable");
-  EXPECT_STREQ(tray_data.notification_text, "Install and start Virtual HID Broker to use virtual gamepads. Click to download.");
+  EXPECT_STREQ(tray_data.notification_text, "Install and start Virtual HID Broker to use virtual gamepads. Click for instructions.");
   EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
   EXPECT_NE(tray_data.notification_cb, nullptr);
 

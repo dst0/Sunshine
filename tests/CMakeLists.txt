@@ -78,10 +78,11 @@ set(SUNSHINE_TEST_RUNTIME_DIR
 
 # modify SUNSHINE_DEFINITIONS
 if (WIN32)
-    list(APPEND
-            SUNSHINE_DEFINITIONS SUNSHINE_SHADERS_DIR="${SUNSHINE_TEST_SOURCE_DIR}/src_assets/windows/assets/shaders/directx")
+    list(APPEND SUNSHINE_DEFINITIONS
+            SUNSHINE_SHADERS_DIR="${SUNSHINE_TEST_SOURCE_DIR}/src_assets/windows/assets/shaders/directx")
 elseif (NOT APPLE)
-    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_SHADERS_DIR="${SUNSHINE_TEST_SOURCE_DIR}/src_assets/linux/assets/shaders/opengl")
+    list(APPEND SUNSHINE_DEFINITIONS
+            SUNSHINE_SHADERS_DIR="${SUNSHINE_TEST_SOURCE_DIR}/src_assets/linux/assets/shaders/opengl")
 endif ()
 
 set(TEST_DEFINITIONS)  # list will be appended as needed

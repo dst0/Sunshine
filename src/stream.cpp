@@ -517,7 +517,7 @@ namespace stream {
      * @return True when the requested transition happened.
      */
     bool change_running_state(session_t &session, bool running);
-  }
+  }  // namespace session
 
   /**
    * @brief Runtime state for one audio/video streaming session.
@@ -2303,7 +2303,7 @@ namespace stream {
     namespace {
       std::mutex lifecycle_mutex;  ///< Orders state transitions and observer delivery.
       std::map<std::string, std::set<session_t *>, std::less<>> running_by_client;  ///< Exact session identities per certificate.
-    }
+    }  // namespace
 
     bool change_running_state(session_t &session, bool running) {
       std::lock_guard lock {lifecycle_mutex};

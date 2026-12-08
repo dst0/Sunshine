@@ -680,14 +680,7 @@ namespace proc {
       // Preserve session-specific environment variables for the running app
       for (const auto &var : _env) {
         std::string name = var.get_name();
-        if (name.find("SUNSHINE_APP_") == 0 ||
-            name.find("SUNSHINE_CLIENT_") == 0 ||
-            name.find("SUNSHINE_CAPTURE_") == 0 ||
-            name == "DRI_PRIME" ||
-            name == "MESA_VK_DEVICE_SELECT" ||
-            name == "__NV_PRIME_RENDER_OFFLOAD" ||
-            name == "__GLX_VENDOR_LIBRARY_NAME" ||
-            name == "__VK_LAYER_NV_optimus") {
+        if (name.find("SUNSHINE_APP_") == 0 || name.find("SUNSHINE_CLIENT_") == 0 || name.find("SUNSHINE_CAPTURE_") == 0 || name == "DRI_PRIME" || name == "MESA_VK_DEVICE_SELECT" || name == "__NV_PRIME_RENDER_OFFLOAD" || name == "__GLX_VENDOR_LIBRARY_NAME" || name == "__VK_LAYER_NV_optimus") {
           other._env[name] = var.to_string();
         }
       }

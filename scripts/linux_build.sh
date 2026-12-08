@@ -617,8 +617,16 @@ if [[ "$(printf '%s\n' "$installed_version" "$min_version" | sort -V | head -n1)
   fi
 }
 
+# Rust toolchain installed when the distribution's Rust is missing or older than the sds-http-rs minimum.
+readonly SDS_RUST_TOOLCHAIN_DEFAULT="1.100.1"
+# Pinned rustup-init, used only where the distribution has neither Rust >= 1.82 nor a rustup package (Ubuntu 22.04).
+readonly RUSTUP_INIT_VERSION="1.29.3"
+readonly RUSTUP_INIT_SHA256_X86_64="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+readonly RUSTUP_INIT_SHA256_AARCH64="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
+
 function ensure_rust_toolchain() {
   local min_rustc_version="1.82.0"
+  local rust_toolchain="${SDS_RUST_TOOLCHAIN:-${SDS_RUST_TOOLCHAIN_DEFAULT}}"
 
   refresh_rust_env() {
     for rust_bin in /cargo/bin "$HOME/.cargo/bin"; do
@@ -638,6 +646,51 @@ function ensure_rust_toolchain() {
     [[ "$(printf '%s\n' "$min_rustc_version" "$rustc_ver" | sort -V | head -n1)" == "$min_rustc_version" ]]
   }
 
+  install_with_rustup() {
+    # Ubuntu's packaged rustup (1.26) installs the toolchain and sets the default, then exits non-zero
+    # because it does not live under ~/.cargo. check_rust_ready decides whether the toolchain works.
+    rustup toolchain install "${rust_toolchain}" --profile minimal || true
+    rustup default "${rust_toolchain}" || true
+  }
+
+  install_with_rustup_init() {
+    local rustup_triple rustup_sha256
+    case "$(uname -m)" in
+      x86_64)
+        rustup_triple="x86_64-unknown-linux-gnu"
+        rustup_sha256="${RUSTUP_INIT_SHA256_X86_64}"
+        ;;
+      aarch64 | arm64)
+        rustup_triple="aarch64-unknown-linux-gnu"
+        rustup_sha256="${RUSTUP_INIT_SHA256_AARCH64}"
+        ;;
+      *)
+        echo "No pinned rustup-init for $(uname -m); install cargo/rustc >= ${min_rustc_version} manually" >&2
+        return 1
+        ;;
+    esac
+
+    local rustup_dir rustup_url
+    rustup_dir=$(mktemp -d)
+    rustup_url="https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/${rustup_triple}/rustup-init"
+    echo "Installing Rust ${rust_toolchain} with rustup-init ${RUSTUP_INIT_VERSION}..."
+    if command -v curl >/dev/null 2>&1; then
+      curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "${rustup_dir}/rustup-init" "${rustup_url}"
+    else
+      wget -q --https-only -O "${rustup_dir}/rustup-init" "${rustup_url}"
+    fi
+    if ! echo "${rustup_sha256}  ${rustup_dir}/rustup-init" | sha256sum -c -; then
+      rm -rf "${rustup_dir}"
+      echo "rustup-init checksum mismatch" >&2
+      return 1
+    fi
+    chmod +x "${rustup_dir}/rustup-init"
+    # The distribution's older cargo/rustc stay installed; ~/.cargo/bin goes first on PATH instead.
+    RUSTUP_INIT_SKIP_PATH_CHECK=yes \
+      "${rustup_dir}/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "${rust_toolchain}"
+    rm -rf "${rustup_dir}"
+  }
+
   refresh_rust_env
   if check_rust_ready; then
     cargo --version
@@ -651,37 +704,35 @@ function ensure_rust_toolchain() {
   fi
 
   if command -v rustup >/dev/null 2>&1; then
-    echo "Installing/updating Rust stable toolchain via rustup..."
-    rustup toolchain install stable --profile minimal
-    rustup default stable
+    echo "Installing Rust ${rust_toolchain} via rustup..."
+    install_with_rustup
+  elif [[ $EUID -ne 0 && -z "${sudo_cmd}" ]]; then
+    echo "Rust toolchain (cargo/rustc >= ${min_rustc_version}) is missing and packages need root or sudo; trying rustup-init"
+  elif [[ "$distro" == "$DISTRO_DEBIAN" || "$distro" == "$DISTRO_UBUNTU" ]] && apt-cache show rustup >/dev/null 2>&1; then
+    echo "Installing rustup + Rust ${rust_toolchain}..."
+    $package_update_command
+    $package_install_command rustup
+    install_with_rustup
   else
-    if [[ $EUID -ne 0 && -z "${sudo_cmd}" ]]; then
-      echo "Rust toolchain (cargo/rustc >= ${min_rustc_version}) is missing and automatic installation requires root or sudo (omit --sudo-off or mount /cargo/bin)" >&2
-      return 1
-    fi
-
-    if [[ "$distro" == "$DISTRO_DEBIAN" || "$distro" == "$DISTRO_UBUNTU" ]] && apt-cache show rustup >/dev/null 2>&1; then
-      echo "Installing rustup + stable toolchain..."
-      $package_update_command
-      $package_install_command rustup
-      rustup toolchain install stable --profile minimal
-      rustup default stable
+    local -a rust_pkgs=()
+    if [[ "$distro" == "$DISTRO_ARCH" ]]; then
+      rust_pkgs=("rust")
+    elif [[ "$distro" == "$DISTRO_FEDORA" ]]; then
+      rust_pkgs=("rust" "cargo")
     else
-      local -a rust_pkgs=()
-      if [[ "$distro" == "$DISTRO_ARCH" ]]; then
-        rust_pkgs=("rust")
-      elif [[ "$distro" == "$DISTRO_FEDORA" ]]; then
-        rust_pkgs=("rust" "cargo")
-      else
-        rust_pkgs=("rustc" "cargo")
-      fi
-      echo "Installing missing Rust toolchain packages: ${rust_pkgs[*]}"
-      $package_update_command
-      $package_install_command "${rust_pkgs[@]}"
+      rust_pkgs=("rustc" "cargo")
     fi
+    echo "Installing missing Rust toolchain packages: ${rust_pkgs[*]}"
+    $package_update_command
+    $package_install_command "${rust_pkgs[@]}"
   fi
 
   refresh_rust_env
+  if ! check_rust_ready; then
+    echo "Distribution Rust is missing or older than ${min_rustc_version}"
+    install_with_rustup_init || true
+    refresh_rust_env
+  fi
   if ! check_rust_ready; then
     echo "Failed to install a working cargo/rustc toolchain >= ${min_rustc_version}" >&2
     rustc --version 2>/dev/null || true

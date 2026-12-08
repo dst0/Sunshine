@@ -4,19 +4,19 @@
  */
 #pragma once
 #ifndef SDS_LOSSLESS_CODEC_H
-#define SDS_LOSSLESS_CODEC_H
+  #define SDS_LOSSLESS_CODEC_H
 
-#include "lossless_hash.h"
+  #include "lossless_hash.h"
 
-#include <array>
-#include <atomic>
-#include <condition_variable>
-#include <cstddef>
-#include <cstdint>
-#include <functional>
-#include <mutex>
-#include <thread>
-#include <vector>
+  #include <array>
+  #include <atomic>
+  #include <condition_variable>
+  #include <cstddef>
+  #include <cstdint>
+  #include <functional>
+  #include <mutex>
+  #include <thread>
+  #include <vector>
 
 namespace sds::lossless {
 
@@ -33,8 +33,8 @@ namespace sds::lossless {
 
   inline constexpr int TILE_SIZE = 32;
   inline constexpr int MAX_TILE_PIXELS = TILE_SIZE * TILE_SIZE;  // 1024
-  inline constexpr int MAX_TILE_PAYLOAD = MAX_TILE_PIXELS * 3;   // 3072 bytes (RAW_RGB24 ceiling)
-  inline constexpr int GPU_TILE_SLOT_STRIDE = 3088;              // 16-byte aligned fixed slot for GPU shaders
+  inline constexpr int MAX_TILE_PAYLOAD = MAX_TILE_PIXELS * 3;  // 3072 bytes (RAW_RGB24 ceiling)
+  inline constexpr int GPU_TILE_SLOT_STRIDE = 3088;  // 16-byte aligned fixed slot for GPU shaders
   inline constexpr int MAX_COPY_RECTS = 4;
   inline constexpr int MAX_FRAME_DIM = 16384;
   inline constexpr int MAX_CURSOR_DIM = 256;
@@ -411,6 +411,7 @@ namespace sds::lossless {
       tile_mode_e mode = tile_mode_e::raw_rgb24;
       std::vector<std::uint8_t> payload;
     };
+
     std::vector<tile_slot_t> tile_slots_;
 
     // Persistent worker pool for sub-millisecond dispatch
@@ -450,9 +451,17 @@ namespace sds::lossless {
       return curr_bgra_.data();
     }
 
-    int width() const { return width_; }
-    int height() const { return height_; }
-    int stride() const { return width_ * 4; }
+    int width() const {
+      return width_;
+    }
+
+    int height() const {
+      return height_;
+    }
+
+    int stride() const {
+      return width_ * 4;
+    }
 
   private:
     void ensure_workers(int count);
@@ -474,6 +483,7 @@ namespace sds::lossless {
       const std::uint8_t *payload = nullptr;
       std::uint16_t payload_len = 0;
     };
+
     std::vector<dirty_ref_t> dirty_refs_;
 
     std::mutex pool_mutex_;

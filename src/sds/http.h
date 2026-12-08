@@ -44,11 +44,13 @@ namespace sds::http {
     explicit transport_budget_t(transport_limits_t limits);
     /** @brief Read counters under their accounting mutex. @return Current usage. */
     transport_usage_t usage() const;
+
   private:
     friend std::shared_ptr<transport_budget_t> register_routes(SimpleWeb::ServerBase<nvhttp::SunshineHTTPS> &, transport_limits_t);
     struct state_t;  ///< Internal accounting state shared with connection/request leases.
     std::shared_ptr<state_t> state;  ///< Shared state; no server lifetime dependency.
   };
+
   /**
    * @brief Paired HTTPS server type.
    */

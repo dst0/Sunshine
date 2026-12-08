@@ -368,9 +368,7 @@ namespace pipewire {
 
         // Add fallback for memptr
         for (const auto &fmt : format_map) {
-          if (lossless_mode &&
-              fmt.pw_format != SPA_VIDEO_FORMAT_BGRA &&
-              fmt.pw_format != SPA_VIDEO_FORMAT_BGRx) {
+          if (lossless_mode && fmt.pw_format != SPA_VIDEO_FORMAT_BGRA && fmt.pw_format != SPA_VIDEO_FORMAT_BGRx) {
             continue;
           }
           auto format_param = build_format_parameter(&pod_builder, width, height, target_framerate, fmt.pw_format, nullptr, 0);

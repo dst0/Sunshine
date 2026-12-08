@@ -1239,9 +1239,7 @@ namespace platf {
           }
           const std::uint32_t serial = static_cast<std::uint32_t>(xcursor->cursor_serial);
           if (has_last_ && serial == last_.serial) {
-            if (out.serial != last_.serial || out.visible != last_.visible ||
-                out.width != last_.width || out.height != last_.height ||
-                out.bgra.size() != last_.bgra.size()) {
+            if (out.serial != last_.serial || out.visible != last_.visible || out.width != last_.width || out.height != last_.height || out.bgra.size() != last_.bgra.size()) {
               out = last_;
             }
             return true;

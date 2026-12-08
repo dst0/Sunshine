@@ -1142,20 +1142,20 @@ namespace platf {
    * @brief Global libvirtualhid devices shared by clients.
    */
   struct input_raw_t {
-#ifdef __linux__
+  #ifdef __linux__
     const bool private_x11_input = std::getenv("SUNSHINE_PRIVATE_X11_INPUT") != nullptr;  ///< Explicit X11 service opt-in.
     const bool private_wayland_input = std::getenv("SUNSHINE_PRIVATE_WAYLAND_INPUT") != nullptr;  ///< Explicit Wayland service opt-in.
     const bool private_input = private_x11_input || private_wayland_input;  ///< Explicit service opt-in.
     virtualhid::input_context_t virtualhid = private_input ? virtualhid::input_context_t {nullptr} : virtualhid::input_context_t {};  ///< Never open host input in private mode.
-  #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
     std::unique_ptr<x11_virtual_input::session_t> x11 = private_x11_input ? std::make_unique<x11_virtual_input::session_t>() : nullptr;  ///< Dedicated Xvfb input.
-  #endif
-  #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+    #endif
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
     std::unique_ptr<wayland_virtual_input::session_t> wayland = private_wayland_input ? std::make_unique<wayland_virtual_input::session_t>() : nullptr;  ///< Dedicated Wayland compositor input.
-  #endif
-#else
+    #endif
+  #else
     virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
-#endif
+  #endif
   };
 
   namespace {
@@ -1184,31 +1184,31 @@ namespace platf {
    */
   input_t input() {
     auto input = input_t {new input_raw_t {}};
-#ifdef __linux__
+  #ifdef __linux__
     if (input->private_input) {
       bool any_private = false;
-  #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
       if (input->wayland && *input->wayland) {
         BOOST_LOG(info) << "Input is confined to the private Wayland desktop"sv;
         any_private = true;
       } else if (input->private_wayland_input) {
         BOOST_LOG(warning) << "Private Wayland input unavailable"sv;
       }
-  #endif
-  #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+    #endif
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
       if (input->x11 && *input->x11) {
         BOOST_LOG(info) << "Input is confined to the private X11 desktop"sv;
         any_private = true;
       } else if (input->private_x11_input) {
         BOOST_LOG(warning) << "Private X11 input unavailable"sv;
       }
-  #endif
+    #endif
       if (!any_private) {
         BOOST_LOG(error) << "Private virtual display input unavailable; host input remains disabled"sv;
       }
       return input;
     }
-#endif
+  #endif
     return input;
   }
 

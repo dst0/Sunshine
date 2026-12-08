@@ -1,3 +1,6 @@
+# Maintainer: SunshineStream
+# Sunshine issues: https://github.com/SunshineStream/Sunshine/issues
+# Pacman repository issues: https://github.com/LizardByte/pacman-repo/issues
 # Edit on github: https://github.com/SunshineStream/Sunshine/blob/master/packaging/linux/Arch/PKGBUILD
 # Reference: https://wiki.archlinux.org/title/PKGBUILD
 
@@ -16,6 +19,9 @@ arch=('x86_64' 'aarch64')
 url=@PROJECT_HOMEPAGE_URL@
 license=('GPL-3.0-only')
 install=sunshine.install
+# makepkg's default LTO flags leak into the aws-lc C objects that cargo bundles into sds-http-rs, and the
+# resulting static library links with undefined aws_lc_* symbols.
+options=('!lto')
 
 # this variable remains for future cases where we need an older version of gcc for cuda compatibility
 _gcc_version=15
@@ -70,6 +76,7 @@ makedepends=(
   'nodejs'
   'npm'
   'python-jinja'  # required by the glad OpenGL/EGL loader generator
+  'rust'  # sds-http-rs (cargo/rustc >= 1.82)
   'shaderc'
 )
 
@@ -94,8 +101,9 @@ if [[ "${_use_cuda::1}" == "d" ]] && pacman -Qi cuda &> /dev/null; then
 fi
 
 if [[ "${_use_cuda::1}" == "t" ]]; then
-  optdepends+=(
+  optdepends=(
     'cuda: Nvidia GPU encoding support'
+    "${optdepends[@]}"
   )
 fi
 
@@ -103,19 +111,6 @@ if [[ "${_support_headless_testing::1}" == "t" ]]; then
   optdepends+=(
     'xorg-server-xvfb: Virtual X server for headless testing'
   )
-fi
-
-# Ensure makedepends, checkdepends, optdepends are sorted
-if [ -n "${makedepends+x}" ]; then
-  mapfile -t tmp_array < <(printf '%s\n' "${makedepends[@]}" | sort)
-  makedepends=("${tmp_array[@]}")
-  unset tmp_array
-fi
-
-if [ -n "${optdepends+x}" ]; then
-  mapfile -t tmp_array < <(printf '%s\n' "${optdepends[@]}" | sort)
-  optdepends=("${tmp_array[@]}")
-  unset tmp_array
 fi
 
 prepare() {
@@ -233,6 +228,7 @@ check() {
         --exclude-noncode-lines \
         --exclude-throw-branches \
         --exclude-unreachable-branches \
+        --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
         --verbose \
         --xml-pretty \
         -o coverage.xml
