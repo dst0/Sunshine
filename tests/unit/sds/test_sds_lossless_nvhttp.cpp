@@ -93,7 +93,11 @@ namespace {
       proc::ctx_t slow;
       slow.name = "Slow start";
       slow.id = "43";
+#ifdef _WIN32
+      slow.prep_cmds.emplace_back("cmd /c ping -n 2 127.0.0.1 > nul", "", false);
+#else
       slow.prep_cmds.emplace_back("sleep 0.5", "", false);
+#endif
       apps.push_back(std::move(slow));
       proc::proc = proc::proc_t(std::move(env), std::move(apps));
 
@@ -458,6 +462,9 @@ TEST_F(SdsLosslessNvhttpTest, ResumeNegotiatesLosslessParamsAndRejectsInvalidOrC
 }
 
 TEST_F(SdsLosslessNvhttpTest, ParallelLaunchResumeAndCancelLeaveConsistentState) {
+#ifdef SUNSHINE_BUILD_FLATPAK
+  GTEST_SKIP() << "Flatpak prep commands require host flatpak-spawn D-Bus";
+#endif
   // Each request uses its own connection, so the HTTP server runs the handlers on parallel threads.
   const std::string launch_slow = "/launch?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=43&corever=1&mode=1920x1080x60&sdsLosslessMode=1";
   constexpr int launches = 4;

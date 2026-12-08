@@ -23,14 +23,13 @@ namespace test_utils::tls {
     static const bool supported = []() {
       SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
       if (!ctx) {
-        ERR_clear_error();
         return false;
       }
       const bool accepted = SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") == 1;
       SSL_CTX_free(ctx);
-      ERR_clear_error();
       return accepted;
     }();
+    ERR_clear_error();
     return supported;
   }
 }  // namespace test_utils::tls

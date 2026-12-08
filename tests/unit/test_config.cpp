@@ -522,9 +522,22 @@ TEST(ConfigAssetsDirTest, ResolvesValidDirectoryAndStripsTrailingSlashes) {
   EXPECT_EQ(config::resolve_assets_dir(expected.c_str()), expected);
   const std::string with_slashes = expected + "///";
   EXPECT_EQ(config::resolve_assets_dir(with_slashes.c_str()), expected);
-#ifndef _WIN32
+#ifdef _WIN32
+  const std::string with_backslashes = expected + "\\\\\\";
+  EXPECT_EQ(config::resolve_assets_dir(with_backslashes.c_str()), expected);
+  if (std::filesystem::is_directory("C:\\")) {
+    EXPECT_EQ(config::resolve_assets_dir("C:\\"), "C:\\");
+    EXPECT_EQ(config::resolve_assets_dir("C:\\\\"), "C:\\");
+    EXPECT_EQ(config::resolve_assets_dir("C:/"), "C:/");
+  }
+#else
   EXPECT_EQ(config::resolve_assets_dir("/"), "/");
   EXPECT_EQ(config::resolve_assets_dir("///"), "/");
+
+  const auto backslash_dir = temp_dir / "literal_backslash\\";
+  ASSERT_TRUE(std::filesystem::create_directories(backslash_dir, ec));
+  EXPECT_EQ(config::resolve_assets_dir(backslash_dir.string().c_str()), backslash_dir.string());
+  EXPECT_EQ(config::resolve_assets_dir((backslash_dir.string() + "//").c_str()), backslash_dir.string());
 #endif
   const std::string web = config::web_dir();
   EXPECT_FALSE(web.starts_with("//"));

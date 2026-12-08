@@ -29,7 +29,6 @@
 TEST(SessionOverrideTest, ValidatesAndResolvesRenderAdapterOverride) {
   platf::set_session_render_device_override(std::nullopt);
   platf::set_session_capture_adapter_override(std::nullopt);
-  const auto baseline_dev = platf::resolve_render_device();
 
   // Arbitrary paths must fail allowlist validation.
   EXPECT_FALSE(platf::validate_render_adapter_id(""));
@@ -53,6 +52,8 @@ TEST(SessionOverrideTest, ValidatesAndResolvesRenderAdapterOverride) {
   EXPECT_LE(defaults, 1);
   EXPECT_LE(capture_defaults, 1);
 
+#ifdef __linux__
+  const auto baseline_dev = platf::resolve_render_device();
   platf::set_session_render_device_override("/dev/dri/by-path/pci-0000:02:00.0-render");
   EXPECT_EQ(platf::resolve_render_device(), "/dev/dri/by-path/pci-0000:02:00.0-render");
 
@@ -69,6 +70,7 @@ TEST(SessionOverrideTest, ValidatesAndResolvesRenderAdapterOverride) {
 
   platf::set_session_capture_adapter_override(std::nullopt);
   EXPECT_FALSE(platf::is_session_capture_adapter_overridden());
+#endif
 }
 
 TEST(SessionOverrideTest, AppliesCaptureGpuOffloadEnvironment) {

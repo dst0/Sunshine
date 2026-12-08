@@ -40,8 +40,6 @@
 using namespace std::literals;
 
 namespace sds {
-  void invalidate_mic_sink_cache_for_test();
-
   namespace {
     std::atomic<int> mic_available_override {0};  ///< Tri-state override: -1 dynamic via mic::sink_available(), 0/1 forced.
     std::atomic_bool tile_refinement_enabled_atomic {false};  ///< Fast-path flag for active tile refinement capture tap.
@@ -750,13 +748,14 @@ namespace sds {
             return options_.file_transfer;
           case feature_e::file_clipboard:
             return file_clipboard_backend_ && options_.clipboard && options_.file_transfer;
-          case feature_e::mic: {
-            if (!options_.mic_passthrough) {
-              return false;
+          case feature_e::mic:
+            {
+              if (!options_.mic_passthrough) {
+                return false;
+              }
+              const int ov = mic_available_override.load(std::memory_order_acquire);
+              return ov >= 0 ? (ov != 0) : cached_mic_sink_available();
             }
-            const int ov = mic_available_override.load(std::memory_order_acquire);
-            return ov >= 0 ? (ov != 0) : cached_mic_sink_available();
-          }
           case feature_e::tile_refinement:
             return options_.tile_refinement && tile_refiner_ != nullptr;
           case feature_e::lossless_video:
@@ -3106,32 +3105,43 @@ namespace sds {
     return options;
   }
 
+  namespace {
+    /**
+     * @brief Start the SDS runtime with an explicit initial microphone availability override.
+     *
+     * Sets `mic_available_override` before publishing `current_runtime` so concurrent
+     * `/serverinfo` reads never transiently omit `"mic"` during startup.
+     *
+     * @param options Configuration.
+     * @param deps Collaborators.
+     * @param initial_mic_override Initial value for `mic_available_override` (`0` or `-1`).
+     * @return Zero on success.
+     */
+    int start_with_mic_override(options_t options, dependencies_t deps, int initial_mic_override) {
+      stop();
+      mic_available_override.store(initial_mic_override, std::memory_order_release);
+      invalidate_mic_sink_cache();
+      const bool observe = deps.observe_sessions;
+      auto runtime = std::make_shared<runtime_t>(std::move(options), std::move(deps));
+      {
+        std::lock_guard lock {runtime_mutex};
+        current_runtime = std::move(runtime);
+      }
+      if (observe) {
+        rtsp_stream::set_session_observer([](std::string_view cert, bool running) {
+          on_stream_state(cert, running);
+        });
+      }
+      return 0;
+    }
+  }  // namespace
+
   int start(options_t options, dependencies_t deps) {
-    stop();
-    mic_available_override.store(0, std::memory_order_release);
-    invalidate_mic_sink_cache();
-    const bool observe = deps.observe_sessions;
-    auto runtime = std::make_shared<runtime_t>(std::move(options), std::move(deps));
-    {
-      std::lock_guard lock {runtime_mutex};
-      current_runtime = std::move(runtime);
-    }
-    if (observe) {
-      rtsp_stream::set_session_observer([](std::string_view cert, bool running) {
-        on_stream_state(cert, running);
-      });
-    }
-    return 0;
+    return start_with_mic_override(std::move(options), std::move(deps), 0);
   }
 
   int start() {
-    auto options = options_from_config();
-    const int result = start(std::move(options));
-    if (result == 0) {
-      invalidate_mic_sink_cache();
-      mic_available_override.store(-1, std::memory_order_release);
-    }
-    return result;
+    return start_with_mic_override(options_from_config(), {}, -1);
   }
 
   void stop() {
@@ -3198,12 +3208,11 @@ namespace sds {
     mic_available_override.store(available ? 1 : 0, std::memory_order_release);
   }
 
-  /**
-   * @brief Clear the cached microphone sink probe result so the next check re-probes (tests).
-   */
+#ifdef SUNSHINE_TESTS
   void invalidate_mic_sink_cache_for_test() {
     invalidate_mic_sink_cache();
   }
+#endif
 
   void on_tile_refinement_sessions_changed(std::string_view stopped_cert) {
     if (const auto runtime = current(); runtime) {

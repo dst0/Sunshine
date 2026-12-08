@@ -18,11 +18,11 @@
 #endif
 
 #ifdef SUNSHINE_BUILD_VULKAN
-  #include <drm_fourcc.h>
-
   #include "misc.h"
   #include "src/logging.h"
   #include "src/platform/common.h"
+
+  #include <drm_fourcc.h>
 #endif
 
 using namespace std::literals;

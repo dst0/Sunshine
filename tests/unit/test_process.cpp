@@ -178,6 +178,9 @@ TEST(ProcessTest, CommandWaitTerminatesACommandThatOutlivesTheTimeout) {
 }
 
 TEST(ProcessTest, HungPrepAndUndoCommandsAreTerminatedSoTheLaunchLockIsReleased) {
+  #ifdef SUNSHINE_BUILD_FLATPAK
+  GTEST_SKIP() << "Flatpak prep commands require host flatpak-spawn D-Bus";
+  #endif
   boost::process::v1::environment env = boost::this_process::environment();
   proc::ctx_t hung {};
   hung.id = "42";
@@ -274,6 +277,9 @@ namespace {
 }  // namespace
 
 TEST(ProcessTest, ATimedOutPrepCommandLosesItsWholeProcessTree) {
+  #ifdef SUNSHINE_BUILD_FLATPAK
+  GTEST_SKIP() << "Flatpak prep commands require host flatpak-spawn D-Bus";
+  #endif
   const auto pid_file = fs::temp_directory_path() / std::format("sds-prep-tree-{}.pid", getpid());
   fs::remove(pid_file);
   const auto cleanup = util::fail_guard([&pid_file]() {
@@ -299,6 +305,9 @@ TEST(ProcessTest, ATimedOutPrepCommandLosesItsWholeProcessTree) {
 }
 
 TEST(ProcessTest, HelpersOfAPrepCommandThatFinishedKeepRunning) {
+  #ifdef SUNSHINE_BUILD_FLATPAK
+  GTEST_SKIP() << "Flatpak prep commands require host flatpak-spawn D-Bus";
+  #endif
   const auto pid_file = fs::temp_directory_path() / std::format("sds-prep-helper-{}.pid", getpid());
   fs::remove(pid_file);
   const auto cleanup = util::fail_guard([&pid_file]() {
@@ -671,7 +680,13 @@ TEST_F(ProcessPNGTest, ValidateAppImagePath_ValidPNG) {
 TEST_F(ProcessPNGTest, ValidateAppImagePath_OldSteamDefault) {
   // Test the special case for old steam image path
   const std::string result = proc::validate_app_image_path("./assets/steam.png");
-  EXPECT_EQ(result, config::assets_dir() + "/steam.png");
+  const auto &assets_dir = config::assets_dir();
+#ifdef _WIN32
+  const bool has_trailing_sep = !assets_dir.empty() && (assets_dir.back() == '/' || assets_dir.back() == '\\');
+#else
+  const bool has_trailing_sep = !assets_dir.empty() && assets_dir.back() == '/';
+#endif
+  EXPECT_EQ(result, has_trailing_sep ? (assets_dir + "steam.png") : (assets_dir + "/steam.png"));
 }
 
 /**

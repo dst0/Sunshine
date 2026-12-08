@@ -5,6 +5,9 @@
 
 #include "wayland_display_mode.h"
 
+#include "src/logging.h"
+#include "wlr-output-management-unstable-v1.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -14,11 +17,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
 #include <wayland-client.h>
-
-#include "src/logging.h"
-#include "wlr-output-management-unstable-v1.h"
 
 namespace platf::wayland_mode {
   namespace {
@@ -81,16 +80,20 @@ namespace platf::wayland_mode {
       .refresh = [](void *data, zwlr_output_mode_v1 *, std::int32_t refresh) {
         static_cast<mode_info_t *>(data)->refresh_mhz = refresh;
       },
-      .preferred = [](void *, zwlr_output_mode_v1 *) {},
-      .finished = [](void *, zwlr_output_mode_v1 *) {},
+      .preferred = [](void *, zwlr_output_mode_v1 *) {
+      },
+      .finished = [](void *, zwlr_output_mode_v1 *) {
+      },
     };
 
     const zwlr_output_head_v1_listener head_listener = {
       .name = [](void *data, zwlr_output_head_v1 *, const char *name) {
         static_cast<head_info_t *>(data)->name = name ? name : "";
       },
-      .description = [](void *, zwlr_output_head_v1 *, const char *) {},
-      .physical_size = [](void *, zwlr_output_head_v1 *, std::int32_t, std::int32_t) {},
+      .description = [](void *, zwlr_output_head_v1 *, const char *) {
+      },
+      .physical_size = [](void *, zwlr_output_head_v1 *, std::int32_t, std::int32_t) {
+      },
       .mode = [](void *data, zwlr_output_head_v1 *, zwlr_output_mode_v1 *mode) {
         auto *head = static_cast<head_info_t *>(data);
         auto info = std::make_unique<mode_info_t>();
@@ -127,10 +130,14 @@ namespace platf::wayland_mode {
       .finished = [](void *data, zwlr_output_head_v1 *) {
         static_cast<head_info_t *>(data)->finished = true;
       },
-      .make = [](void *, zwlr_output_head_v1 *, const char *) {},
-      .model = [](void *, zwlr_output_head_v1 *, const char *) {},
-      .serial_number = [](void *, zwlr_output_head_v1 *, const char *) {},
-      .adaptive_sync = [](void *, zwlr_output_head_v1 *, std::uint32_t) {},
+      .make = [](void *, zwlr_output_head_v1 *, const char *) {
+      },
+      .model = [](void *, zwlr_output_head_v1 *, const char *) {
+      },
+      .serial_number = [](void *, zwlr_output_head_v1 *, const char *) {
+      },
+      .adaptive_sync = [](void *, zwlr_output_head_v1 *, std::uint32_t) {
+      },
     };
 
     const zwlr_output_manager_v1_listener mgr_listener = {
@@ -177,16 +184,24 @@ namespace platf::wayland_mode {
       ~wl_ctx_t() {
         for (auto &h : state.heads) {
           for (auto &m : h->modes) {
-            if (m->proxy) zwlr_output_mode_v1_destroy(m->proxy);
+            if (m->proxy) {
+              zwlr_output_mode_v1_destroy(m->proxy);
+            }
           }
-          if (h->proxy) zwlr_output_head_v1_destroy(h->proxy);
+          if (h->proxy) {
+            zwlr_output_head_v1_destroy(h->proxy);
+          }
         }
         if (state.mgr) {
           zwlr_output_manager_v1_stop(state.mgr);
           zwlr_output_manager_v1_destroy(state.mgr);
         }
-        if (registry) wl_registry_destroy(registry);
-        if (display) wl_display_disconnect(display);
+        if (registry) {
+          wl_registry_destroy(registry);
+        }
+        if (display) {
+          wl_display_disconnect(display);
+        }
       }
     };
 
@@ -209,7 +224,8 @@ namespace platf::wayland_mode {
             zwlr_output_manager_v1_add_listener(c->state.mgr, &mgr_listener, &c->state);
           }
         },
-        .global_remove = [](void *, wl_registry *, std::uint32_t) {},
+        .global_remove = [](void *, wl_registry *, std::uint32_t) {
+        },
       };
       ctx.registry = wl_display_get_registry(ctx.display);
       if (!ctx.registry) {
@@ -377,8 +393,7 @@ namespace platf::wayland_mode {
     }
 
     const int target_mhz = fps * 1000;
-    if (head->enabled && head->width == width && head->height == height &&
-        (head->refresh_mhz == 0 || std::abs(head->refresh_mhz - target_mhz) <= 500)) {
+    if (head->enabled && head->width == width && head->height == height && (head->refresh_mhz == 0 || std::abs(head->refresh_mhz - target_mhz) <= 500)) {
       return true;
     }
 
