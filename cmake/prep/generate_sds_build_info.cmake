@@ -2,6 +2,10 @@
 # Usable both via include() at configure time and via `cmake -P` at build time.
 # Note: CMake regexes do not support `{m,n}` quantifiers, so length bounds are checked explicitly.
 
+if(CMAKE_SCRIPT_MODE_FILE)
+    cmake_minimum_required(VERSION 3.24)
+endif()
+
 function(_sds_validate_commit out_var raw_val)
     string(STRIP "${raw_val}" _val)
     string(TOLOWER "${_val}" _val)
@@ -58,6 +62,9 @@ endif()
 set(_sds_build_commit "")
 if(DEFINED ENV{SDS_BUILD_COMMIT} AND NOT "$ENV{SDS_BUILD_COMMIT}" STREQUAL "")
     _sds_validate_commit(_sds_build_commit "$ENV{SDS_BUILD_COMMIT}")
+endif()
+if(_sds_build_commit STREQUAL "" AND DEFINED ENV{COMMIT} AND NOT "$ENV{COMMIT}" STREQUAL "")
+    _sds_validate_commit(_sds_build_commit "$ENV{COMMIT}")
 endif()
 if(_sds_build_commit STREQUAL "" AND NOT "${_sds_github_commit}" STREQUAL "")
     _sds_validate_commit(_sds_build_commit "${_sds_github_commit}")
