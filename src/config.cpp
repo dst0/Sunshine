@@ -1711,10 +1711,14 @@ namespace config {
     std::string trim_trailing_separators(std::string_view raw) {
       std::string cleaned {raw};
       while (cleaned.size() > 1 && ends_with_separator(cleaned)) {
-        const fs::path candidate {cleaned};
-        if (candidate == candidate.root_path() && cleaned.size() <= candidate.root_path().string().size()) {
+#ifdef _WIN32
+        if (cleaned.size() == 3 && std::isalpha(static_cast<unsigned char>(cleaned[0])) && cleaned[1] == ':') {
           break;
         }
+        if (cleaned.size() == 2 && cleaned[0] == '\\' && cleaned[1] == '\\') {
+          break;
+        }
+#endif
         cleaned.pop_back();
       }
       return cleaned;
