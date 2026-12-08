@@ -309,18 +309,8 @@ namespace sds {
     const bool can_pull = allowed(permission_e::clipboard_read) && allowed(permission_e::file_download);
     const bool can_push = allowed(permission_e::clipboard_write) && allowed(permission_e::file_upload);
     const bool needs_fc_pull = (op == op_e::file_clipboard_get || op == op_e::clipboard_offer_entry_read);
-    const bool needs_fc_push = (
-      op == op_e::file_clipboard_put ||
-      op == op_e::clipboard_offer_put ||
-      op == op_e::clipboard_offer_entry_start ||
-      op == op_e::clipboard_offer_entry_chunk ||
-      op == op_e::clipboard_offer_complete ||
-      op == op_e::clipboard_offer_cancel
-    );
-    if ((rule.permission && !allowed(*rule.permission)) ||
-        (needs_fc_pull && !can_pull) ||
-        (needs_fc_push && !can_push) ||
-        (op == op_e::file_clipboard_baseline && !can_pull && !can_push)) {
+    const bool needs_fc_push = (op == op_e::file_clipboard_put || op == op_e::clipboard_offer_put || op == op_e::clipboard_offer_entry_start || op == op_e::clipboard_offer_entry_chunk || op == op_e::clipboard_offer_complete || op == op_e::clipboard_offer_cancel);
+    if ((rule.permission && !allowed(*rule.permission)) || (needs_fc_pull && !can_pull) || (needs_fc_push && !can_push) || (op == op_e::file_clipboard_baseline && !can_pull && !can_push)) {
       auto result = fail(403, "forbidden", "permission not granted");
       result.client = std::move(*client);
       return result;

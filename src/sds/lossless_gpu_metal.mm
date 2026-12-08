@@ -5,19 +5,20 @@
 
 #include "lossless_gpu_encoder.h"
 
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-
 #include <algorithm>
 #include <array>
 #include <cstring>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #include <vector>
 
 #ifdef SDS_LOSSLESS_NO_BOOST_LOG
-#include <iostream>
-#define BOOST_LOG(lvl) if (false) std::cerr
+  #include <iostream>
+  #define BOOST_LOG(lvl) \
+    if (false) \
+    std::cerr
 #else
-#include "src/logging.h"
+  #include "src/logging.h"
 #endif
 
 namespace sds::lossless {
@@ -773,7 +774,7 @@ kernel void cs_crc32c_rows(
             [enc setBuffer:pred_buf_ offset:0 atIndex:1];
             [enc setBuffer:params_buf_ offset:0 atIndex:2];
             [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(width), static_cast<NSUInteger>(height), 1)
-           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
           }
 
           [enc setComputePipelineState:pso_encode_tiles_];
@@ -835,11 +836,21 @@ kernel void cs_crc32c_rows(
             dirty_slots_.push_back(dirty_slot_ref_t {static_cast<std::uint32_t>(i), slot[1], plen});
             dirty_bytes += TILE_HEADER_SIZE + plen;
             switch (static_cast<tile_mode_e>(slot[1])) {
-              case tile_mode_e::solid: ++stats.solid_tiles; break;
-              case tile_mode_e::palette: ++stats.palette_tiles; break;
-              case tile_mode_e::ycocgr_med_rice: ++stats.med_rice_tiles; break;
-              case tile_mode_e::ycocgr_temporal_rice: ++stats.temporal_rice_tiles; break;
-              case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
+              case tile_mode_e::solid:
+                ++stats.solid_tiles;
+                break;
+              case tile_mode_e::palette:
+                ++stats.palette_tiles;
+                break;
+              case tile_mode_e::ycocgr_med_rice:
+                ++stats.med_rice_tiles;
+                break;
+              case tile_mode_e::ycocgr_temporal_rice:
+                ++stats.temporal_rice_tiles;
+                break;
+              case tile_mode_e::raw_rgb24:
+                ++stats.raw_tiles;
+                break;
             }
           }
           const std::uint32_t dirty_count = static_cast<std::uint32_t>(dirty_slots_.size());

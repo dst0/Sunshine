@@ -1683,8 +1683,7 @@ namespace nvhttp {
       }
       tile_refinement_out = (sds_tile_refinement == "1");
       if (sds_tile_refinement_threshold.has_value()) {
-        if (!tile_refinement_out ||
-            !parse_tile_refinement_threshold(*sds_tile_refinement_threshold, tile_refinement_threshold_out)) {
+        if (!tile_refinement_out || !parse_tile_refinement_threshold(*sds_tile_refinement_threshold, tile_refinement_threshold_out)) {
           error_msg = "Invalid sdsTileRefinementThreshold parameter";
           return false;
         }
@@ -1878,9 +1877,7 @@ namespace nvhttp {
         return true;
       };
 
-      if (!parse_bool_arg("sdsHevc", parsed.hevc_requested) ||
-          !parse_bool_arg("sdsMatchRes", parsed.match_resolution) ||
-          !parse_bool_arg("sdsRevertRes", parsed.revert_resolution)) {
+      if (!parse_bool_arg("sdsHevc", parsed.hevc_requested) || !parse_bool_arg("sdsMatchRes", parsed.match_resolution) || !parse_bool_arg("sdsRevertRes", parsed.revert_resolution)) {
         return set_bad_request("Invalid sds session flag");
       }
 

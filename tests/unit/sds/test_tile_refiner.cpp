@@ -18,6 +18,7 @@
 #include <cstring>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 // local includes
@@ -89,10 +90,7 @@ namespace {
       tile.h = read_u16_le(p + off + 10);
       const std::uint32_t len = read_u32_le(p + off + 12);
       off += sds::tile_wire::TILE_HEADER_SIZE;
-      if (tile.w == 0 || tile.w > sds::tile_wire::TILE_SIZE ||
-          tile.h == 0 || tile.h > sds::tile_wire::TILE_SIZE ||
-          len > sds::tile_wire::MAX_TILE_PAYLOAD ||
-          off + len > bin.size()) {
+      if (tile.w == 0 || tile.w > sds::tile_wire::TILE_SIZE || tile.h == 0 || tile.h > sds::tile_wire::TILE_SIZE || len > sds::tile_wire::MAX_TILE_PAYLOAD || off + len > bin.size()) {
         return false;
       }
       if (len == 0) {
@@ -150,6 +148,7 @@ TEST(TileQoiTest, RoundTripsSyntheticTextAndGradients) {
     int w;
     int h;
   };
+
   const std::array<case_dim, 3> dims {{{1, 1}, {17, 13}, {64, 64}}};
 
   for (const auto &d : dims) {
@@ -222,6 +221,8 @@ TEST(TileQoiTest, RejectsMalformedTruncatedOversizedAndRgbaStreams) {
   // Corrupt end marker
   {
     auto bad = encoded;
+    // Also tells GCC 15/16 the copy is non-empty; otherwise -Warray-bounds flags back() as index -1.
+    ASSERT_FALSE(bad.empty());
     bad.back() = 0x02;
     EXPECT_FALSE(sds::tile_qoi::qoi_decode_rgb24(bad.data(), bad.size(), 64, 64, out));
   }
@@ -234,12 +235,33 @@ TEST(TileQoiTest, RejectsMalformedTruncatedOversizedAndRgbaStreams) {
   // Explicit QOI_OP_RGBA (0xFF) stream on 1x1 must be rejected
   {
     std::vector<std::uint8_t> rgba_qoi {
-      'q', 'o', 'i', 'f',
-      0, 0, 0, 1,
-      0, 0, 0, 1,
-      3, 0,
-      0xFF, 10, 20, 30, 255,
-      0, 0, 0, 0, 0, 0, 0, 1
+      'q',
+      'o',
+      'i',
+      'f',
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      3,
+      0,
+      0xFF,
+      10,
+      20,
+      30,
+      255,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1
     };
     EXPECT_FALSE(sds::tile_qoi::qoi_decode_rgb24(rgba_qoi.data(), rgba_qoi.size(), 1, 1, out));
   }
@@ -475,6 +497,41 @@ TEST(TileRefinerTest, EnforcesBatchCapsAndBandwidthTokenBucket) {
   EXPECT_GT(b2.tiles.size(), 0u);
 }
 
+namespace {
+  /**
+   * @brief Submit a frame the way a capture loop would, until the worker's slot accepts it.
+   *
+   * submit_bgra_frame() never blocks: it drops the frame while the worker holds the slot lock, even just to check
+   * its wait condition. A single submission can therefore vanish, so tests resubmit until exactly one is accepted.
+   */
+  bool submit_until_accepted(sds::tile_refiner_t &refiner, const std::vector<std::uint8_t> &frame, int width, int height) {
+    const auto give_up = std::chrono::steady_clock::now() + 2s;
+    while (!refiner.submit_bgra_frame(frame.data(), width * 4, width, height)) {
+      if (std::chrono::steady_clock::now() >= give_up) {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  }
+}  // namespace
+
+TEST(TileRefinerTest, SubmitReportsWhetherTheFrameWasAccepted) {
+  std::vector<std::uint8_t> frame;
+  fill_bgra(frame, 64, 64, 30, 30, 34);
+
+  sds::tile_refiner_t refiner(false);
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));  // inactive
+  refiner.set_active(true);
+  EXPECT_TRUE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));
+  EXPECT_TRUE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));  // replaces the unconsumed frame
+  EXPECT_FALSE(refiner.submit_bgra_frame(nullptr, 64 * 4, 64, 64));
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4 - 1, 64, 64));
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 0, 64));
+  refiner.shutdown();
+  EXPECT_FALSE(refiner.submit_bgra_frame(frame.data(), 64 * 4, 64, 64));  // stopping
+}
+
 TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
   sds::tile_refiner_t refiner(true);
   refiner.set_active(true);
@@ -493,7 +550,7 @@ TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
   draw_colored_text_glyph(frame, 128, 64, 64);
 
   // First submission emits initial reset_all batch immediately to the parked poll
-  refiner.submit_bgra_frame(frame.data(), 128 * 4, 128, 128);
+  ASSERT_TRUE(submit_until_accepted(refiner, frame, 128, 128));
   ASSERT_EQ(poll_future.wait_for(2s), std::future_status::ready);
   const auto [s0, b0] = poll_future.get();
   EXPECT_EQ(s0, 200);
@@ -509,9 +566,9 @@ TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
   }));
 
   refiner.drain_for_test();
-  refiner.submit_bgra_frame(frame.data(), 128 * 4, 128, 128);
+  ASSERT_TRUE(submit_until_accepted(refiner, frame, 128, 128));
   refiner.drain_for_test();
-  refiner.submit_bgra_frame(frame.data(), 128 * 4, 128, 128);
+  ASSERT_TRUE(submit_until_accepted(refiner, frame, 128, 128));
   refiner.drain_for_test();
 
   ASSERT_EQ(tile_future.wait_for(2s), std::future_status::ready);
@@ -525,17 +582,23 @@ TEST(TileRefinerTest, WorkerWakesParkedPollAndHandlesLifecycleResponses) {
 
   // end_stream -> 409, expire -> 204, shutdown -> 503
   int status_409 = 0;
-  ASSERT_TRUE(refiner.poll_at("client-409", now + 5s, now, [&](int s, std::string) { status_409 = s; }));
+  ASSERT_TRUE(refiner.poll_at("client-409", now + 5s, now, [&](int s, std::string) {
+    status_409 = s;
+  }));
   refiner.end_stream("client-409");
   EXPECT_EQ(status_409, 409);
 
   int status_204 = 0;
-  ASSERT_TRUE(refiner.poll_at("client-204", now + 1s, now, [&](int s, std::string) { status_204 = s; }));
+  ASSERT_TRUE(refiner.poll_at("client-204", now + 1s, now, [&](int s, std::string) {
+    status_204 = s;
+  }));
   refiner.expire(now + 2s);
   EXPECT_EQ(status_204, 204);
 
   int status_503 = 0;
-  ASSERT_TRUE(refiner.poll_at("client-503", now + 5s, now, [&](int s, std::string) { status_503 = s; }));
+  ASSERT_TRUE(refiner.poll_at("client-503", now + 5s, now, [&](int s, std::string) {
+    status_503 = s;
+  }));
   refiner.shutdown();
   EXPECT_EQ(status_503, 503);
 }

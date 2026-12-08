@@ -14,6 +14,7 @@
 #include <spa/utils/result.h>
 
 // local includes
+#include "mic_pipewire_frames.h"
 #include "mic_sinks.h"
 #include "src/logging.h"
 
@@ -74,7 +75,7 @@ namespace sds::mic::linux_sinks {
           PW_KEY_NODE_DESCRIPTION,
           NODE_DESCRIPTION,
           PW_KEY_NODE_LATENCY,
-          "960/48000",
+          pipewire_frames::NODE_LATENCY.data(),
           PW_KEY_NODE_WANT_DRIVER,
           "true",
           PW_KEY_AUDIO_CHANNELS,
@@ -176,10 +177,7 @@ namespace sds::mic::linux_sinks {
         }
 
         constexpr std::uint32_t stride = sizeof(std::int16_t);
-        auto frames = data.maxsize / stride;
-        if (buffer->requested > 0 && buffer->requested < frames) {
-          frames = static_cast<std::uint32_t>(buffer->requested);
-        }
+        const auto frames = pipewire_frames::frames_to_write(data.maxsize, stride, pipewire_frames::requested_frames(*buffer));
         self->_ring.read(std::span<std::int16_t> {static_cast<std::int16_t *>(data.data), frames});
 
         data.chunk->offset = 0;

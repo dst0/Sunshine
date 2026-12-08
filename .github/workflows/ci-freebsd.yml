@@ -80,6 +80,7 @@ jobs:
               graphics/vulkan-loader \
               graphics/wayland \
               lang/python314 \
+              lang/rust \
               multimedia/libva \
               multimedia/pipewire \
               net/miniupnpc \
@@ -124,7 +125,9 @@ jobs:
 
             # fix git safe.directory issues
             git config --global --add safe.directory "*"
-          sync: nfs  # sshfs is used for build-deps; however it's much slower than nfs
+          # cargo locks Cargo.lock and its target directory, and the nfs mount has no lock support (ENOLCK).
+          # rsync copies the workspace into the VM before each custom shell step and back afterwards.
+          sync: rsync
 
       - name: Configure
         shell: freebsd {0}
@@ -238,6 +241,7 @@ jobs:
             --exclude-noncode-lines \
             --exclude-throw-branches \
             --exclude-unreachable-branches \
+            --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
             --verbose \
             --xml-pretty \
             -o coverage.xml

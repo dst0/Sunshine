@@ -38,6 +38,7 @@ namespace sds::http {
       std::shared_ptr<::http::connection_slot_t> slot;  ///< Pre-auth slot, promoted to the authenticated budget after verification.
       std::string cert;  ///< Verified certificate, empty before authentication.
       bool counted = false;  ///< Per-certificate reservation was acquired.
+
       ~connection_t() {
         if (counted) {
           std::lock_guard lock {state->mutex};
@@ -51,12 +52,14 @@ namespace sds::http {
         }
       }
     };
+
     /** @brief Body/output lease retained by the Request through asynchronous socket completion. */
     struct request_t {
       std::shared_ptr<state_t> state;  ///< Accounting owner.
       std::string cert;  ///< Verified identity.
       std::size_t bytes = 0;  ///< Current input and output reservation.
       bool counted = false;  ///< Reservation was acquired.
+
       ~request_t() {
         if (counted) {
           std::lock_guard lock {state->mutex};
@@ -72,6 +75,7 @@ namespace sds::http {
           }
         }
       }
+
       /** @brief Reserve both output copies before constructing the SWS output buffer. */
       bool response(std::size_t size) {
         if (size > std::numeric_limits<std::size_t>::max() / 2) {
@@ -80,7 +84,9 @@ namespace sds::http {
         const auto extra = size * 2;
         std::lock_guard lock {state->mutex};
         const auto it = state->clients.find(cert);
-        if (it == state->clients.end()) { return false; }
+        if (it == state->clients.end()) {
+          return false;
+        }
         auto &client = it->second;
         if (extra > state->limits.bytes - state->current.bytes || extra > state->limits.client_bytes - client.bytes) {
           return false;
@@ -102,6 +108,7 @@ namespace sds::http {
           .pre_auth_lifetime = transport.pre_auth_lifetime,
           .loopback_is_one_source = transport.pre_auth_loopback_is_one_source,
         }) {}
+
     transport_limits_t limits;  ///< Immutable server limits.
     ::http::connection_admission_t admission;  ///< Pre-auth pool (per-source cap) and authenticated connection budget.
     mutable std::mutex mutex;  ///< Serializes worker/network accounting updates.
@@ -309,18 +316,7 @@ namespace sds::http {
           return;
         }
       }
-      if (matched->op == op_e::clipboard_put ||
-          matched->op == op_e::upload_create ||
-          matched->op == op_e::upload_chunk ||
-          matched->op == op_e::upload_cancel ||
-          matched->op == op_e::upload_complete ||
-          matched->op == op_e::clipboard_offer_put ||
-          matched->op == op_e::clipboard_offer_entry_start ||
-          matched->op == op_e::clipboard_offer_entry_chunk ||
-          matched->op == op_e::clipboard_offer_complete ||
-          matched->op == op_e::drop_create ||
-          matched->op == op_e::drop_chunk ||
-          matched->op == op_e::drop_complete) {
+      if (matched->op == op_e::clipboard_put || matched->op == op_e::upload_create || matched->op == op_e::upload_chunk || matched->op == op_e::upload_cancel || matched->op == op_e::upload_complete || matched->op == op_e::clipboard_offer_put || matched->op == op_e::clipboard_offer_entry_start || matched->op == op_e::clipboard_offer_entry_chunk || matched->op == op_e::clipboard_offer_complete || matched->op == op_e::drop_create || matched->op == op_e::drop_chunk || matched->op == op_e::drop_complete) {
         if (request->header.count("Content-Type") > 1 || request->header.count("X-SDS-Client-Seq") > 1) {
           respond(reply_t::failure(400, "bad_request", "duplicate header"));
           return;
@@ -361,9 +357,7 @@ namespace sds::http {
           std::size_t pos = 0;
           while (pos < header_val.size()) {
             const auto comma = header_val.find(',', pos);
-            std::string_view part = (comma == std::string_view::npos)
-                                      ? header_val.substr(pos)
-                                      : header_val.substr(pos, comma - pos);
+            std::string_view part = (comma == std::string_view::npos) ? header_val.substr(pos) : header_val.substr(pos, comma - pos);
             while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
               part.remove_prefix(1);
             }
@@ -390,8 +384,7 @@ namespace sds::http {
         }
         const auto upg_it = request->header.find("Upgrade");
         const auto conn_it = request->header.find("Connection");
-        if (upg_it == request->header.end() || !ieq(upg_it->second, "sds-lossless-v1") ||
-            conn_it == request->header.end() || !has_header_token(conn_it->second, "upgrade")) {
+        if (upg_it == request->header.end() || !ieq(upg_it->second, "sds-lossless-v1") || conn_it == request->header.end() || !has_header_token(conn_it->second, "upgrade")) {
           respond(reply_t::failure(400, "bad_request", "missing or invalid Upgrade header"));
           return;
         }
@@ -458,13 +451,7 @@ namespace sds::http {
     server.on_request_header = [state](auto request) {
       const bool sds = request->path == "/sds" || request->path.starts_with("/sds/");
       std::size_t length = 0;
-      if (!::http::validate_request_framing(
-            request->raw_header,
-            request->header,
-            sds ? max_request_body_size() : nvhttp::HTTP_MAX_REQUEST_SIZE,
-            &length
-          ) ||
-          length > std::numeric_limits<std::size_t>::max() / 2) {
+      if (!::http::validate_request_framing(request->raw_header, request->header, sds ? max_request_body_size() : nvhttp::HTTP_MAX_REQUEST_SIZE, &length) || length > std::numeric_limits<std::size_t>::max() / 2) {
         return false;
       }
       auto connection = std::static_pointer_cast<transport_budget_t::state_t::connection_t>(request->connection_context());
@@ -512,6 +499,7 @@ namespace sds::http {
       };
     }
   }
+
   bool canonical_header_lines(const std::string_view raw) {
     return ::http::has_canonical_header_lines(raw);
   }

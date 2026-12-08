@@ -5,6 +5,9 @@
 
 #include "xdnd_x11.h"
 
+#include "src/logging.h"
+#include "src/platform/common.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,12 +15,8 @@
 #include <cstring>
 #include <poll.h>
 #include <vector>
-
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
-
-#include "src/logging.h"
-#include "src/platform/common.h"
 
 namespace platf::xdnd {
 
@@ -96,8 +95,7 @@ namespace platf::xdnd {
 
     bool read_xdnd_aware(Display *dpy, Window win, Atom xdnd_aware, long &out_version) {
       xprop_t prop;
-      if (XGetWindowProperty(dpy, win, xdnd_aware, 0, 1, False, AnyPropertyType, &prop.type, &prop.format, &prop.items, &prop.bytes_after, &prop.data) != Success ||
-          prop.format != 32 || prop.items < 1 || !prop.data) {
+      if (XGetWindowProperty(dpy, win, xdnd_aware, 0, 1, False, AnyPropertyType, &prop.type, &prop.format, &prop.items, &prop.bytes_after, &prop.data) != Success || prop.format != 32 || prop.items < 1 || !prop.data) {
         return false;
       }
       const long version = static_cast<long>(*reinterpret_cast<const unsigned long *>(prop.data));
@@ -110,8 +108,7 @@ namespace platf::xdnd {
 
     std::optional<Window> read_xdnd_proxy(Display *dpy, Window win, Atom xdnd_proxy) {
       xprop_t prop;
-      if (XGetWindowProperty(dpy, win, xdnd_proxy, 0, 1, False, XA_WINDOW, &prop.type, &prop.format, &prop.items, &prop.bytes_after, &prop.data) != Success ||
-          prop.format != 32 || prop.items != 1 || !prop.data) {
+      if (XGetWindowProperty(dpy, win, xdnd_proxy, 0, 1, False, XA_WINDOW, &prop.type, &prop.format, &prop.items, &prop.bytes_after, &prop.data) != Success || prop.format != 32 || prop.items != 1 || !prop.data) {
         return std::nullopt;
       }
       const Window proxy = *reinterpret_cast<const Window *>(prop.data);
@@ -150,8 +147,7 @@ namespace platf::xdnd {
         if (!XTranslateCoordinates(dpy, child, root, 0, 0, &root_x, &root_y, &dummy)) {
           continue;
         }
-        if (x_px >= root_x && x_px < root_x + attrs.width &&
-            y_px >= root_y && y_px < root_y + attrs.height) {
+        if (x_px >= root_x && x_px < root_x + attrs.width && y_px >= root_y && y_px < root_y + attrs.height) {
           collect_window_stack_at(dpy, root, child, x_px, y_px, skip_win, chain_bottom_up);
           chain_bottom_up.push_back(child);
           break;

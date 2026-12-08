@@ -13,11 +13,10 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <openssl/evp.h>
 #include <set>
 #include <utility>
 #include <vector>
-
-#include <openssl/evp.h>
 
 // local includes
 #include "clipboard.h"
@@ -98,6 +97,7 @@ namespace sds {
         }
       }
     };
+
     using md_ctx_ptr = std::unique_ptr<EVP_MD_CTX, evp_ctx_deleter_t>;
 
     bool is_safe_token(std::string_view token) {
@@ -300,8 +300,7 @@ namespace sds {
       }
       std::unique_ptr<fs::directory_t> target_dir;
       std::unique_ptr<fs::directory_t> src_dir;
-      if (fs::open_directory(inbox_dir, true, target_dir) || !target_dir ||
-          fs::open_directory(stage_dir, false, src_dir) || !src_dir) {
+      if (fs::open_directory(inbox_dir, true, target_dir) || !target_dir || fs::open_directory(stage_dir, false, src_dir) || !src_dir) {
         return std::nullopt;
       }
       if (const auto free = target_dir->free_space(); free && (*free < min_free_space || *free - min_free_space < total_size)) {
@@ -1451,11 +1450,9 @@ namespace sds {
         const bool put = op == op_e::file_clipboard_put;
         const bool baseline = op == op_e::file_clipboard_baseline;
         const auto after = query_value(request, "after");
-        const auto seq = put ? parse_u64(request.file_clipboard_seq) : after ? parse_u64(*after) : std::nullopt;
-        if ((!put && !request.body.empty()) || request.query.size() != (after ? 1u : 0u) ||
-            (put && after) || (!baseline && !seq) ||
-            (!put && !request.file_clipboard_seq.empty()) ||
-            (baseline ? !request.file_clipboard_epoch.empty() : !files::is_id(request.file_clipboard_epoch))) {
+        const auto seq = put ? parse_u64(request.file_clipboard_seq) : after ? parse_u64(*after) :
+                                                                               std::nullopt;
+        if ((!put && !request.body.empty()) || request.query.size() != (after ? 1u : 0u) || (put && after) || (!baseline && !seq) || (!put && !request.file_clipboard_seq.empty()) || (baseline ? !request.file_clipboard_epoch.empty() : !files::is_id(request.file_clipboard_epoch))) {
           respond(reply_t::failure(400, "bad_request", "invalid file clipboard request"));
           return;
         }
@@ -1463,7 +1460,8 @@ namespace sds {
           respond(reply_t::failure(415, "unsupported_media_type", "file clipboard requires application/json"));
           return;
         }
-        const auto reservation = reserve_work(client.cert, put ? request.body.capacity() : baseline ? 0 : file_clipboard::wire_max);
+        const auto reservation = reserve_work(client.cert, put ? request.body.capacity() : baseline ? 0 :
+                                                                                                      file_clipboard::wire_max);
         if (!reservation) {
           admission_rejected(respond);
           return;
@@ -1500,8 +1498,7 @@ namespace sds {
                 respond(file_clipboard_reply(file_clipboard_session_->epoch, *before));
                 return;
               }
-              if (!file_clipboard_session_ || file_clipboard_session_->cert != cert || file_clipboard_session_->epoch != epoch ||
-                  *seq < file_clipboard_session_->floor || *seq > *before || (put && *seq != *before)) {
+              if (!file_clipboard_session_ || file_clipboard_session_->cert != cert || file_clipboard_session_->epoch != epoch || *seq < file_clipboard_session_->floor || *seq > *before || (put && *seq != *before)) {
                 respond(stale_file_clipboard());
                 return;
               }
@@ -1544,8 +1541,7 @@ namespace sds {
                             respond(std::move(*failure));
                             return;
                           }
-                          if (!only_file_clipboard_stream(cert) || !file_clipboard_session_ || file_clipboard_session_->epoch != epoch ||
-                              before < file_clipboard_session_->floor || file_clipboard_backend_->file_clipboard_generation() != before) {
+                          if (!only_file_clipboard_stream(cert) || !file_clipboard_session_ || file_clipboard_session_->epoch != epoch || before < file_clipboard_session_->floor || file_clipboard_backend_->file_clipboard_generation() != before) {
                             respond(stale_file_clipboard());
                             return;
                           }
@@ -1765,7 +1761,9 @@ namespace sds {
        * @param cert Client certificate.
        */
       void handle_client_changed(const std::string &cert) {
-        if (file_clipboard_session_ && file_clipboard_session_->cert == cert) reset_file_clipboard();
+        if (file_clipboard_session_ && file_clipboard_session_->cert == cert) {
+          reset_file_clipboard();
+        }
         const auto client = deps_.find_client(cert);
         const bool may_upload = client && client->permissions.test(static_cast<std::size_t>(permission_e::file_upload));
         const bool may_write_cb = client && client->permissions.test(static_cast<std::size_t>(permission_e::clipboard_write));
@@ -2017,11 +2015,11 @@ namespace sds {
               {"size", staged->size},
             }});
             offer->host_entries.emplace(staged->entry_id, file_clipboard::lazy_source_entry_t {
-              .id = staged->entry_id,
-              .name = staged->name,
-              .size = staged->size,
-              .handle = std::move(staged->handle),
-            });
+                                                            .id = staged->entry_id,
+                                                            .name = staged->name,
+                                                            .size = staged->size,
+                                                            .handle = std::move(staged->handle),
+                                                          });
             store_lazy_offer(offer);
             const nlohmann::json event {
               {"type", "clipboard_offer"},
@@ -2042,10 +2040,7 @@ namespace sds {
 
       void handle_clipboard_offer_put(const client_t &client, request_t request, const authority_t &authority, reply_fn respond) {
         const auto parsed = nlohmann::json::parse(request.body, nullptr, false);
-        if (!parsed.is_object() ||
-            !parsed.contains("offer_id") || !parsed.at("offer_id").is_string() ||
-            !parsed.contains("kind") || !parsed.at("kind").is_string() ||
-            !parsed.contains("entries") || !parsed.at("entries").is_array()) {
+        if (!parsed.is_object() || !parsed.contains("offer_id") || !parsed.at("offer_id").is_string() || !parsed.contains("kind") || !parsed.at("kind").is_string() || !parsed.contains("entries") || !parsed.at("entries").is_array()) {
           respond(reply_t::failure(400, "bad_request", "invalid clipboard offer json"));
           return;
         }
@@ -2072,10 +2067,7 @@ namespace sds {
 
         std::set<std::string> seen_names;
         for (const auto &entry_json : entries) {
-          if (!entry_json.is_object() ||
-              !entry_json.contains("id") || !entry_json.at("id").is_string() ||
-              !entry_json.contains("name") || !entry_json.at("name").is_string() ||
-              !entry_json.contains("size") || !entry_json.at("size").is_number_unsigned()) {
+          if (!entry_json.is_object() || !entry_json.contains("id") || !entry_json.at("id").is_string() || !entry_json.contains("name") || !entry_json.at("name").is_string() || !entry_json.contains("size") || !entry_json.at("size").is_number_unsigned()) {
             respond(reply_t::failure(400, "bad_request", "invalid clipboard offer entry"));
             return;
           }
@@ -2102,10 +2094,10 @@ namespace sds {
           offer->total_size += size;
           offer->client_entry_order.push_back(eid);
           offer->client_entries.emplace(eid, staged_upload_entry_t {
-            .id = eid,
-            .name = *safe_name,
-            .expected_size = size,
-          });
+                                               .id = eid,
+                                               .name = *safe_name,
+                                               .expected_size = size,
+                                             });
         }
 
         const auto reservation = reserve_work(client.cert, 0);
@@ -2365,8 +2357,7 @@ namespace sds {
                     return;
                   }
                   for (const auto &h : complete_json.at("entries")) {
-                    if (!h.is_object() || !h.contains("id") || !h.at("id").is_string() ||
-                        !h.contains("sha256") || !h.at("sha256").is_string()) {
+                    if (!h.is_object() || !h.contains("id") || !h.at("id").is_string() || !h.contains("sha256") || !h.at("sha256").is_string()) {
                       respond(reply_t::failure(400, "bad_request", "invalid entry hash object"));
                       return;
                     }
@@ -2524,8 +2515,7 @@ namespace sds {
               }
               if (op == op_e::drop_create) {
                 const auto json = nlohmann::json::parse(body, nullptr, false);
-                if (!json.is_object() || !json.contains("nx") || !json.at("nx").is_number() ||
-                    !json.contains("ny") || !json.at("ny").is_number()) {
+                if (!json.is_object() || !json.contains("nx") || !json.at("nx").is_number() || !json.contains("ny") || !json.at("ny").is_number()) {
                   respond(reply_t::failure(400, "bad_request", "invalid drop json"));
                   return;
                 }
@@ -2558,8 +2548,7 @@ namespace sds {
                 nlohmann::json names_json = nlohmann::json::array();
                 for (std::size_t i = 0; i < files_arr.size(); ++i) {
                   const auto &f = files_arr[i];
-                  if (!f.is_object() || !f.contains("name") || !f.at("name").is_string() ||
-                      !f.contains("size") || !f.at("size").is_number_unsigned()) {
+                  if (!f.is_object() || !f.contains("name") || !f.at("name").is_string() || !f.contains("size") || !f.at("size").is_number_unsigned()) {
                     respond(reply_t::failure(400, "bad_request", "invalid drop file entry"));
                     return;
                   }
@@ -2683,8 +2672,7 @@ namespace sds {
                     return;
                   }
                   for (const auto &h : complete_json.at("entries")) {
-                    if (!h.is_object() || !h.contains("index") || !h.at("index").is_number_unsigned() ||
-                        !h.contains("sha256") || !h.at("sha256").is_string()) {
+                    if (!h.is_object() || !h.contains("index") || !h.at("index").is_number_unsigned() || !h.contains("sha256") || !h.at("sha256").is_string()) {
                       respond(reply_t::failure(400, "bad_request", "invalid entry hash"));
                       return;
                     }
@@ -2719,7 +2707,6 @@ namespace sds {
                 std::lock_guard lock {drop_mutex_};
                 drops_.erase(id);
               }
-
 #ifdef SUNSHINE_BUILD_X11
               if (platf::active_display_backend() == "x11") {
                 const auto uris = drop->stage->uris_for(final_names);
@@ -2862,8 +2849,7 @@ namespace sds {
           if (shut_down_.load(std::memory_order_acquire)) {
             return;
           }
-          if (!stopped_cert.empty() && tile_refiner_ &&
-              (!deps_.tile_refinement_active || !deps_.tile_refinement_active(stopped_cert))) {
+          if (!stopped_cert.empty() && tile_refiner_ && (!deps_.tile_refinement_active || !deps_.tile_refinement_active(stopped_cert))) {
             tile_refiner_->end_stream(stopped_cert);
           }
           refresh_tile_refinement_active();
@@ -2902,8 +2888,7 @@ namespace sds {
           if (shut_down_.load(std::memory_order_acquire)) {
             return;
           }
-          if (!stopped_cert.empty() && lossless_stream_ &&
-              (!deps_.lossless_active || !deps_.lossless_active(stopped_cert))) {
+          if (!stopped_cert.empty() && lossless_stream_ && (!deps_.lossless_active || !deps_.lossless_active(stopped_cert))) {
             lossless_stream_->end_stream(stopped_cert);
           }
           refresh_lossless_active();
@@ -3107,8 +3092,7 @@ namespace sds {
   std::size_t max_request_body_size() {
     const auto runtime = current();
     const auto options = runtime ? runtime->options() : options_from_config();
-    return std::max({options.files.chunk_max, options.clipboard_image_max, options.clipboard_text_max,
-                     options.file_clipboard ? file_clipboard::wire_max : 0u}) + SMALL_BODY_MAX;
+    return std::max({options.files.chunk_max, options.clipboard_image_max, options.clipboard_text_max, options.file_clipboard ? file_clipboard::wire_max : 0u}) + SMALL_BODY_MAX;
   }
 
   void set_mic_available(bool available) {

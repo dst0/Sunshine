@@ -220,7 +220,9 @@ TEST_F(SdsAuthorizeTest, NativeFileClipboardRequiresBothPermissionsPerDirectionA
   features.insert(sds::feature_e::file_clipboard);
   auto &permissions = clients[PAIRED].permissions;
   permissions.reset();
-  const auto grant = [&](sds::permission_e permission) { permissions.set(static_cast<std::size_t>(permission)); };
+  const auto grant = [&](sds::permission_e permission) {
+    permissions.set(static_cast<std::size_t>(permission));
+  };
   for (const auto permission : {clipboard_write, file_upload, clipboard_read, file_download}) {
     permissions.reset();
     grant(permission);

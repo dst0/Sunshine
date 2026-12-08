@@ -35,7 +35,8 @@ namespace sds::tile_qoi {
       return (static_cast<std::size_t>(px.r) * 3u +
               static_cast<std::size_t>(px.g) * 5u +
               static_cast<std::size_t>(px.b) * 7u +
-              static_cast<std::size_t>(px.a) * 11u) & 63u;
+              static_cast<std::size_t>(px.a) * 11u) &
+             63u;
     }
 
     inline void write_u32_be(std::vector<std::uint8_t> &out, std::uint32_t v) {
@@ -110,12 +111,7 @@ namespace sds::tile_qoi {
           const int db = static_cast<std::int8_t>(px.b - prev.b);
 
           if (dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1) {
-            out.push_back(static_cast<std::uint8_t>(
-              QOI_OP_DIFF |
-              ((dr + 2) << 4) |
-              ((dg + 2) << 2) |
-              (db + 2)
-            ));
+            out.push_back(static_cast<std::uint8_t>(QOI_OP_DIFF | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2)));
           } else {
             const int dr_dg = static_cast<std::int8_t>(dr - dg);
             const int db_dg = static_cast<std::int8_t>(db - dg);
@@ -150,13 +146,7 @@ namespace sds::tile_qoi {
     std::vector<std::uint8_t> &out_rgb
   ) {
     out_rgb.clear();
-    if (!data ||
-        expected_width < 1 ||
-        expected_width > TILE_SIZE ||
-        expected_height < 1 ||
-        expected_height > TILE_SIZE ||
-        size < HEADER_SIZE + END_MARKER_SIZE ||
-        size > MAX_TILE_PAYLOAD) {
+    if (!data || expected_width < 1 || expected_width > TILE_SIZE || expected_height < 1 || expected_height > TILE_SIZE || size < HEADER_SIZE + END_MARKER_SIZE || size > MAX_TILE_PAYLOAD) {
       return false;
     }
 
@@ -167,10 +157,7 @@ namespace sds::tile_qoi {
     const std::uint32_t h = read_u32_be(data + 8);
     const std::uint8_t channels = data[12];
     const std::uint8_t colorspace = data[13];
-    if (w != static_cast<std::uint32_t>(expected_width) ||
-        h != static_cast<std::uint32_t>(expected_height) ||
-        channels != 3 ||
-        colorspace > 1) {
+    if (w != static_cast<std::uint32_t>(expected_width) || h != static_cast<std::uint32_t>(expected_height) || channels != 3 || colorspace > 1) {
       return false;
     }
 

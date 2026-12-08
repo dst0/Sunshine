@@ -5,6 +5,10 @@
 
 #include "x11_display_mode.h"
 
+#include "misc.h"
+#include "src/logging.h"
+#include "src/platform/common.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -14,14 +18,9 @@
 #include <mutex>
 #include <string_view>
 #include <vector>
-
 #include <X11/extensions/Xrandr.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
-
-#include "misc.h"
-#include "src/logging.h"
-#include "src/platform/common.h"
 
 namespace platf::x11_mode {
 
@@ -189,6 +188,7 @@ namespace platf::x11_mode {
 
     struct display_guard_t {
       Display *dpy = nullptr;
+
       ~display_guard_t() {
         if (dpy) {
           XCloseDisplay(dpy);
@@ -198,12 +198,14 @@ namespace platf::x11_mode {
 
     struct server_grab_guard_t {
       Display *dpy = nullptr;
+
       explicit server_grab_guard_t(Display *d):
           dpy(d) {
         if (dpy) {
           XGrabServer(dpy);
         }
       }
+
       ~server_grab_guard_t() {
         if (dpy) {
           XUngrabServer(dpy);

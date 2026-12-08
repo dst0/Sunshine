@@ -324,6 +324,7 @@ TEST_F(SdsLosslessNvhttpTest, LaunchNegotiatesLosslessParamsAndRejectsInvalidOrC
     const char *query;
     std::uint8_t expected;
   };
+
   for (const auto &hc : std::vector<hash_case_t> {
          {"&sdsLosslessMode=1", 1},
          {"&sdsLosslessMode=1&sdsLosslessHash=crc32c", 1},

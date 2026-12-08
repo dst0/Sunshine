@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include "fs.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -10,16 +12,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
-
-#include <nlohmann/json.hpp>
-
-#include "fs.h"
 
 namespace sds::file_clipboard {
   inline constexpr std::size_t file_max = 16;

@@ -24,9 +24,12 @@
   #ifndef PSAPI_VERSION
     #define PSAPI_VERSION 2
   #endif
+  // windows.h must come before psapi.h
+  // clang-format off
   #include <windows.h>
   #include <dxgi1_4.h>
   #include <psapi.h>
+// clang-format on
 #elif defined(__APPLE__)
   #include <libproc.h>
   #include <mach/mach_time.h>
@@ -374,9 +377,7 @@ namespace sds {
     std::size_t pos = 0;
     while (pos < status_text.size()) {
       const auto nl = status_text.find('\n', pos);
-      const auto line = (nl == std::string_view::npos)
-                          ? status_text.substr(pos)
-                          : status_text.substr(pos, nl - pos);
+      const auto line = (nl == std::string_view::npos) ? status_text.substr(pos) : status_text.substr(pos, nl - pos);
       pos = (nl == std::string_view::npos) ? status_text.size() : nl + 1;
 
       if (line.starts_with("VmRSS:")) {
@@ -406,9 +407,7 @@ namespace sds {
       std::size_t pos = 0;
       while (pos < text.size()) {
         const auto nl = text.find('\n', pos);
-        const auto line = (nl == std::string_view::npos)
-                            ? text.substr(pos)
-                            : text.substr(pos, nl - pos);
+        const auto line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? text.size() : nl + 1;
 
         const auto colon = line.find(':');

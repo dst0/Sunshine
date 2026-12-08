@@ -122,6 +122,7 @@ jobs:
             org.kde.Platform/${MATRIX_ARCH}/${KDE_PLATFORM_VERSION} \
             org.kde.Sdk/${MATRIX_ARCH}/${KDE_PLATFORM_VERSION} \
             org.freedesktop.Sdk.Extension.node${NODE_VERSION}/${MATRIX_ARCH}/${FREEDESKTOP_SDK_VERSION} \
+            org.freedesktop.Sdk.Extension.rust-stable/${MATRIX_ARCH}/${FREEDESKTOP_SDK_VERSION} \
           "
 
           flatpak run org.flatpak.Builder --version
@@ -132,6 +133,19 @@ jobs:
 
       - name: Debug generated-sources.json
         run: cat generated-sources.json
+
+      - name: flatpak cargo generator
+        # https://github.com/flatpak/flatpak-builder-tools/blob/master/cargo/README.md
+        # vendors the sds-http-rs crates (checksums from Cargo.lock) for the offline Flatpak build
+        run: |
+          uv run --locked --no-build --no-sync python \
+            ./packaging/linux/flatpak/deps/flatpak-builder-tools/cargo/flatpak-cargo-generator.py \
+            third-party/sds-http-rs/Cargo.lock \
+            --output cargo-sources.json
+
+          # Copy generated cargo sources into build dir alongside the manifest
+          mkdir -p build
+          cp cargo-sources.json build/
 
       - name: flatpak pip generator
         # generates glad-dependencies.json for PyPI build-time dependencies (e.g. jinja2 for glad)
@@ -282,6 +296,7 @@ jobs:
         run: |
           mkdir -p flathub/modules
           cp "./build/generated-sources.json" "./flathub/"
+          cp "./build/cargo-sources.json" "./flathub/"
           cp "./build/glad-dependencies.json" "./flathub/"
           cp "./build/${APP_ID}.yml" "./flathub/"
           cp "./build/${APP_ID}.metainfo.xml" "./flathub/"

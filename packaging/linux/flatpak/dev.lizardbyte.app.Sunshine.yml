@@ -9,6 +9,11 @@ add-build-extensions:
     version: "25.08"
     no-autodownload: true
     autodelete: false
+  org.freedesktop.Sdk.Extension.rust-stable:  # sds-http-rs (cargo/rustc >= 1.82)
+    directory: lib/sdk/rust-stable
+    version: "25.08"
+    no-autodownload: true
+    autodelete: false
 command: sunshine
 separate-locales: false
 finish-args:
@@ -63,7 +68,7 @@ modules:
   - name: sunshine
     builddir: true
     build-options:
-      append-path: /usr/lib/sdk/node20/bin
+      append-path: /usr/lib/sdk/node20/bin:/usr/lib/sdk/rust-stable/bin
       env:
         BUILD_VERSION: "@BUILD_VERSION@"
         BRANCH: "@GITHUB_BRANCH@"
@@ -73,6 +78,9 @@ modules:
         npm_config_nodedir: /usr/lib/sdk/node20
         npm_config_offline: 'true'
         NPM_CONFIG_LOGLEVEL: info
+        # cargo-sources.json vendors the sds-http-rs crates into cargo/ for the offline build.
+        CARGO_HOME: /run/build/sunshine/cargo
+        CARGO_NET_OFFLINE: 'true'
     buildsystem: cmake-ninja
     config-opts:
       - -DBOOST_USE_STATIC=OFF
@@ -104,6 +112,8 @@ modules:
       - npm run serve & xvfb-run tests/test_sunshine --gtest_color=yes
     sources:
       - generated-sources.json
+      # cargo-sources.json is generated from third-party/sds-http-rs/Cargo.lock at CI time by flatpak-cargo-generator
+      - cargo-sources.json
       - type: git
         url: "@GITHUB_CLONE_URL@"
         commit: "@GITHUB_COMMIT@"

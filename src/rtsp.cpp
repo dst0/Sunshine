@@ -657,9 +657,7 @@ namespace rtsp_stream {
     bool has_tile_refinement_session(std::string_view cert) {
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        if (stream::session::client_cert(*slot) == cert &&
-            stream::session::state(*slot) == stream::session::state_e::RUNNING &&
-            stream::session::tile_refinement_enabled(*slot)) {
+        if (stream::session::client_cert(*slot) == cert && stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::tile_refinement_enabled(*slot)) {
           return true;
         }
       }
@@ -669,8 +667,7 @@ namespace rtsp_stream {
     bool any_tile_refinement_session() {
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        if (stream::session::state(*slot) == stream::session::state_e::RUNNING &&
-            stream::session::tile_refinement_enabled(*slot)) {
+        if (stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::tile_refinement_enabled(*slot)) {
           return true;
         }
       }
@@ -682,8 +679,7 @@ namespace rtsp_stream {
       bool found = false;
       int min_threshold = 10;
       for (const auto &slot : *_session_slots) {
-        if (stream::session::state(*slot) == stream::session::state_e::RUNNING &&
-            stream::session::tile_refinement_enabled(*slot)) {
+        if (stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::tile_refinement_enabled(*slot)) {
           const int threshold = stream::session::tile_refinement_threshold(*slot);
           if (!found || threshold < min_threshold) {
             min_threshold = threshold;
@@ -697,9 +693,7 @@ namespace rtsp_stream {
     bool has_lossless_session(std::string_view cert) {
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        if (stream::session::client_cert(*slot) == cert &&
-            stream::session::state(*slot) == stream::session::state_e::RUNNING &&
-            stream::session::lossless_enabled(*slot)) {
+        if (stream::session::client_cert(*slot) == cert && stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::lossless_enabled(*slot)) {
           return true;
         }
       }
@@ -709,8 +703,7 @@ namespace rtsp_stream {
     bool any_lossless_session() {
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        if (stream::session::state(*slot) == stream::session::state_e::RUNNING &&
-            stream::session::lossless_enabled(*slot)) {
+        if (stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::lossless_enabled(*slot)) {
           return true;
         }
       }
@@ -720,9 +713,7 @@ namespace rtsp_stream {
     bool get_lossless_session_config(std::string_view cert, std::uint8_t &hash_algo, std::string &encoder_pref) {
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        if (stream::session::client_cert(*slot) == cert &&
-            stream::session::state(*slot) == stream::session::state_e::RUNNING &&
-            stream::session::lossless_enabled(*slot)) {
+        if (stream::session::client_cert(*slot) == cert && stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::lossless_enabled(*slot)) {
           stream::session::lossless_config(*slot, hash_algo, encoder_pref);
           return true;
         }

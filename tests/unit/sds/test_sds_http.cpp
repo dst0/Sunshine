@@ -6,6 +6,7 @@
 
 // test includes
 #include "../../tests_common.h"
+#include "../../tls_test_utils.h"
 #include "fake_clipboard_backend.h"
 #include "sds_test_utils.h"
 
@@ -77,7 +78,8 @@ namespace {
   public:
     /** @brief Connect using synthetic mTLS credentials. */
     raw_peer_t(unsigned short port, const credential_files_t &credentials):
-        context(make_context(credentials)), socket(io, context) {
+        context(make_context(credentials)),
+        socket(io, context) {
       socket.lowest_layer().open(boost::asio::ip::tcp::v4());
       socket.lowest_layer().set_option(boost::asio::socket_base::receive_buffer_size(1024));
       socket.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port}, error);
@@ -85,9 +87,16 @@ namespace {
         socket.handshake(boost::asio::ssl::stream_base::client, error);
       }
     }
-    ~raw_peer_t() { reset(); }
+
+    ~raw_peer_t() {
+      reset();
+    }
+
     /** @brief Write a header or partial body without waiting for a response. */
-    void send(std::string_view bytes) { boost::asio::write(socket, boost::asio::buffer(bytes), error); }
+    void send(std::string_view bytes) {
+      boost::asio::write(socket, boost::asio::buffer(bytes), error);
+    }
+
     /** @brief Read until closure under a hard test deadline. @return Received byte count. */
     std::size_t drain(std::chrono::seconds timeout = 5s) {
       boost::system::error_code ignored;
@@ -102,7 +111,9 @@ namespace {
           if (ec) {
             error = ec;
             finished = true;
-          } else { read(); }
+          } else {
+            read();
+          }
         });
       };
       read();
@@ -116,6 +127,7 @@ namespace {
       }
       return received;
     }
+
     /** @brief Force a TCP reset so queued server writes take their error path. */
     void reset() {
       boost::system::error_code ignored;
@@ -124,7 +136,9 @@ namespace {
         socket.lowest_layer().close(ignored);
       }
     }
+
     boost::system::error_code error;  ///< Last real socket result.
+
   private:
     /** @brief Load credentials before SSL_new snapshots its context configuration. */
     static boost::asio::ssl::context make_context(const credential_files_t &credentials) {
@@ -134,6 +148,7 @@ namespace {
       result.use_private_key_file(credentials.key.string(), boost::asio::ssl::context::pem);
       return result;
     }
+
     boost::asio::io_context io;  ///< Test peer event loop.
     boost::asio::ssl::context context;  ///< Synthetic credential context.
     boost::asio::ssl::stream<boost::asio::ip::tcp::socket> socket;  ///< Actual encrypted socket.
@@ -144,7 +159,8 @@ namespace {
   public:
     /** @brief Connect and complete mTLS handshake with the test server. */
     lossless_peer_t(unsigned short port, const credential_files_t &credentials):
-        context(make_context(credentials)), socket(io, context) {
+        context(make_context(credentials)),
+        socket(io, context) {
       socket.lowest_layer().open(boost::asio::ip::tcp::v4());
       socket.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port}, error);
       if (!error) {
@@ -532,7 +548,9 @@ namespace {
     bool wait_usage(const std::function<bool(sds::http::transport_usage_t)> &predicate) {
       const auto deadline = std::chrono::steady_clock::now() + 3s;
       do {
-        if (predicate(transport->usage())) { return true; }
+        if (predicate(transport->usage())) {
+          return true;
+        }
         std::this_thread::sleep_for(2ms);
       } while (std::chrono::steady_clock::now() < deadline);
       return predicate(transport->usage());
@@ -711,24 +729,30 @@ namespace {
       transport_limits.connections = 2;
       transport_limits.client_connections = 1;
     }
+
     void configure_transport_server() override {
       auto admit = https_server->on_request_header;
       https_server->on_request_header = [this, admit](auto request) {
-        if (!admit(request)) { return false; }
+        if (!admit(request)) {
+          return false;
+        }
         std::lock_guard lock {retained_mutex};
         retained = request;
         return true;
       };
     }
+
     /** @brief Release the independently held Request. */
     void release_request() {
       std::lock_guard lock {retained_mutex};
       retained.reset();
     }
+
     void TearDown() override {
       release_request();
       SdsHttpTest::TearDown();
     }
+
     std::mutex retained_mutex;  ///< Protects the test observer.
     std::shared_ptr<sds::http::https_server_t::Request> retained;  ///< Independent Request owner.
   };
@@ -901,26 +925,35 @@ namespace {
 }  // namespace
 
 TEST_F(SdsBoundedBodyHttpTest, PartialBodiesReserveBeforeBufferingAndReleaseOnReset) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const auto header = std::format("PUT /sds/v1/files/uploads/00000000000000000000000000000000 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\nx", 24 * 1024);
   raw_peer_t first(https_port, client_a);
   ASSERT_FALSE(first.error);
   first.send(header);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 48 * 1024 && usage.requests == 1; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 48 * 1024 && usage.requests == 1;
+  }));
   raw_peer_t denied_client(https_port, client_a);
   denied_client.send(header);
   EXPECT_EQ(denied_client.drain(), 0u);
   EXPECT_NE(denied_client.error, boost::asio::error::timed_out);
   raw_peer_t other(https_port, client_b);
   other.send(header);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 96 * 1024 && usage.requests == 2; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 96 * 1024 && usage.requests == 2;
+  }));
   raw_peer_t denied_global(https_port, client_b);
   denied_global.send("POST /sds/v1/files/uploads HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n");
   EXPECT_EQ(denied_global.drain(), 0u);
   EXPECT_NE(denied_global.error, boost::asio::error::timed_out);
   first.reset();
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 48 * 1024 && usage.requests == 1; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 48 * 1024 && usage.requests == 1;
+  }));
   other.reset();
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0 && usage.requests == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0 && usage.requests == 0;
+  }));
 }
 
 TEST_F(SdsRetainedRequestHttpTest, ZeroBodyRequestCanOutliveItsDisconnectedSocket) {
@@ -928,31 +961,43 @@ TEST_F(SdsRetainedRequestHttpTest, ZeroBodyRequestCanOutliveItsDisconnectedSocke
     auto peer = client(&client_a);
     ASSERT_EQ(send(*peer, "PUT", "/sds/v1/clipboard", "", {{"Content-Type", "text/plain;charset=utf-8"}, {"X-SDS-Client-Seq", "1"}}).status, 204);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 0 && usage.requests == 1 && usage.bytes == 0; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.requests == 1 && usage.bytes == 0;
+  }));
   {
     auto denied = client(&client_a);
     EXPECT_EQ(send(*denied, "GET", "/sds/v1/capabilities").status, 0);
   }
   release_request();
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.requests == 0 && usage.bytes == 0; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.requests == 0 && usage.bytes == 0;
+  }));
   {
     auto admitted = client(&client_a);
     EXPECT_EQ(send(*admitted, "PUT", "/sds/v1/clipboard", "", {{"Content-Type", "text/plain;charset=utf-8"}, {"X-SDS-Client-Seq", "2"}}).status, 204);
   }
   release_request();
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.connections == 0 && usage.requests == 0 && usage.bytes == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.requests == 0 && usage.bytes == 0;
+  }));
 }
 
 TEST_F(SdsBodyTimeoutHttpTest, IncompleteBodyTimeoutReturnsTheReservation) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   raw_peer_t peer(https_port, client_a);
   peer.send("PUT /sds/v1/clipboard HTTP/1.1\r\nHost: localhost\r\nContent-Length: 24576\r\n\r\nx");
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 48 * 1024; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 48 * 1024;
+  }));
   EXPECT_EQ(peer.drain(), 0u);
   EXPECT_NE(peer.error, boost::asio::error::timed_out);
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0 && usage.requests == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0 && usage.requests == 0;
+  }));
 }
 
 TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   raw_peer_t first(https_port, client_a);
   raw_peer_t second(https_port, client_a);
   raw_peer_t third(https_port, client_a);
@@ -965,14 +1010,19 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
   EXPECT_NE(denied_client.error, boost::asio::error::timed_out);
   raw_peer_t other(https_port, client_b);
   ASSERT_FALSE(other.error);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.connections == 4; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 4;
+  }));
   // The verified-connection budget is charged after client verification, so a fifth verified
   // socket finishes TLS and is then closed without serving a request.
   raw_peer_t denied_global(https_port, client_b);
   denied_global.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_EQ(denied_global.drain(), 0u);
   EXPECT_NE(denied_global.error, boost::asio::error::timed_out);
-  first.reset(); second.reset(); third.reset(); other.reset();
+  first.reset();
+  second.reset();
+  third.reset();
+  other.reset();
   EXPECT_TRUE(wait_usage([](auto usage) {
     return usage.connections == 0 && usage.pre_auth_connections == 0;
   }));
@@ -1002,6 +1052,7 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
 }
 
 TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   silent_peers_t peers;
   peers.open("127.0.0.2", https_port, 10);
   ASSERT_TRUE(wait_usage([](auto usage) {
@@ -1153,41 +1204,59 @@ TEST_F(SdsHttpTest, AmbiguousFramingAndOversizedHeadersCloseBeforeDispatch) {
   oversized.send("GET /sds/v1/capabilities HTTP/1.1\r\nHost: localhost\r\nX-Large: " + std::string(64 * 1024, 'x') + "\r\n\r\n");
   EXPECT_EQ(oversized.drain(), 0u);
   EXPECT_NE(oversized.error, boost::asio::error::timed_out);
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0 && usage.requests == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0 && usage.requests == 0;
+  }));
 }
 
 TEST_F(SdsBoundedOutputHttpTest, SlowTlsReaderKeepsOutputChargedUntilSendCompletion) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const std::string payload(5 * 1024 * 1024, 's');
   {
     auto writer = client(&client_a);
     ASSERT_EQ(send(*writer, "PUT", "/sds/v1/clipboard", payload, {{"Content-Type", "text/plain;charset=utf-8"}, {"X-SDS-Client-Seq", "1"}}).status, 204);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0;
+  }));
   raw_peer_t slow(https_port, client_a);
   slow.send("GET /sds/v1/clipboard?type=text%2Fplain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 10 * 1024 * 1024 && usage.requests == 1; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 10 * 1024 * 1024 && usage.requests == 1;
+  }));
   auto same = client(&client_a);
   EXPECT_EQ(send(*same, "GET", "/sds/v1/clipboard?type=text%2Fplain").status, 0);
   auto other = client(&client_b);
   EXPECT_EQ(send(*other, "GET", "/sds/v1/clipboard?type=text%2Fplain").body, payload);
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 10 * 1024 * 1024; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 10 * 1024 * 1024;
+  }));
   EXPECT_GT(slow.drain(), payload.size());
   EXPECT_NE(slow.error, boost::asio::error::timed_out);
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0 && usage.requests == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0 && usage.requests == 0;
+  }));
 }
 
 TEST_F(SdsBoundedOutputHttpTest, ResetDuringTlsSendReleasesOutputReservation) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   const std::string payload(5 * 1024 * 1024, 'r');
   {
     auto writer = client(&client_a);
     ASSERT_EQ(send(*writer, "PUT", "/sds/v1/clipboard", payload, {{"Content-Type", "text/plain;charset=utf-8"}, {"X-SDS-Client-Seq", "1"}}).status, 204);
   }
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0;
+  }));
   raw_peer_t slow(https_port, client_a);
   slow.send("GET /sds/v1/clipboard?type=text%2Fplain HTTP/1.1\r\nHost: localhost\r\n\r\n");
-  ASSERT_TRUE(wait_usage([](auto usage) { return usage.bytes == 10 * 1024 * 1024; }));
+  ASSERT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 10 * 1024 * 1024;
+  }));
   slow.reset();
-  EXPECT_TRUE(wait_usage([](auto usage) { return usage.bytes == 0 && usage.requests == 0; }));
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.bytes == 0 && usage.requests == 0;
+  }));
 }
 
 TEST_F(SdsLargePayloadHttpTest, ClipboardPayloadAboveFourMiBTraversesTheProductionHttpsServer) {
@@ -1373,6 +1442,7 @@ TEST_F(SdsHttpTest, ParkedLongPollDoesNotBlockOtherRequestsAndEndsWithTheStream)
 }
 
 TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   // Missing or invalid Upgrade / Connection headers must fail with 400.
   {
     auto a = client(&client_a);
@@ -1603,6 +1673,7 @@ TEST_F(SdsHttpTest, LosslessStreamHttpUpgradeEndToEnd) {
 }
 
 TEST_F(SdsHttpTest, LosslessZeroCopyPipelineKeepsFramesInFlightAndRetainedFramesBounded) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   using sds::lossless::control_msg_e;
   // "auto" selects the hybrid encoder (CPU for small damage, GPU if one exists).
   set_lossless_session(client_a.cert_pem, true, sds::lossless::hash_algo_e::crc32c, "auto");
@@ -1715,6 +1786,7 @@ TEST_F(SdsHttpTest, LosslessZeroCopyPipelineKeepsFramesInFlightAndRetainedFrames
 }
 
 TEST_F(SdsHttpTest, LosslessCursorPacketsGoOnlyToTheStreamThatNegotiatedThemAndAreRateLimited) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   using sds::lossless::control_msg_e;
   sds::lossless::cursor_packet_t hidden;
   hidden.serial = 1;
@@ -1830,6 +1902,7 @@ TEST_F(SdsHttpTest, LosslessCursorPacketsGoOnlyToTheStreamThatNegotiatedThemAndA
 }
 
 TEST_F(SdsBoundedBodyHttpTest, LosslessUpgradesKeepTheirConnectionSlotAndFreeItWhenReplaced) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   set_lossless_session(client_a.cert_pem, true);
   auto current = std::make_unique<lossless_peer_t>(https_port, client_a);
   ASSERT_FALSE(current->error);
@@ -1877,6 +1950,7 @@ TEST_F(SdsBoundedBodyHttpTest, LosslessUpgradesKeepTheirConnectionSlotAndFreeItW
 }
 
 TEST_F(SdsHttpTest, ALosslessSessionThatEndsDuringItsUpgradeLeavesNoStreamAttached) {
+  SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
   set_lossless_session(client_a.cert_pem, true);
   // The session ends after the handler's first check, before the stream is attached; its
   // refresh (on the control worker) has nothing to detach yet.

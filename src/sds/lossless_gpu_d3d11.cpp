@@ -7,16 +7,15 @@
 
 #ifdef _WIN32
 
-#include <d3d11.h>
-#include <d3dcompiler.h>
-#include <wrl/client.h>
+  #include "src/logging.h"
 
-#include <algorithm>
-#include <array>
-#include <cstring>
-#include <vector>
-
-#include "src/logging.h"
+  #include <algorithm>
+  #include <array>
+  #include <cstring>
+  #include <d3d11.h>
+  #include <d3dcompiler.h>
+  #include <vector>
+  #include <wrl/client.h>
 
 namespace sds::lossless {
   namespace {
@@ -452,36 +451,13 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
       d3d11_encoder_backend_t() {
         D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL achieved {};
-        if (FAILED(D3D11CreateDevice(
-              nullptr,
-              D3D_DRIVER_TYPE_HARDWARE,
-              nullptr,
-              0,
-              levels,
-              1,
-              D3D11_SDK_VERSION,
-              &device_,
-              &achieved,
-              &ctx_
-            ))) {
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device_, &achieved, &ctx_))) {
           return;
         }
         auto compile_cs = [&](const char *entry, ComPtr<ID3D11ComputeShader> &out_cs) -> bool {
           ComPtr<ID3DBlob> blob;
           ComPtr<ID3DBlob> err;
-          if (FAILED(D3DCompile(
-                kHlslEncoderSource,
-                std::strlen(kHlslEncoderSource),
-                "sds_lossless_encode.hlsl",
-                nullptr,
-                nullptr,
-                entry,
-                "cs_5_0",
-                D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                0,
-                &blob,
-                &err
-              ))) {
+          if (FAILED(D3DCompile(kHlslEncoderSource, std::strlen(kHlslEncoderSource), "sds_lossless_encode.hlsl", nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
             if (err) {
               BOOST_LOG(warning) << "sds lossless HLSL compile failed (" << entry << "): "
                                  << static_cast<const char *>(err->GetBufferPointer());
@@ -490,9 +466,7 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
           }
           return SUCCEEDED(device_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out_cs));
         };
-        if (!compile_cs("cs_copy_rects", cs_copy_rects_) ||
-            !compile_cs("cs_encode_tiles", cs_encode_tiles_) ||
-            !compile_cs("cs_crc32c_rows", cs_crc32c_)) {
+        if (!compile_cs("cs_copy_rects", cs_copy_rects_) || !compile_cs("cs_encode_tiles", cs_encode_tiles_) || !compile_cs("cs_crc32c_rows", cs_crc32c_)) {
           return;
         }
 
@@ -675,7 +649,10 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
           }
           const auto *row_crcs = static_cast<const std::uint32_t *>(ms.pData);
           const std::uint32_t combined = crc32c_combine_rows(
-            row_crcs, static_cast<std::size_t>(height), static_cast<std::uint64_t>(width) * 3ULL);
+            row_crcs,
+            static_cast<std::size_t>(height),
+            static_cast<std::uint64_t>(width) * 3ULL
+          );
           ctx_->Unmap(row_crc_staging_.Get(), 0);
           write_u32_le(frame_hash.data(), combined);
         }
@@ -708,11 +685,21 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
           ++dirty_count;
           dirty_bytes += TILE_HEADER_SIZE + plen;
           switch (static_cast<tile_mode_e>(slot[1])) {
-            case tile_mode_e::solid: ++stats.solid_tiles; break;
-            case tile_mode_e::palette: ++stats.palette_tiles; break;
-            case tile_mode_e::ycocgr_med_rice: ++stats.med_rice_tiles; break;
-            case tile_mode_e::ycocgr_temporal_rice: ++stats.temporal_rice_tiles; break;
-            case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
+            case tile_mode_e::solid:
+              ++stats.solid_tiles;
+              break;
+            case tile_mode_e::palette:
+              ++stats.palette_tiles;
+              break;
+            case tile_mode_e::ycocgr_med_rice:
+              ++stats.med_rice_tiles;
+              break;
+            case tile_mode_e::ycocgr_temporal_rice:
+              ++stats.temporal_rice_tiles;
+              break;
+            case tile_mode_e::raw_rgb24:
+              ++stats.raw_tiles;
+              break;
           }
         }
         stats.dirty_tiles = dirty_count;
@@ -827,8 +814,7 @@ void cs_crc32c_rows(uint3 gid : SV_DispatchThreadID) {
           pud.Format = DXGI_FORMAT_UNKNOWN;
           pud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
           pud.Buffer.NumElements = static_cast<UINT>(frame_bytes / 4u);
-          if (FAILED(device_->CreateShaderResourceView(pred_buf_.Get(), &psd, &pred_srv_)) ||
-              FAILED(device_->CreateUnorderedAccessView(pred_buf_.Get(), &pud, &pred_uav_))) {
+          if (FAILED(device_->CreateShaderResourceView(pred_buf_.Get(), &psd, &pred_srv_)) || FAILED(device_->CreateUnorderedAccessView(pred_buf_.Get(), &pud, &pred_uav_))) {
             return false;
           }
           cap_frame_bytes_ = frame_bytes;

@@ -827,7 +827,9 @@ TEST_F(SdsMicTest, StopDuringMicrophoneStartupIsPreservedAndStopsTheSink) {
 
 TEST_F(SdsMicTest, StreamObserverPreservesZeroActiveTransitionAcrossTwoSessionsAndReconnect) {
   std::vector<bool> observed;
-  rtsp_stream::set_session_observer([&](std::string_view, bool running) { observed.push_back(running); });
+  rtsp_stream::set_session_observer([&](std::string_view, bool running) {
+    observed.push_back(running);
+  });
   auto first = stream::session::test_support::make_session(paired_certificate(), stream::session::state_e::STARTING);
   auto second = stream::session::test_support::make_session(paired_certificate(), stream::session::state_e::STARTING);
   auto reconnected = stream::session::test_support::make_session(paired_certificate(), stream::session::state_e::STARTING);
@@ -1198,35 +1200,44 @@ protected:
 TEST_F(SdsMicReceiverDeathTest, RemovingTheLastSessionBeforeTheReceiverThreadStartsKeepsItsIoAlive) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   ASSERT_EXIT(([]() {
-    std::promise<void> entered;
-    auto started = entered.get_future();
-    std::promise<void> release;
-    auto released = release.get_future().share();
-    std::promise<void> detached;
-    auto moved = detached.get_future();
-    sds::mic::receiver_t receiver {
-      [&]() { entered.set_value(); released.wait(); },
-      [&]() { detached.set_value(); },
-    };
-    // The receiver only needs an object to track. Do not create pairing state
-    // in the subprocess: std::_Exit bypasses normal fixture teardown.
-    sds::mic::session_config_t cfg;
-    cfg.key = test_key;
-    auto session = std::make_shared<sds::mic::session_t>(std::move(cfg), std::make_unique<fake_sink_t>(), std::make_unique<fake_decoder_t>());
-    if (receiver.add(session, {boost::asio::ip::address_v4::loopback(), 0}) != 0 || started.wait_for(5s) != std::future_status::ready) {
-      std::_Exit(2);
-    }
-    auto removed = std::async(std::launch::async, [&]() { receiver.remove(session); });
-    if (moved.wait_for(5s) != std::future_status::ready || receiver.local_endpoint()) {
-      std::_Exit(3);
-    }
-    release.set_value();
-    if (removed.wait_for(5s) != std::future_status::ready) {
-      std::_Exit(4);
-    }
-    removed.get();
-    std::_Exit(0);
-  }()), testing::ExitedWithCode(0), "");
+                std::promise<void> entered;
+                auto started = entered.get_future();
+                std::promise<void> release;
+                auto released = release.get_future().share();
+                std::promise<void> detached;
+                auto moved = detached.get_future();
+                sds::mic::receiver_t receiver {
+                  [&]() {
+                    entered.set_value();
+                    released.wait();
+                  },
+                  [&]() {
+                    detached.set_value();
+                  },
+                };
+                // The receiver only needs an object to track. Do not create pairing state
+                // in the subprocess: std::_Exit bypasses normal fixture teardown.
+                sds::mic::session_config_t cfg;
+                cfg.key = test_key;
+                auto session = std::make_shared<sds::mic::session_t>(std::move(cfg), std::make_unique<fake_sink_t>(), std::make_unique<fake_decoder_t>());
+                if (receiver.add(session, {boost::asio::ip::address_v4::loopback(), 0}) != 0 || started.wait_for(5s) != std::future_status::ready) {
+                  std::_Exit(2);
+                }
+                auto removed = std::async(std::launch::async, [&]() {
+                  receiver.remove(session);
+                });
+                if (moved.wait_for(5s) != std::future_status::ready || receiver.local_endpoint()) {
+                  std::_Exit(3);
+                }
+                release.set_value();
+                if (removed.wait_for(5s) != std::future_status::ready) {
+                  std::_Exit(4);
+                }
+                removed.get();
+                std::_Exit(0);
+              }()),
+              testing::ExitedWithCode(0),
+              "");
 }
 #endif
 

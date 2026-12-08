@@ -24,6 +24,7 @@ glad = [
 ]
 
 flatpak = [
+    "flatpak_cargo_generator",
     "flatpak_node_generator",
     "flatpak_pip_generator",
 ]
@@ -37,6 +38,7 @@ Issues = "https://github.com/SunshineStream/Sunshine/issues"
 py-modules = []
 
 [tool.uv.sources]
+flatpak_cargo_generator = { path = "packaging/linux/flatpak/deps/flatpak-builder-tools/cargo" }
 flatpak_node_generator = { path = "packaging/linux/flatpak/deps/flatpak-builder-tools/node" }
 flatpak_pip_generator = { path = "packaging/linux/flatpak/deps/flatpak-builder-tools/pip" }
 glad2 = { path = "third-party/glad" }

@@ -5,6 +5,7 @@
 
 // test includes
 #include "../tests_common.h"
+#include "../tls_test_utils.h"
 
 // standard includes
 #include <algorithm>
@@ -278,6 +279,7 @@ namespace {
    * @brief Two interleaved connections each resolve to the certificate verified on their own handshake.
    */
   TEST_F(VerifiedClientTest, InterleavedConnectionsResolveTheirOwnCertificates) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     auto connection_a = connect(client_a);
     auto connection_b = connect(client_b);
 
@@ -302,6 +304,7 @@ namespace {
    * @brief Registry entries are removed when their connection is destroyed.
    */
   TEST_F(VerifiedClientTest, EntriesAreRemovedWhenConnectionsClose) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     auto connection_a = connect(client_a);
     auto connection_b = connect(client_b);
     ASSERT_TRUE(whoami(*connection_a));
@@ -327,6 +330,7 @@ namespace {
    * @brief Disabling or unpairing a client revokes its identity on connections that are already open.
    */
   TEST_F(VerifiedClientTest, RevokedClientLosesItsIdentityOnOpenConnections) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     auto connection = connect(client_a);
     const auto before = whoami(*connection);
     ASSERT_TRUE(before);
@@ -352,6 +356,7 @@ namespace {
    * @brief An unpaired certificate is rejected and never registered.
    */
   TEST_F(VerifiedClientTest, UnpairedCertificateIsRejected) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     auto connection = connect(unpaired);
     const auto response = whoami(*connection);
     if (response) {
@@ -364,6 +369,7 @@ namespace {
    * @brief A rejected client that never completes the TLS shutdown cannot stall the server thread.
    */
   TEST_F(VerifiedClientTest, SilentRejectedClientDoesNotBlockOtherClients) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     auto stalled = connect(unpaired);
     std::ignore = whoami(*stalled);  // Server rejects the client and closes its side; we keep ours open.
 
@@ -402,6 +408,7 @@ namespace {
    * @brief An HTTPS body within the limit is accepted, and an oversized one is refused without reading it.
    */
   TEST_F(VerifiedClientTest, OversizedHttpsBodyIsRejectedBeforeBuffering) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     auto accepted = connect(client_a);
     const std::string body(1024, 'x');
     const std::string small_request = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n" + body;
@@ -494,6 +501,7 @@ namespace {
    * @brief Revoked or unpaired keep-alive clients receive 401 and close immediately on protected GameStream routes.
    */
   TEST_F(VerifiedClientTest, RevokedKeepAliveClientReceives401AndClosesOnProtectedRoutes) {
+    SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
     server->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_https;
     server->resource["^/applist$"]["GET"] = nvhttp::test_support::applist_https;
     server->resource["^/appasset$"]["GET"] = nvhttp::test_support::appasset_https;
