@@ -49,6 +49,7 @@ BuildRequires: which
 %if 0%{?fedora}
 # Fedora-specific BuildRequires
 BuildRequires: appstream
+BuildRequires: cargo
 BuildRequires: glslc
 BuildRequires: libappstream-glib
 BuildRequires: vulkan-loader-devel
@@ -71,6 +72,7 @@ BuildRequires: opus-devel
 BuildRequires: pulseaudio-libs-devel
 BuildRequires: qt6-qtbase-devel
 BuildRequires: qt6-qtsvg-devel
+BuildRequires: rust
 BuildRequires: systemd-udev
 BuildRequires: uv
 %{?sysusers_requires_compat}
@@ -83,6 +85,7 @@ BuildRequires: xorg-x11-server-Xvfb
 # openSUSE-specific BuildRequires
 BuildRequires: AppStream
 BuildRequires: appstream-glib
+BuildRequires: cargo
 BuildRequires: libgudev-1_0-devel
 BuildRequires: Mesa-libGL-devel
 BuildRequires: libgbm-devel
@@ -95,6 +98,7 @@ BuildRequires: python313
 BuildRequires: python313-Jinja2
 BuildRequires: qt6-base-devel
 BuildRequires: qt6-svg-devel
+BuildRequires: rust
 BuildRequires: shaderc
 BuildRequires: udev
 BuildRequires: vulkan-devel

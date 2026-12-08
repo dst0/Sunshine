@@ -42,6 +42,7 @@ required_formulas=(
   "llvm"
   "qtbase"
   "qtsvg"
+  "rust"
 )
 
 function _usage() {

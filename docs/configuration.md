@@ -73,7 +73,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             @endcode</td>
     </tr>
     <tr>
-        <td rowspan="20">Choices</td>
+        <td rowspan="22">Choices</td>
         <td>bg</td>
         <td>Bulgarian</td>
     </tr>
@@ -104,6 +104,10 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>fr</td>
         <td>French</td>
+    </tr>
+    <tr>
+        <td>hu</td>
+        <td>Hungarian</td>
     </tr>
     <tr>
         <td>it</td>
@@ -144,6 +148,10 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>uk</td>
         <td>Ukranian</td>
+    </tr>
+    <tr>
+        <td>vi</td>
+        <td>Vietnamese</td>
     </tr>
     <tr>
         <td>zh</td>
@@ -979,42 +987,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
-### mic_passthrough
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Accept microphone audio from Moonlight clients that hold the `mic` permission and play it into a
-            virtual microphone on the host while they stream. The audio arrives on UDP port base + 13 (48002
-            by default), encrypted and authenticated with the session key.
-            <br>
-            <br>
-            **Linux:** a PipeWire source named "Moonlight Microphone" (`sunshine-mic`) is created for the
-            duration of the stream; on PulseAudio-only systems a null sink and a remapped source with the same
-            name are loaded instead (ref-counted across concurrent sessions, with `PA_STREAM_DONT_MOVE` so client
-            audio never falls back to host speakers). Each client UDP source `(IP, port)` is bound exclusively to
-            one active session at a time.
-            <br>
-            **Windows:** audio is played into a virtual audio cable whose capture side applications use as a
-            microphone (see [mic_device](#mic_device)). Sunshine does not install a driver.
-            @note{The feature is only offered to a client when a virtual microphone can be created (`sds::mic::sink_available()`).}
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">@code{}
-            enabled
-            @endcode</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            mic_passthrough = disabled
-            @endcode</td>
-    </tr>
-</table>
-
 ### mic_device
 
 <table>
@@ -1775,7 +1747,8 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Description</td>
         <td colspan="2">
             Advertise this host on the local network with mDNS (Avahi/Bonjour) so that Moonlight clients
-            discover it automatically. When disabled, add the host in Moonlight by its IP address or host name.
+            discover it automatically. When disabled, add the host in Moonlight by its numeric LAN IP address
+            only (host names are rejected by `AI_NUMERICHOST`).
         </td>
     </tr>
     <tr>
@@ -1944,18 +1917,19 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Description</td>
         <td colspan="2">
             Comma-separated list of additional allowed origins for CSRF protection. These origins will be
-            appended to the default allowed origins (localhost variants and the configured web UI port).
+            appended to the default allowed origins (`https://localhost`, `https://127.0.0.1`, `https://[::1]`),
+            which match any port on localhost (alongside the configured web UI port entries).
             When a state-changing request carries an <code>Origin</code> or <code>Referer</code> header, it must match an allowed origin in addition to presenting a valid <code>X-CSRF-Token</code> header (<code>Origin</code>/<code>Referer</code> headers never bypass CSRF token verification).
             <br><br>
             @attention{Only add origins you trust. Each origin must begin with <code>https://</code> and specify a complete URL prefix
-            including host (e.g., https://example.com). Port numbers are optional.}
+            including host (e.g., https://example.com). Port numbers are optional; omitting a port matches any port on that host.}
         </td>
     </tr>
     <tr>
         <td>Default</td>
         <td colspan="2">
-            Empty, uses built-in defaults: https://localhost, https://127.0.0.1, https://[::1],
-            with configured UI port variants
+            Empty, uses built-in defaults: https://localhost, https://127.0.0.1, https://[::1]
+            (matching any port on localhost), plus configured UI port variants
             </td>
     </tr>
     <tr>
@@ -2251,7 +2225,19 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Allow paired clients holding the <code>mic</code> permission to send microphone audio during a stream (exclusive UDP source binding per session, and PulseAudio <code>PA_STREAM_DONT_MOVE</code> sink isolation on Linux).
+            Accept microphone audio from Moonlight clients that hold the `mic` permission and play it into a
+            virtual microphone on the host while they stream. The audio arrives on UDP port base + 13 (48002
+            by default), encrypted and authenticated with the session key (exclusive UDP source binding per session).
+            <br>
+            <br>
+            **Linux:** a PipeWire source named "Moonlight Microphone" (`sunshine-mic`) is created for the
+            duration of the stream; on PulseAudio-only systems a null sink and a remapped source with the same
+            name are loaded instead (ref-counted across concurrent sessions, with `PA_STREAM_DONT_MOVE` so client
+            audio never falls back to host speakers).
+            <br>
+            **Windows:** audio is played into a virtual audio cable whose capture side applications use as a
+            microphone (see [mic_device](#mic_device)). Sunshine does not install a driver.
+            @note{The feature is only offered to a client when a virtual microphone can be created (`sds::mic::sink_available()`).}
         </td>
     </tr>
     <tr>
@@ -2848,10 +2834,11 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Default</td>
         <td colspan="2">Automatic (`auto` / `dual` or empty).
-            Sunshine selects the first available method in the order above, and on Linux when both
-            <code>wlr</code> and private <code>x11</code> are available it enables both backends simultaneously so
-            paired clients can pick `wayland` or `x11` per session (`sdsDisplayBackend`; default controlled by
-            `SUNSHINE_DEFAULT_DISPLAY_BACKEND`, preferring `wayland`).</td>
+            Sunshine probes available Linux capture methods in order (`nvfbc`, `wlr`, `kms`, `x11`, `kwin`,
+            `portal`; `portal-virtual` is only used when explicitly selected) and selects the first working
+            primary backend. On Linux when both `wlr` and private `x11` are available, `auto` / `dual` enables
+            both backends simultaneously so paired clients can pick `wayland` or `x11` per session
+            (`sdsDisplayBackend`; default controlled by `SUNSHINE_DEFAULT_DISPLAY_BACKEND`, preferring `wayland`).</td>
     </tr>
     <tr>
         <td>Example</td>
@@ -2884,6 +2871,13 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             @note{Applies to Linux only.}</td>
     </tr>
     <tr>
+        <td>x11</td>
+        <td>Uses XCB. Probed before `kwin` and `portal` in `auto` / `dual` mode, and enumerated alongside
+            `nvfbc` or `wlr` for fallback or dual-session switching. This is the slowest and most CPU intensive
+            method so native capture should be preferred when available.
+            @note{Applies to FreeBSD and Linux only.}</td>
+    </tr>
+    <tr>
         <td>kwin</td>
         <td>Capture with KDE/KWin Wayland compositor directly via KDE screencasting.
             @note{Applies to Linux only.}
@@ -2900,11 +2894,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             and authorize the session. Sunshine uses a separate restore token for this mode and will fail rather than
             stream an existing display if the virtual source is unavailable. The portal owns the display for the
             lifetime of its session.</td>
-    </tr>
-    <tr>
-        <td>x11</td>
-        <td>Uses XCB. This is the slowest and most CPU intensive so should be avoided if possible.
-            @note{Applies to FreeBSD and Linux only.}</td>
     </tr>
     <tr>
         <td>ddx</td>

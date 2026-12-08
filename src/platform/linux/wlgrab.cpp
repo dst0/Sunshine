@@ -868,11 +868,17 @@ namespace wl {
      * @brief Initialize encoder modifiers for vulkan capture.
      *
      * @param hwdevice_type Hardware device type requested for capture or encode.
+     * @param lossless_mode True for SDLL zero-copy capture (single-plane BGRA/XRGB only).
      */
-    void init_encoder_modifiers(platf::mem_type_e hwdevice_type) {
+    void init_encoder_modifiers(platf::mem_type_e hwdevice_type, bool lossless_mode) {
       if (hwdevice_type == platf::mem_type_e::vulkan) {
 #ifdef SUNSHINE_BUILD_VULKAN
-        encoder_modifiers = vk::get_supported_capture_modifiers();
+        platf::vk_select::capture_modifier_filter_t filter;
+        if (lossless_mode) {
+          filter.require_single_plane = true;
+          filter.bgra_xrgb_only = true;
+        }
+        encoder_modifiers = vk::get_supported_capture_modifiers(filter);
         if (!encoder_modifiers.empty()) {
           intersected_modifiers = wl::intersect_modifiers(interface.supported_modifiers, encoder_modifiers);
           if (intersected_modifiers.empty()) {
@@ -907,7 +913,7 @@ namespace platf {
       }
 
       // Initialize encoder modifiers for vulkan capture after interface setup
-      wlr->init_encoder_modifiers(hwdevice_type);
+      wlr->init_encoder_modifiers(hwdevice_type, config.lossless_mode);
 
       return wlr;
     }

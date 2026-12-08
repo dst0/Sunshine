@@ -182,8 +182,8 @@ protected:
       return test_web_dir / "portal_token";
     });
 
-    // Create the SPA entry document in WEB_DIR, creating parent directories with proper permissions
-    std::filesystem::path web_dir_path(WEB_DIR);
+    // Create the SPA entry document in config::web_dir(), creating parent directories with proper permissions
+    std::filesystem::path web_dir_path(config::web_dir());
     std::filesystem::create_directories(web_dir_path);
     web_dir_test_file = web_dir_path / "index.html";
 
@@ -321,7 +321,7 @@ protected:
                                                 const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> &request
                                               ) {
       // Call the actual confighttp::getPage function
-      // Note: This reads the SPA index from WEB_DIR, so the fixture creates it in SetUp().
+      // Note: This reads the SPA index from config::web_dir(), so the fixture creates it in SetUp().
       confighttp::getPage(response, request, true, false);
     };
 
@@ -419,7 +419,7 @@ protected:
     config::sunshine.csrf_allowed_origins = saved_csrf_allowed_origins;
     nvhttp::expire_pair_sessions(std::chrono::steady_clock::time_point::max());
 
-    // Clean up test HTML file from WEB_DIR
+    // Clean up test HTML file from config::web_dir()
     if (std::filesystem::exists(web_dir_test_file)) {
       std::filesystem::remove(web_dir_test_file);
     }

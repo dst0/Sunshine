@@ -11,7 +11,11 @@
 #include <filesystem>
 #include <mutex>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
+#if defined(__FreeBSD__)
+  #include <sys/types.h>
+#else
+  #include <sys/sysmacros.h>
+#endif
 
 #ifdef SUNSHINE_BUILD_VULKAN
   #include <drm_fourcc.h>
@@ -31,6 +35,8 @@ namespace platf::vk_select {
     constexpr std::uint32_t kVkDeviceTypeDiscrete = 2;
     constexpr std::uint32_t kVkDeviceTypeVirtual = 3;
     constexpr std::uint32_t kVkDeviceTypeCpu = 4;
+    constexpr std::uint32_t kDrmFormatArgb8888 = 0x34325241u;
+    constexpr std::uint32_t kDrmFormatXrgb8888 = 0x34325258u;
 
     int score_device_type(std::uint32_t device_type) {
       if (device_type == kVkDeviceTypeDiscrete) {
@@ -79,7 +85,31 @@ namespace platf::vk_select {
     return best_idx;
   }
 
+  bool capture_format_allowed(const std::uint32_t drm_format, const capture_modifier_filter_t &filter) {
+    if (!filter.bgra_xrgb_only) {
+      return true;
+    }
+    return drm_format == kDrmFormatArgb8888 || drm_format == kDrmFormatXrgb8888;
+  }
+
+  std::vector<std::uint64_t> filter_capture_modifiers(
+    const std::vector<modifier_plane_info_t> &candidates,
+    const capture_modifier_filter_t &filter
+  ) {
+    std::vector<std::uint64_t> out;
+    out.reserve(candidates.size());
+    for (const auto &c : candidates) {
+      if (filter.require_single_plane && c.plane_count != 1u) {
+        continue;
+      }
+      out.push_back(c.modifier);
+    }
+    return out;
+  }
+
 #ifdef SUNSHINE_BUILD_VULKAN
+  static_assert(kDrmFormatArgb8888 == DRM_FORMAT_ARGB8888);
+  static_assert(kDrmFormatXrgb8888 == DRM_FORMAT_XRGB8888);
   static_assert(VK_PHYSICAL_DEVICE_TYPE_OTHER == kVkDeviceTypeOther);
   static_assert(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU == kVkDeviceTypeIntegrated);
   static_assert(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU == kVkDeviceTypeDiscrete);
@@ -218,7 +248,8 @@ namespace platf::vk_select {
   std::vector<std::uint64_t> query_format_modifiers(
     VkPhysicalDevice phys_dev,
     VkFormat vk_fmt,
-    VkFormatFeatureFlags required_features
+    VkFormatFeatureFlags required_features,
+    const capture_modifier_filter_t &filter
   ) {
     if (phys_dev == VK_NULL_HANDLE) {
       return {};
@@ -237,18 +268,19 @@ namespace platf::vk_select {
     mod_list.pDrmFormatModifierProperties = mod_props.data();
     vkGetPhysicalDeviceFormatProperties2(phys_dev, vk_fmt, &fmt_props2);
 
-    std::vector<std::uint64_t> modifiers;
-    modifiers.reserve(mod_props.size());
+    std::vector<modifier_plane_info_t> candidates;
+    candidates.reserve(mod_props.size());
     for (const auto &mp : mod_props) {
       if ((mp.drmFormatModifierTilingFeatures & required_features) == required_features) {
-        modifiers.push_back(mp.drmFormatModifier);
+        candidates.push_back({mp.drmFormatModifier, mp.drmFormatModifierPlaneCount});
       }
     }
-    return modifiers;
+    return filter_capture_modifiers(candidates, filter);
   }
 
   std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers(
-    VkFormatFeatureFlags required_features
+    VkFormatFeatureFlags required_features,
+    const capture_modifier_filter_t &filter
   ) {
     std::map<std::uint32_t, std::vector<std::uint64_t>> result;
 
@@ -291,7 +323,10 @@ namespace platf::vk_select {
     }};
 
     for (const auto &[drm_fmt, vk_fmt] : formats_to_query) {
-      auto modifiers = query_format_modifiers(phys_dev, vk_fmt, required_features);
+      if (!capture_format_allowed(drm_fmt, filter)) {
+        continue;
+      }
+      auto modifiers = query_format_modifiers(phys_dev, vk_fmt, required_features, filter);
       if (!modifiers.empty()) {
         BOOST_LOG(debug) << "[vulkan] Format 0x"sv << std::hex << drm_fmt << std::dec
                          << " has "sv << modifiers.size() << " supported modifiers"sv;

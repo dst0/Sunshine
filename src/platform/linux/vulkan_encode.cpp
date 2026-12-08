@@ -45,11 +45,15 @@ namespace vk {
   /**
    * @brief Query DRM format modifiers supported by the Vulkan driver for common capture formats.
    *
+   * @param filter Optional filter restricting plane count and DRM formats.
    * @return Map of DRM format to supported modifiers, or empty map if query fails.
    */
-  std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers() {
+  std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers(
+    const platf::vk_select::capture_modifier_filter_t &filter
+  ) {
     return platf::vk_select::get_supported_capture_modifiers(
-      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT,
+      filter
     );
   }
 

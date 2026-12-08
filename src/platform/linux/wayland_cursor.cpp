@@ -12,13 +12,13 @@
   #include <chrono>
   #include <cstdint>
   #include <cstring>
+  #include <deque>
   #include <memory>
   #include <poll.h>
   #include <string>
   #include <string_view>
   #include <sys/mman.h>
   #include <unistd.h>
-  #include <vector>
   #include <wayland-client.h>
 
   #include <ext-image-capture-source-v1.h>
@@ -90,6 +90,12 @@ namespace wl {
           BOOST_LOG(info) << "[wlcursor] Wayland compositor lacks ext-image-copy-capture cursor interfaces; falling back to composited cursor"sv;
           cleanup_all();
           return false;
+        }
+
+        // Stop listening for registry hotplugs once initial globals and outputs are bound.
+        if (registry_) {
+          wl_registry_destroy(registry_);
+          registry_ = nullptr;
         }
 
         if (xdg_output_mgr_) {
@@ -586,7 +592,7 @@ namespace wl {
       std::uint32_t seat_version_ {1};  ///< Bound wl_seat interface version.
       wl_pointer *pointer_ {nullptr};  ///< Pointer object passed to cursor session.
       wl_output *output_ {nullptr};  ///< Selected Wayland output proxy.
-      std::vector<output_entry_t> outputs_;  ///< Discovered outputs during init.
+      std::deque<output_entry_t> outputs_;  ///< Discovered outputs during init (deque preserves element pointers).
       zxdg_output_manager_v1 *xdg_output_mgr_ {nullptr};  ///< Optional xdg-output manager for name matching.
       ext_output_image_capture_source_manager_v1 *output_src_mgr_ {nullptr};  ///< Capture source factory.
       ext_image_copy_capture_manager_v1 *capture_mgr_ {nullptr};  ///< Image copy capture manager.

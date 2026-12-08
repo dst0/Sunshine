@@ -52,30 +52,6 @@ namespace sds::clipboard::wl {
     constexpr std::string_view mime_uri_list = "text/uri-list";
     constexpr std::string_view mime_marker_prefix = "application/x-sds-own-";
 
-    struct lazy_state_t {
-      std::string offer_id;
-      std::string kind;
-      bool ready = false;
-      bool pull_requested = false;
-      backend_t::lazy_pull_callback_t on_pull;
-      std::function<bool()> allowed;
-    };
-
-    struct owned_t {
-      item_t item;
-      std::string uri_list;
-      int image_fd = -1;
-      std::size_t image_size = 0;
-      std::shared_ptr<lazy_state_t> lazy;
-      std::string marker_mime;
-
-      ~owned_t() {
-        if (image_fd >= 0) {
-          ::close(image_fd);
-        }
-      }
-    };
-
     struct pending_send_t {
       std::string mime;
       int fd = -1;
@@ -647,6 +623,17 @@ namespace sds::clipboard::wl {
           }
         }
 
+        std::deque<task_t> remaining;
+        {
+          std::lock_guard lock(queue_mutex_);
+          running_.store(false, std::memory_order_release);
+          remaining.swap(tasks_);
+        }
+        while (!remaining.empty()) {
+          auto t = std::move(remaining.front());
+          remaining.pop_front();
+          if (t.cancel) t.cancel();
+        }
         reject_pending_lazy_sends();
         cleanup_wl();
       }
@@ -692,6 +679,9 @@ namespace sds::clipboard::wl {
           current_offer_proxy_ = nullptr;
         }
         if (!offer) {
+          if (own_tracker_.consume_null_selection()) {
+            return;
+          }
           ++generation_;
           owning_ = false;
           owned_.reset();
@@ -706,13 +696,15 @@ namespace sds::clipboard::wl {
         auto st = std::move(it->second);
         pending_offers_.erase(it);
 
-        const bool is_own_echo = owning_ && owned_ && !owned_->marker_mime.empty() &&
-                                 std::ranges::any_of(st->mimes, [&](const std::string &m) {
-                                   return m == owned_->marker_mime;
-                                 });
+        const std::string_view active_marker = (owning_ && owned_) ? std::string_view {owned_->marker_mime} : std::string_view {};
+        auto matched_owned = own_tracker_.consume_own_offer(st->mimes, active_marker);
         current_offer_proxy_ = st->proxy;
         current_offer_ = std::move(st);
-        if (is_own_echo) {
+        if (matched_owned) {
+          if (!owning_ && *matched_owned && source_ != nullptr) {
+            owning_ = true;
+            owned_ = std::move(*matched_owned);
+          }
           return;
         }
 
@@ -743,12 +735,15 @@ namespace sds::clipboard::wl {
         next->marker_mime = std::string {mime_marker_prefix} + std::to_string(generation_);
 
         if (next->item.empty() && !next->lazy) {
+          const bool had_selection = owning_ || source_ != nullptr || current_offer_ != nullptr;
           if (source_) {
             zwlr_data_control_source_v1_destroy(source_);
             source_ = nullptr;
           }
-          zwlr_data_control_device_v1_set_selection(device_, nullptr);
-          wl_display_flush(display_);
+          if (own_tracker_.record_null_clear_if_needed(had_selection)) {
+            zwlr_data_control_device_v1_set_selection(device_, nullptr);
+            wl_display_flush(display_);
+          }
           owned_.reset();
           owning_ = false;
           return 0;
@@ -792,6 +787,7 @@ namespace sds::clipboard::wl {
           }
         }
 
+        own_tracker_.record_own_write(next->marker_mime, next);
         zwlr_data_control_device_v1_set_selection(device_, new_src);
         wl_display_flush(display_);
 
@@ -999,6 +995,7 @@ namespace sds::clipboard::wl {
         }
         owning_ = false;
         owned_.reset();
+        own_tracker_ = {};
       }
 
       std::atomic<bool> running_ {false};
@@ -1023,9 +1020,64 @@ namespace sds::clipboard::wl {
       std::uint64_t generation_ = 1;
       bool owning_ = false;
       std::shared_ptr<const owned_t> owned_;
+      own_selection_tracker_t own_tracker_;
       std::vector<pending_send_t> pending_lazy_sends_;
     };
   }  // namespace
+
+  owned_t::~owned_t() {
+    if (image_fd >= 0) {
+      ::close(image_fd);
+    }
+  }
+
+  void own_selection_tracker_t::record_null_clear() {
+    ++pending_null_clears;
+  }
+
+  bool own_selection_tracker_t::record_null_clear_if_needed(bool has_selection) {
+    if (!has_selection) {
+      return false;
+    }
+    record_null_clear();
+    return true;
+  }
+
+  void own_selection_tracker_t::record_own_write(std::string marker_mime, std::shared_ptr<owned_t> owned) {
+    if (marker_mime.empty()) {
+      return;
+    }
+    while (pending_own_markers.size() >= max_pending_markers) {
+      pending_own_markers.pop_front();
+    }
+    pending_own_markers.emplace_back(std::move(marker_mime), std::move(owned));
+  }
+
+  bool own_selection_tracker_t::consume_null_selection() {
+    if (pending_null_clears == 0) {
+      return false;
+    }
+    --pending_null_clears;
+    return true;
+  }
+
+  std::optional<std::shared_ptr<owned_t>> own_selection_tracker_t::consume_own_offer(
+    const std::vector<std::string> &mimes,
+    std::string_view active_marker
+  ) {
+    for (auto it = pending_own_markers.begin(); it != pending_own_markers.end(); ++it) {
+      if (std::ranges::any_of(mimes, [&](const std::string &m) { return m == it->first; })) {
+        auto matched = std::move(it->second);
+        pending_own_markers.erase(pending_own_markers.begin(), std::next(it));
+        return matched;
+      }
+    }
+    if (!active_marker.empty() &&
+        std::ranges::any_of(mimes, [&](const std::string &m) { return m == active_marker; })) {
+      return std::shared_ptr<owned_t> {};
+    }
+    return std::nullopt;
+  }
 
   std::unique_ptr<backend_t> make_backend() {
     return std::make_unique<wl_backend_t>();

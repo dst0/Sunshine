@@ -5,32 +5,6 @@
 // macros
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
 
-  /**
-   * @def TRAY_ICON
-   * @brief Path to the default system tray icon.
-   */
-  #define TRAY_ICON WEB_DIR "images/logo-sunshine.svg"
-  /**
-   * @def TRAY_ICON_PLAYING
-   * @brief Path to the system tray icon used while streaming.
-   */
-  #define TRAY_ICON_PLAYING WEB_DIR "images/sunshine-playing.svg"
-  /**
-   * @def TRAY_ICON_PAUSING
-   * @brief Path to the system tray icon used while streaming is paused.
-   */
-  #define TRAY_ICON_PAUSING WEB_DIR "images/sunshine-pausing.svg"
-  /**
-   * @def TRAY_ICON_LOCKED
-   * @brief Path to the system tray icon used for pairing requests.
-   */
-  #define TRAY_ICON_LOCKED WEB_DIR "images/sunshine-locked.svg"
-  /**
-   * @def TRAY_ICON_VIRTUALHID
-   * @brief Path to the Virtual HID Broker notification icon.
-   */
-  #define TRAY_ICON_VIRTUALHID WEB_DIR "images/logo-libvirtualhid.svg"
-
   #if defined(_WIN32)
     /**
      * @def WIN32_LEAN_AND_MEAN
@@ -266,7 +240,7 @@ namespace system_tray {
 
   // Tray menu
   static struct tray tray = {
-    .icon = TRAY_ICON,
+    .icon = nullptr,
     .tooltip = PROJECT_NAME,
   #ifdef __APPLE__
     .cb = tray_native_menu_click_cb,
@@ -290,15 +264,57 @@ namespace system_tray {
       },
   #if defined(_WIN32) || defined(__APPLE__)
     .iconPathCount = 5,
-    .allIconPaths = {TRAY_ICON, TRAY_ICON_LOCKED, TRAY_ICON_PLAYING, TRAY_ICON_PAUSING, TRAY_ICON_VIRTUALHID},
+    .allIconPaths = {nullptr, nullptr, nullptr, nullptr, nullptr},
   #else
     .iconPathCount = 4,
-    .allIconPaths = {TRAY_ICON, TRAY_ICON_LOCKED, TRAY_ICON_PLAYING, TRAY_ICON_PAUSING},
+    .allIconPaths = {nullptr, nullptr, nullptr, nullptr},
   #endif
   };
 
+  /**
+   * @brief Return a stable path pointer for a tray icon image under `config::web_dir()`.
+   *
+   * @param filename Icon filename under `images/`.
+   * @return Stable null-terminated path string.
+   */
+  const char *tray_icon_path(std::string_view filename) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::string, util::transparent_string_hash, std::equal_to<>> cache;
+    const std::scoped_lock lock(cache_mutex);
+    if (const auto it = cache.find(filename); it != cache.end()) {
+      return it->second.c_str();
+    }
+    auto full = config::web_dir() + "images/" + std::string(filename);
+    const auto [it, _] = cache.emplace(std::string(filename), std::move(full));
+    return it->second.c_str();
+  }
+
+  /**
+   * @brief Populate `tray.allIconPaths` and `tray.icon` from runtime `config::web_dir()` if needed.
+   */
+  void ensure_tray_icon_paths() {
+    if (tray.allIconPaths[0] != nullptr) {
+      return;
+    }
+    static constexpr std::array<std::string_view, 5> filenames {{
+      "logo-sunshine.svg",
+      "sunshine-locked.svg",
+      "sunshine-playing.svg",
+      "sunshine-pausing.svg",
+      "logo-libvirtualhid.svg",
+    }};
+    for (int index = 0; index < tray.iconPathCount; ++index) {
+      tray.allIconPaths[index] = tray_icon_path(filenames[index]);
+    }
+    if (tray.icon == nullptr) {
+      tray.icon = tray.allIconPaths[0];
+    }
+  }
+
   #ifdef SUNSHINE_TESTS
   const struct tray &tray_data_for_testing() {
+    const std::scoped_lock lock(tray_state_mutex());
+    ensure_tray_icon_paths();
     return tray;
   }
 
@@ -308,7 +324,10 @@ namespace system_tray {
 
   void reset_tray_data_for_testing() {
     const std::scoped_lock lock(tray_state_mutex());
-    tray.icon = tray.allIconPaths[0];
+    tray.icon = nullptr;
+    for (int index = 0; index < tray.iconPathCount; ++index) {
+      tray.allIconPaths[index] = nullptr;
+    }
     tray.tooltip = PROJECT_NAME;
     tray.notification_icon = nullptr;
     tray.notification_text = nullptr;
@@ -461,6 +480,7 @@ namespace system_tray {
 
   void update_tray_virtualhid_license(const lvh::LicenseStatus &license, const bool notify_if_unlicensed) {
     const std::scoped_lock lock(tray_state_mutex());
+    ensure_tray_icon_paths();
     clear_tray_notification();
     rebuild_virtualhid_license_menu(license);
 
@@ -527,6 +547,7 @@ namespace system_tray {
     #endif
 
     const std::scoped_lock lock(tray_state_mutex());
+    ensure_tray_icon_paths();
     clear_tray_notification();
 
     const auto displayed_version = version.empty() ? "unknown" : std::format("v{}", version);
@@ -577,7 +598,9 @@ namespace system_tray {
 
   #if defined(_WIN32) || defined(__APPLE__)
     // Simple cache ensures our string pointers live forever.
+    static std::mutex cache_mutex;
     static std::unordered_map<std::string, std::string, util::transparent_string_hash, std::equal_to<>> g_cache;
+    const std::scoped_lock lock(cache_mutex);
     auto search = g_cache.find(std::string_view {relativePath});
     if (search != g_cache.end()) {
       return search->second.c_str();
@@ -643,6 +666,7 @@ namespace system_tray {
    * @brief Resolve tray icons against the current executable or application bundle.
    */
   void resolve_tray_icon_paths() {
+    ensure_tray_icon_paths();
   #if defined(_WIN32) || defined(__APPLE__)
     std::optional<int> notification_icon_index;
     if (tray.notification_icon != nullptr) {
@@ -670,6 +694,7 @@ namespace system_tray {
   }
 
   void resolve_tray_icon_paths_for_testing() {
+    const std::scoped_lock lock(tray_state_mutex());
     resolve_tray_icon_paths();
   }
   #endif
@@ -746,7 +771,10 @@ namespace system_tray {
     }
   #endif
 
-    resolve_tray_icon_paths();
+    {
+      const std::scoped_lock lock(tray_state_mutex());
+      resolve_tray_icon_paths();
+    }
 
     tray_set_log_callback(qt_log_to_boost);
 

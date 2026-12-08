@@ -177,9 +177,11 @@ endfunction()
 set(_sds_build_commit "")
 if(DEFINED ENV{SDS_BUILD_COMMIT} AND NOT "$ENV{SDS_BUILD_COMMIT}" STREQUAL "")
     _sds_validate_commit(_sds_build_commit "$ENV{SDS_BUILD_COMMIT}")
-elseif(DEFINED GITHUB_COMMIT AND NOT "${GITHUB_COMMIT}" STREQUAL "")
+endif()
+if(_sds_build_commit STREQUAL "" AND DEFINED GITHUB_COMMIT AND NOT "${GITHUB_COMMIT}" STREQUAL "")
     _sds_validate_commit(_sds_build_commit "${GITHUB_COMMIT}")
-else()
+endif()
+if(_sds_build_commit STREQUAL "")
     find_package(Git QUIET)
     if(GIT_EXECUTABLE)
         execute_process(
@@ -204,6 +206,10 @@ elseif(DEFINED PROJECT_VERSION AND NOT "${PROJECT_VERSION}" STREQUAL "")
 endif()
 
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+string(CONCAT _sds_build_info_content
+        "#pragma once\n"
+        "#define SDS_BUILD_COMMIT \"@_sds_build_commit@\"\n"
+        "#define SDS_BUILD_VERSION \"@_sds_build_version@\"\n")
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/sds_build_info.h"
-        CONTENT "#pragma once\n#define SDS_BUILD_COMMIT \"@_sds_build_commit@\"\n#define SDS_BUILD_VERSION \"@_sds_build_version@\"\n"
+        CONTENT "${_sds_build_info_content}"
         @ONLY)

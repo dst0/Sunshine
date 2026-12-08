@@ -1572,12 +1572,12 @@ namespace platf {
     }
 #endif
 #ifdef SUNSHINE_BUILD_KWIN
-    if (((selected_capture.empty() && sources.none()) || selected_capture == "kwin") && verify_kwin()) {
+    if (((auto_capture && sources.none()) || selected_capture == "kwin") && verify_kwin()) {
       sources[source::KWIN] = true;
     }
 #endif
 #ifdef SUNSHINE_BUILD_PORTAL
-    if (portal_available || (config::video.capture.empty() && sources.none() && verify_portal())) {
+    if (portal_available || (auto_capture && sources.none() && verify_portal())) {
       sources[source::PORTAL] = true;
     }
     // The clipboard backend factory uses this to choose the portal clipboard.

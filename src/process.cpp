@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <future>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -822,6 +823,21 @@ namespace proc {
     return header == PNG_SIGNATURE;
   }
 
+  namespace {
+    std::string asset_file_path(std::string_view relative) {
+      const auto &base = config::assets_dir();
+      if (base == "/") {
+        return "/" + std::string {relative};
+      }
+      return base + "/" + std::string {relative};
+    }
+  }  // namespace
+
+  const std::string &default_app_image_path() {
+    static const std::string path = asset_file_path("box.png");
+    return path;
+  }
+
   /**
    * @brief Validate app image path.
    */
@@ -840,7 +856,7 @@ namespace proc {
     }
 
     // check if image is in assets directory
-    if (auto full_image_path = std::filesystem::path(SUNSHINE_ASSETS_DIR) / app_image_path; std::filesystem::exists(full_image_path)) {
+    if (auto full_image_path = std::filesystem::path(config::assets_dir()) / app_image_path; std::filesystem::exists(full_image_path)) {
       // Validate PNG signature
       if (!check_valid_png(full_image_path)) {
         BOOST_LOG(warning) << "Invalid PNG file at path ["sv << full_image_path << ']';
@@ -851,7 +867,7 @@ namespace proc {
 
     if (app_image_path == "./assets/steam.png") {
       // handle old default steam image definition
-      return SUNSHINE_ASSETS_DIR "/steam.png";
+      return asset_file_path("steam.png");
     }
 
     // check if specified image exists

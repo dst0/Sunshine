@@ -28,8 +28,8 @@ class Sunshine < Formula
 
   # https://docs.brew.sh/Brew-Livecheck#githublatest-strategy-block
   livecheck do
-    # Only the upstream repository publishes GitHub releases; on a fork the github_latest lookup returns 404.
-    skip "No GitHub releases outside the upstream repository" unless IS_UPSTREAM_REPO
+    # Only the upstream repository publishes GitHub releases; on a fork in CI the github_latest lookup returns 404.
+    skip "No GitHub releases outside the upstream repository" if ENV.key?("GITHUB_REPOSITORY") && !ENV["GITHUB_REPOSITORY"].empty? && ENV["GITHUB_REPOSITORY"] != "SunshineStream/Sunshine"
     url :stable
     regex(/^v?(\d+\.\d+\.\d+)$/i)
     strategy :github_latest do |json, regex|
@@ -347,6 +347,7 @@ class Sunshine < Formula
       packaging/linux/flatpak/scripts/additional-install.sh
       scripts/linux_build.sh
       tests/scripts/test_additional_install.sh
+      tests/scripts/test_linux_build_rust.sh
     ]
     if OS.mac?
       boost_test_fixtures += %w[
@@ -505,6 +506,7 @@ class Sunshine < Formula
         assert_path_exists test_runtime/"tests/unit/test_video.cpp"
         if OS.linux?
           assert_path_exists test_runtime/"tests/scripts/test_additional_install.sh"
+          assert_path_exists test_runtime/"tests/scripts/test_linux_build_rust.sh"
           assert_path_exists test_runtime/"packaging/linux/flatpak/scripts/additional-install.sh"
           assert_path_exists test_runtime/"src_assets/linux/misc/60-sunshine.conf"
           assert_path_exists test_runtime/"src_assets/linux/misc/60-sunshine.rules"

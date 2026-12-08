@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <future>
 #include <limits>
@@ -39,10 +40,57 @@
 using namespace std::literals;
 
 namespace sds {
+  void invalidate_mic_sink_cache_for_test();
+
   namespace {
-    std::atomic_bool mic_available {false};  ///< Set by the microphone module.
+    std::atomic<int> mic_available_override {0};  ///< Tri-state override: -1 dynamic via mic::sink_available(), 0/1 forced.
     std::atomic_bool tile_refinement_enabled_atomic {false};  ///< Fast-path flag for active tile refinement capture tap.
     std::atomic_bool lossless_enabled_atomic {false};  ///< Fast-path flag for active SDLL v1 lossless video stream.
+
+    struct mic_sink_cache_t {
+      std::mutex mutex;
+      std::chrono::steady_clock::time_point last_probe {};
+      bool has_value = false;
+      bool cached_value = false;
+    };
+
+    /**
+     * @brief Access the process-wide 5-second TTL cache for `mic::sink_available()`.
+     *
+     * @return Cache state.
+     */
+    mic_sink_cache_t &mic_sink_cache() {
+      static mic_sink_cache_t cache;
+      return cache;
+    }
+
+    /**
+     * @brief Clear the cached microphone sink availability result.
+     */
+    void invalidate_mic_sink_cache() {
+      auto &cache = mic_sink_cache();
+      std::lock_guard lock {cache.mutex};
+      cache.has_value = false;
+      cache.last_probe = {};
+    }
+
+    /**
+     * @brief Return microphone sink availability, probing at most once every 5 seconds.
+     *
+     * @return Cached or freshly probed availability.
+     */
+    bool cached_mic_sink_available() {
+      static constexpr auto ttl = 5s;
+      auto &cache = mic_sink_cache();
+      std::lock_guard lock {cache.mutex};
+      const auto now = std::chrono::steady_clock::now();
+      if (!cache.has_value || (now - cache.last_probe) > ttl) {
+        cache.cached_value = mic::sink_available();
+        cache.last_probe = std::chrono::steady_clock::now();
+        cache.has_value = true;
+      }
+      return cache.cached_value;
+    }
 
     /**
      * @brief Mutex protecting the prepared clipboard backend.
@@ -702,8 +750,13 @@ namespace sds {
             return options_.file_transfer;
           case feature_e::file_clipboard:
             return file_clipboard_backend_ && options_.clipboard && options_.file_transfer;
-          case feature_e::mic:
-            return options_.mic_passthrough && mic_available.load();
+          case feature_e::mic: {
+            if (!options_.mic_passthrough) {
+              return false;
+            }
+            const int ov = mic_available_override.load(std::memory_order_acquire);
+            return ov >= 0 ? (ov != 0) : cached_mic_sink_available();
+          }
           case feature_e::tile_refinement:
             return options_.tile_refinement && tile_refiner_ != nullptr;
           case feature_e::lossless_video:
@@ -2158,9 +2211,37 @@ namespace sds {
                 respond(stale_file_clipboard());
                 return;
               }
+              bool still_live = false;
+              {
+                std::lock_guard lock {lazy_mutex_};
+                if (const auto it = lazy_offers_.find(offer_id_copy); it != lazy_offers_.end() && it->second == offer) {
+                  still_live = true;
+                }
+              }
+              bool cancelled_mid_publish = !still_live;
               {
                 std::lock_guard lock {offer->mutex};
-                offer->published_generation = *committed;
+                if (offer->failed) {
+                  cancelled_mid_publish = true;
+                }
+                if (!cancelled_mid_publish) {
+                  offer->published_generation = *committed;
+                } else {
+                  offer->failed = true;
+                  offer->reservation.reset();
+                }
+              }
+              if (cancelled_mid_publish) {
+                {
+                  std::lock_guard lock {lazy_mutex_};
+                  if (const auto it = lazy_offers_.find(offer_id_copy); it != lazy_offers_.end() && it->second == offer) {
+                    lazy_offers_.erase(it);
+                  }
+                }
+                file_clipboard_backend_->fail_lazy_offer(offer_id_copy);
+                file_clipboard_backend_->retire_file_clipboard(*committed);
+                respond(reply_t::failure(409, "conflict", "offer was cancelled"));
+                return;
               }
               respond(reply_t::success(200, nlohmann::json {{"offer_id", offer->offer_id}, {"generation", *committed}}));
             })) {
@@ -2373,6 +2454,7 @@ namespace sds {
 
               std::string native_offer;
               std::string staged_image_path;
+              std::optional<reply_t> failure_reply;
               {
                 std::lock_guard lock {offer->mutex};
                 if (!offer->from_client || offer->cert != cert) {
@@ -2384,38 +2466,47 @@ namespace sds {
                   return;
                 }
                 if (offer->failed || !offer->client_stage) {
-                  offer->failed = true;
-                  if (file_clipboard_backend_) {
-                    file_clipboard_backend_->fail_lazy_offer(offer_id);
-                  }
-                  respond(reply_t::failure(409, "conflict", "offer cannot be completed"));
-                  return;
-                }
-                std::vector<std::string> committed_names;
-                committed_names.reserve(offer->client_entry_order.size());
-                for (const auto &eid : offer->client_entry_order) {
-                  auto &entry = offer->client_entries.at(eid);
-                  std::optional<std::string> exp_sha;
-                  if (const auto hit = expected_hashes.find(eid); hit != expected_hashes.end()) {
-                    exp_sha = hit->second;
-                  }
-                  if (auto err = finalize_staged_entry(entry, *offer->client_stage, exp_sha)) {
-                    offer->failed = true;
-                    if (file_clipboard_backend_) {
-                      file_clipboard_backend_->fail_lazy_offer(offer_id);
-                    }
-                    respond(std::move(*err));
-                    return;
-                  }
-                  committed_names.push_back(entry.name);
-                }
-                offer->completed = true;
-                offer->reservation.reset();
-                if (offer->kind == "files") {
-                  native_offer = offer->client_stage->native_copy_offer(committed_names);
+                  failure_reply = reply_t::failure(409, "conflict", "offer cannot be completed");
                 } else {
-                  staged_image_path = (offer->client_stage->dir_path() / committed_names.front()).string();
+                  std::vector<std::string> committed_names;
+                  committed_names.reserve(offer->client_entry_order.size());
+                  for (const auto &eid : offer->client_entry_order) {
+                    auto &entry = offer->client_entries.at(eid);
+                    std::optional<std::string> exp_sha;
+                    if (const auto hit = expected_hashes.find(eid); hit != expected_hashes.end()) {
+                      exp_sha = hit->second;
+                    }
+                    if (auto err = finalize_staged_entry(entry, *offer->client_stage, exp_sha)) {
+                      failure_reply = std::move(*err);
+                      break;
+                    }
+                    committed_names.push_back(entry.name);
+                  }
+                  if (!failure_reply) {
+                    offer->completed = true;
+                    offer->reservation.reset();
+                    if (offer->kind == "files") {
+                      native_offer = offer->client_stage->native_copy_offer(committed_names);
+                    } else {
+                      staged_image_path = (offer->client_stage->dir_path() / committed_names.front()).string();
+                    }
+                  }
                 }
+                if (failure_reply) {
+                  offer->client_entries.clear();
+                  offer->client_stage.reset();
+                }
+              }
+              if (failure_reply) {
+                {
+                  std::lock_guard lock {lazy_mutex_};
+                  if (const auto it = lazy_offers_.find(offer_id); it != lazy_offers_.end() && it->second == offer) {
+                    lazy_offers_.erase(it);
+                  }
+                }
+                retire_offer_object(offer);
+                respond(std::move(*failure_reply));
+                return;
               }
 
               if (file_clipboard_backend_) {
@@ -3017,6 +3108,8 @@ namespace sds {
 
   int start(options_t options, dependencies_t deps) {
     stop();
+    mic_available_override.store(0, std::memory_order_release);
+    invalidate_mic_sink_cache();
     const bool observe = deps.observe_sessions;
     auto runtime = std::make_shared<runtime_t>(std::move(options), std::move(deps));
     {
@@ -3033,13 +3126,19 @@ namespace sds {
 
   int start() {
     auto options = options_from_config();
-    set_mic_available(options.mic_passthrough && mic::sink_available());
-    return start(std::move(options));
+    const int result = start(std::move(options));
+    if (result == 0) {
+      invalidate_mic_sink_cache();
+      mic_available_override.store(-1, std::memory_order_release);
+    }
+    return result;
   }
 
   void stop() {
     tile_refinement_enabled_atomic.store(false, std::memory_order_release);
     lossless_enabled_atomic.store(false, std::memory_order_release);
+    mic_available_override.store(0, std::memory_order_release);
+    invalidate_mic_sink_cache();
     std::shared_ptr<runtime_t> runtime;
     {
       std::lock_guard lock {runtime_mutex};
@@ -3096,7 +3195,14 @@ namespace sds {
   }
 
   void set_mic_available(bool available) {
-    mic_available = available;
+    mic_available_override.store(available ? 1 : 0, std::memory_order_release);
+  }
+
+  /**
+   * @brief Clear the cached microphone sink probe result so the next check re-probes (tests).
+   */
+  void invalidate_mic_sink_cache_for_test() {
+    invalidate_mic_sink_cache();
   }
 
   void on_tile_refinement_sessions_changed(std::string_view stopped_cert) {
