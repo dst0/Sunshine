@@ -137,4 +137,40 @@ namespace sds::lossless {
     int hybrid_max_cpu_tiles = -1
   );
 
+#ifdef __linux__
+  /**
+   * @brief Validated Vulkan subresource layout parameters for a single DMA-BUF plane.
+   */
+  struct dmabuf_plane_layout_t {
+    std::uint32_t offset {0};  ///< Byte offset of the plane within the DMA-BUF.
+    std::uint32_t row_pitch {0};  ///< Row stride in bytes of the plane.
+  };
+
+  /**
+   * @brief Outcome of validating a Linux DMA-BUF descriptor against driver plane count.
+   */
+  struct dmabuf_validation_result_t {
+    bool valid {false};  ///< True when the descriptor and plane FDs are valid for single-BO Vulkan import.
+    std::uint32_t plane_count {0};  ///< Validated plane count matching the driver's DRM modifier expectation.
+    std::array<dmabuf_plane_layout_t, 4> layouts {};  ///< Validated plane layouts for indices `0 .. plane_count - 1`.
+    std::string reason;  ///< Diagnostic failure reason when @ref valid is false.
+  };
+
+  /**
+   * @brief Validate a Linux DMA-BUF frame descriptor and plane FDs for non-disjoint Vulkan import.
+   *
+   * Verifies modifier validity, plane count (`1 <= expected_planes <= 4`, `frame.plane_count >= expected_planes`),
+   * primary plane dimensions/stride, valid file descriptors for all expected planes, and matching
+   * `st_dev`/`st_ino` across all planes via `fstat` so disjoint multi-BO buffers are rejected safely.
+   *
+   * @param frame Borrowed DMA-BUF frame descriptor to validate.
+   * @param expected_planes Plane count reported by the Vulkan driver for `(format, frame.modifier)`.
+   * @return Validation status, populated plane layouts, or a failure diagnostic.
+   */
+  dmabuf_validation_result_t validate_dmabuf_frame_planes(
+    const dmabuf_frame_t &frame,
+    int expected_planes
+  );
+#endif
+
 }  // namespace sds::lossless
