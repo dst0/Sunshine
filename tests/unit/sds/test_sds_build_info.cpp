@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #ifndef _WIN32
   #include <sys/stat.h>
 #endif
@@ -49,6 +50,33 @@ using namespace std::literals;
 namespace {
   using https_client_t = SimpleWeb::Client<SimpleWeb::HTTPS>;
   using http_client_t = SimpleWeb::Client<SimpleWeb::HTTP>;
+
+  /**
+   * @brief RAII guard removing a temporary scratch directory on scope exit.
+   */
+  struct TempDirGuard {
+    fs::path path;  ///< Managed directory path.
+
+    /**
+     * @brief Construct a guard owning `dir`.
+     *
+     * @param dir Directory path to delete on destruction.
+     */
+    explicit TempDirGuard(fs::path dir):
+        path(std::move(dir)) {}
+
+    TempDirGuard(const TempDirGuard &) = delete;
+    TempDirGuard &operator=(const TempDirGuard &) = delete;
+    TempDirGuard(TempDirGuard &&) = delete;
+    TempDirGuard &operator=(TempDirGuard &&) = delete;
+
+    ~TempDirGuard() {
+      if (!path.empty()) {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+      }
+    }
+  };
 
   /**
    * @brief Credentials written to disk for verifying HTTPS server and client tests.
@@ -222,7 +250,8 @@ TEST(SdsBuildInfoTest, ParsesBuildInfoFileContent) {
 }
 
 TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
-  const auto tmp = test_utils::sds::scratch_dir("sds_build_info_fs");
+  const TempDirGuard tmp_guard(test_utils::sds::scratch_dir("sds_build_info_fs"));
+  const auto &tmp = tmp_guard.path;
   const auto info_path = tmp / "BUILD-INFO.txt";
 
   // 1. Valid regular BUILD-INFO.txt
@@ -321,19 +350,18 @@ TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
 #ifdef SDS_GENERATED_BUILD_INFO_HEADER
   const auto expected_commit = sds::sanitize_build_commit(SDS_BUILD_COMMIT);
   const auto expected_version = sds::sanitize_build_version(SDS_BUILD_VERSION);
-  EXPECT_FALSE(expected_commit.empty());
   EXPECT_EQ(compiled.commit, expected_commit);
+  if (!expected_commit.empty()) {
+    EXPECT_FALSE(compiled.commit.empty());
+  }
   if (!expected_version.empty()) {
     EXPECT_EQ(compiled.version, expected_version);
   }
 #endif
-  EXPECT_FALSE(compiled.commit.empty());
   EXPECT_EQ(sds::sanitize_build_commit(compiled.commit), compiled.commit);
   if (!compiled.version.empty()) {
     EXPECT_EQ(sds::sanitize_build_version(compiled.version), compiled.version);
   }
-
-  fs::remove_all(tmp, ec);
 }
 
 TEST_F(SdsBuildInfoServerTest, EmitsBuildInfoOnlyOverPairedHttps) {

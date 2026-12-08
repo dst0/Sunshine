@@ -17,27 +17,37 @@ if(DEFINED ENV{TAG})
 endif()
 
 if(CMAKE_SCRIPT_MODE_FILE)
+    cmake_minimum_required(VERSION 3.24)
     if(NOT DEFINED PROJECT_VERSION)
         set(PROJECT_VERSION "0.0.0")
+    endif()
+    if(NOT DEFINED PROJECT_VERSION_MAJOR)
+        set(PROJECT_VERSION_MAJOR "0")
+    endif()
+    if(NOT DEFINED PROJECT_VERSION_MINOR)
+        set(PROJECT_VERSION_MINOR "0")
+    endif()
+    if(NOT DEFINED PROJECT_VERSION_PATCH)
+        set(PROJECT_VERSION_PATCH "0")
+    endif()
+    if(DEFINED SDS_SOURCE_DIR AND NOT "${SDS_SOURCE_DIR}" STREQUAL "")
+        set(CMAKE_SOURCE_DIR "${SDS_SOURCE_DIR}")
+    endif()
+    if(DEFINED SDS_BINARY_DIR AND NOT "${SDS_BINARY_DIR}" STREQUAL "")
+        set(CMAKE_BINARY_DIR "${SDS_BINARY_DIR}")
     endif()
 endif()
 
 # Check if env vars are defined before attempting to access them, variables will be defined even if blank
-set(_sds_ci_branch_set FALSE)
-if(DEFINED ENV{BRANCH} AND NOT "$ENV{BRANCH}" STREQUAL "")
-    set(_sds_ci_branch_set TRUE)
-endif()
-set(_sds_ci_version_set FALSE)
-if(DEFINED ENV{BUILD_VERSION} AND NOT "$ENV{BUILD_VERSION}" STREQUAL "")  # cmake-lint: disable=W0106
-    set(_sds_ci_version_set TRUE)
-endif()
-if(_sds_ci_branch_set AND _sds_ci_version_set)
-    # If BRANCH is defined and BUILD_VERSION is not empty, then we are building from CI
-    # If BRANCH is master we are building a push/release build
-    MESSAGE("Got from CI '$ENV{BRANCH}' branch and version '$ENV{BUILD_VERSION}'")
-    set(PROJECT_VERSION "$ENV{BUILD_VERSION}")
-    string(REGEX REPLACE "^v" "" PROJECT_VERSION "${PROJECT_VERSION}")  # remove the v prefix if it exists
-    set(CMAKE_PROJECT_VERSION "${PROJECT_VERSION}")  # cpack will use this to set the binary versions
+if((DEFINED ENV{BRANCH}) AND (DEFINED ENV{BUILD_VERSION}))  # cmake-lint: disable=W0106
+    if(NOT "$ENV{BUILD_VERSION}" STREQUAL "")  # cmake-lint: disable=W0106
+        # If BRANCH is defined and BUILD_VERSION is not empty, then we are building from CI
+        # If BRANCH is master we are building a push/release build
+        MESSAGE("Got from CI '$ENV{BRANCH}' branch and version '$ENV{BUILD_VERSION}'")
+        set(PROJECT_VERSION "$ENV{BUILD_VERSION}")
+        string(REGEX REPLACE "^v" "" PROJECT_VERSION "${PROJECT_VERSION}")  # remove the v prefix if it exists
+        set(CMAKE_PROJECT_VERSION "${PROJECT_VERSION}")  # cpack will use this to set the binary versions
+    endif()
 else()
     # Generate Sunshine Version based of the git tag
     # https://github.com/nocnokneo/cmake-git-versioning-example/blob/master/LICENSE
@@ -184,3 +194,15 @@ endif()
 set(SDS_PROJECT_VERSION "${PROJECT_VERSION}")
 set(SDS_GITHUB_COMMIT "${GITHUB_COMMIT}")
 include("${CMAKE_CURRENT_LIST_DIR}/generate_sds_build_info.cmake")
+if(NOT DEFINED SDS_CONFIGURED_COMMIT)
+    set(SDS_CONFIGURED_COMMIT "")
+endif()
+if(DEFINED ENV{SDS_BUILD_COMMIT} AND NOT "$ENV{SDS_BUILD_COMMIT}" STREQUAL "")
+    _sds_validate_commit(SDS_CONFIGURED_COMMIT "$ENV{SDS_BUILD_COMMIT}")
+endif()
+if(NOT DEFINED SDS_CONFIGURED_VERSION)
+    set(SDS_CONFIGURED_VERSION "")
+endif()
+if(DEFINED ENV{SDS_BUILD_VERSION} AND NOT "$ENV{SDS_BUILD_VERSION}" STREQUAL "")  # cmake-lint: disable=W0106
+    _sds_validate_version(SDS_CONFIGURED_VERSION "$ENV{SDS_BUILD_VERSION}")
+endif()

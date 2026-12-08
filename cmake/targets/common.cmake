@@ -2,9 +2,12 @@
 # this file will also load platform specific macros
 
 add_custom_target(sds_build_info_header ALL
+        BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/sds_build_info.h"
         COMMAND "${CMAKE_COMMAND}"
                 "-DSDS_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
                 "-DSDS_BINARY_DIR=${CMAKE_BINARY_DIR}"
+                "-DSDS_CONFIGURED_COMMIT=${SDS_CONFIGURED_COMMIT}"
+                "-DSDS_CONFIGURED_VERSION=${SDS_CONFIGURED_VERSION}"
                 "-DSDS_PROJECT_VERSION=${PROJECT_VERSION}"
                 "-DSDS_GITHUB_COMMIT=${GITHUB_COMMIT}"
                 "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
