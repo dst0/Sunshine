@@ -135,8 +135,6 @@
     "file_upload_idle_timeout_desc": "Seconds after which an unfinished upload without progress is discarded together with its partial file.",
     "file_uploads_max_concurrent": "Concurrent Uploads per Client",
     "file_uploads_max_concurrent_desc": "Number of unfinished uploads a client may have open at the same time.",
-    "mic_passthrough": "Microphone Passthrough",
-    "mic_passthrough_desc": "Allow paired clients with the microphone permission to send microphone audio during a stream.",
     "sds_default_permissions": "Default Permissions for New Clients",
     "sds_default_permissions_desc": "Permissions granted automatically to newly paired clients. By default a new client gets none and the permissions are granted per client on the Troubleshooting page.",
     "sds_permission_clipboard_read": "Read the host clipboard",

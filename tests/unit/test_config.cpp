@@ -508,3 +508,46 @@ TEST_F(ConfigPersistenceTest, EnforcesUnprivilegedBasePortRange) {
     EXPECT_EQ(config::sunshine.port, static_cast<std::uint16_t>(accepted)) << accepted;
   }
 }
+
+TEST(ConfigAssetsDirTest, ResolvesValidDirectoryAndStripsTrailingSlashes) {
+  const auto temp_dir = std::filesystem::temp_directory_path() / "sunshine_assets_dir_test";  // NOSONAR(cpp:S5443): safe for tests
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(temp_dir, ec));
+  const auto cleanup = util::fail_guard([&]() {
+    std::filesystem::remove_all(temp_dir, ec);
+  });
+
+  const std::string expected = temp_dir.string();
+  EXPECT_EQ(config::resolve_assets_dir(expected.c_str()), expected);
+  const std::string with_slashes = expected + "///";
+  EXPECT_EQ(config::resolve_assets_dir(with_slashes.c_str()), expected);
+#ifndef _WIN32
+  EXPECT_EQ(config::resolve_assets_dir("/"), "/");
+  EXPECT_EQ(config::resolve_assets_dir("///"), "/");
+#endif
+  const std::string web = config::web_dir();
+  EXPECT_FALSE(web.starts_with("//"));
+  EXPECT_TRUE(web.ends_with("/web/"));
+}
+
+TEST(ConfigAssetsDirTest, FallsBackOnInvalidOrMissingOverride) {
+  const auto temp_root = std::filesystem::temp_directory_path() / "sunshine_assets_dir_invalid_test";  // NOSONAR(cpp:S5443): safe for tests
+  std::error_code ec;
+  std::filesystem::remove_all(temp_root, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(temp_root / "nested", ec));
+  const auto regular_file = temp_root / "regular.txt";
+  ASSERT_EQ(file_handler::write_file(regular_file.string().c_str(), "x"), 0);
+  const auto cleanup = util::fail_guard([&]() {
+    std::filesystem::remove_all(temp_root, ec);
+  });
+
+  EXPECT_EQ(config::resolve_assets_dir(nullptr), SUNSHINE_ASSETS_DIR);
+  EXPECT_EQ(config::resolve_assets_dir(""), SUNSHINE_ASSETS_DIR);
+  EXPECT_EQ(config::resolve_assets_dir("relative/assets"), SUNSHINE_ASSETS_DIR);
+  const std::string traversal = (temp_root / "nested" / "..").string();
+  EXPECT_EQ(config::resolve_assets_dir(traversal.c_str()), SUNSHINE_ASSETS_DIR);
+  const std::string missing = (temp_root / "does_not_exist").string();
+  EXPECT_EQ(config::resolve_assets_dir(missing.c_str()), SUNSHINE_ASSETS_DIR);
+  EXPECT_EQ(config::resolve_assets_dir(regular_file.string().c_str()), SUNSHINE_ASSETS_DIR);
+}

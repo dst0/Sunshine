@@ -32,6 +32,10 @@
 namespace fs = std::filesystem;
 namespace pt = boost::property_tree;
 
+namespace sds {
+  void invalidate_mic_sink_cache_for_test();
+}
+
 namespace {
   /**
    * @brief Isolated paired-client state.
@@ -369,7 +373,38 @@ TEST_F(SdsNvhttpPermissionsTest, ZeroArgStartProbesMicSinkAvailability) {
   sink_ok = true;
   EXPECT_TRUE(sds::mic::sink_available());
   ASSERT_EQ(sds::start(), 0);
+  const int calls_at_start = available_calls.load();
   EXPECT_EQ(sds::server_features(), "mic");
+  EXPECT_EQ(available_calls.load(), calls_at_start + 1);
+
+  // Repeated queries within the 5-second TTL reuse the cached probe without calling sink_available().
+  sink_ok = false;
+  EXPECT_EQ(sds::server_features(), "mic");
+  EXPECT_EQ(available_calls.load(), calls_at_start + 1);
+
+  // Once the cache is invalidated (or expires after 5s), availability changes are reflected dynamically.
+  sds::invalidate_mic_sink_cache_for_test();
+  EXPECT_EQ(sds::server_features().find("mic"), std::string::npos);
+  EXPECT_EQ(available_calls.load(), calls_at_start + 2);
+  sink_ok = true;
+  sds::invalidate_mic_sink_cache_for_test();
+  EXPECT_EQ(sds::server_features(), "mic");
+  EXPECT_EQ(available_calls.load(), calls_at_start + 3);
+  sds::stop();
+
+  // Stopping and starting with explicit options resets the dynamic (-1) mode so it does not leak.
+  sds::options_t explicit_options;
+  explicit_options.clipboard = false;
+  explicit_options.file_transfer = false;
+  explicit_options.mic_passthrough = true;
+  explicit_options.files.inbox = base / "inbox";
+  explicit_options.files.outbox = base / "outbox";
+  sds::dependencies_t explicit_deps;
+  explicit_deps.observe_sessions = false;
+  const int calls_before_explicit = available_calls.load();
+  ASSERT_EQ(sds::start(explicit_options, explicit_deps), 0);
+  EXPECT_EQ(sds::server_features().find("mic"), std::string::npos);
+  EXPECT_EQ(available_calls.load(), calls_before_explicit);
   sds::stop();
 
   // Enabled but sink unavailable -> "mic" absent.

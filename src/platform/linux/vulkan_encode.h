@@ -5,6 +5,7 @@
 #pragma once
 
 #include "src/platform/common.h"
+#include "vulkan_device_select.h"
 
 #include <cstdint>
 #include <map>
@@ -20,9 +21,12 @@ namespace vk {
    * This queries the Vulkan driver for modifiers it can import via VK_EXT_image_drm_format_modifier.
    * The returned map is keyed by DRM fourcc format code (e.g. DRM_FORMAT_ARGB8888).
    *
+   * @param filter Optional filter restricting plane count and DRM formats.
    * @return Map of DRM format to supported modifiers, or empty map if query fails.
    */
-  std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers();
+  std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers(
+    const platf::vk_select::capture_modifier_filter_t &filter = {}
+  );
 
   /**
    * @brief Initialize Vulkan hardware device for FFmpeg encoding.

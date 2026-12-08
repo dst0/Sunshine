@@ -22,6 +22,7 @@ apt-get update -y
 apt-get install -y --no-install-recommends \
   build-essential \
   ca-certificates \
+  cargo \
   cmake=3.31.* \
   doxygen \
   g++=4:14.2.* \
@@ -30,7 +31,6 @@ apt-get install -y --no-install-recommends \
   git \
   graphviz \
   libcap-dev \
-  libcurl4-openssl-dev \
   libdrm-dev \
   libevdev-dev \
   libgbm-dev \
@@ -51,6 +51,7 @@ apt-get install -y --no-install-recommends \
   npm \
   qt6-base-dev \
   qt6-svg-dev \
+  rustc \
   udev \
   wget \
   x11-xserver-utils \

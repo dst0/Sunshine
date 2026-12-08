@@ -35,6 +35,7 @@ namespace test_utils::sds {
     std::vector<std::uint64_t> retired_generations;  ///< Generations passed to retire_file_clipboard().
     std::vector<std::string> published_offers;  ///< Offers passed to publish_file_clipboard().
     std::function<void()> on_publish;  ///< Optional hook invoked after publish_file_clipboard() commits.
+    std::function<void()> on_lazy_publish;  ///< Optional hook invoked after publish_lazy_offer() commits.
     std::map<std::string, ::sds::clipboard::backend_t::lazy_pull_callback_t, std::less<>> lazy_pull_hooks;
     std::vector<std::pair<std::string, std::string>> lazy_published;
     std::vector<std::pair<std::string, std::string>> lazy_completed;
@@ -196,14 +197,23 @@ namespace test_utils::sds {
       std::string kind,
       lazy_pull_callback_t on_pull
     ) override {
-      const std::lock_guard lock {state_->mutex};
-      if (!state_->started || !state_->native_file_clipboard || state_->generation != expected) {
-        return std::nullopt;
+      std::function<void()> hook;
+      std::optional<std::uint64_t> committed;
+      {
+        const std::lock_guard lock {state_->mutex};
+        if (!state_->started || !state_->native_file_clipboard || state_->generation != expected) {
+          return std::nullopt;
+        }
+        ++state_->generation;
+        state_->lazy_published.emplace_back(offer_id, std::move(kind));
+        state_->lazy_pull_hooks.insert_or_assign(std::move(offer_id), std::move(on_pull));
+        committed = state_->generation;
+        hook = state_->on_lazy_publish;
       }
-      ++state_->generation;
-      state_->lazy_published.emplace_back(offer_id, std::move(kind));
-      state_->lazy_pull_hooks.insert_or_assign(std::move(offer_id), std::move(on_pull));
-      return state_->generation;
+      if (hook) {
+        hook();
+      }
+      return committed;
     }
 
     void complete_lazy_offer(

@@ -511,4 +511,29 @@ namespace config {
    * @return `true` when the resolution was capped.
    */
   bool cap_stream_resolution(int &width, int &height);
+
+  /**
+   * @brief Resolve the runtime assets directory from an optional `SUNSHINE_ASSETS_DIR` value.
+   *
+   * Accepts only an existing absolute directory without `..` traversal components, stripping
+   * trailing slashes. Invalid or missing values fall back to compile-time `SUNSHINE_ASSETS_DIR`.
+   *
+   * @param env_value Raw `SUNSHINE_ASSETS_DIR` environment variable value, or `nullptr`.
+   * @return Validated assets directory path.
+   */
+  std::string resolve_assets_dir(const char *env_value);
+
+  /**
+   * @brief Return the cached runtime assets directory path.
+   *
+   * @return Resolved assets directory path.
+   */
+  const std::string &assets_dir();
+
+  /**
+   * @brief Return the runtime Web UI assets directory path (`assets_dir() + "/web/"`).
+   *
+   * @return Web UI directory path ending with `'/'`.
+   */
+  std::string web_dir();
 }  // namespace config

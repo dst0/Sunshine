@@ -26,11 +26,17 @@
 
 /**
  * @def DEFAULT_APP_IMAGE_PATH
- * @brief Macro for DEFAULT APP IMAGE PATH.
+ * @brief Runtime path to the default application cover image.
  */
-#define DEFAULT_APP_IMAGE_PATH SUNSHINE_ASSETS_DIR "/box.png"
+#define DEFAULT_APP_IMAGE_PATH proc::default_app_image_path()
 
 namespace proc {
+  /**
+   * @brief Return the default cover image path inside the resolved assets directory.
+   *
+   * @return Path to `box.png`.
+   */
+  const std::string &default_app_image_path();
   /**
    * @brief Boost.Process pipe stream used for child-process I/O.
    */

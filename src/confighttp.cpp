@@ -1029,7 +1029,7 @@ namespace confighttp {
 
     print_req(request);
 
-    const std::string content = file_handler::read_file(WEB_DIR "index.html");
+    const std::string content = file_handler::read_file((config::web_dir() + "index.html").c_str());
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "text/html; charset=utf-8");
 
@@ -1064,7 +1064,7 @@ namespace confighttp {
   void getFaviconImage(const resp_https_t &response, const req_https_t &request) {
     print_req(request);
 
-    std::ifstream in(WEB_DIR "images/sunshine.ico", std::ios::binary);
+    std::ifstream in(config::web_dir() + "images/sunshine.ico", std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/x-icon");
     headers.emplace("X-Frame-Options", "DENY");
@@ -1082,7 +1082,7 @@ namespace confighttp {
   void getSunshineLogoImage(const resp_https_t &response, const req_https_t &request) {
     print_req(request);
 
-    std::ifstream in(WEB_DIR "images/logo-sunshine-45.png", std::ios::binary);
+    std::ifstream in(config::web_dir() + "images/logo-sunshine-45.png", std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
     headers.emplace("X-Frame-Options", "DENY");
@@ -1108,7 +1108,7 @@ namespace confighttp {
    */
   void getAsset(const resp_https_t &response, const req_https_t &request) {
     print_req(request);
-    fs::path webDirPath(WEB_DIR);
+    fs::path webDirPath(config::web_dir());
     fs::path nodeModulesPath(webDirPath / "assets");
 
     // .relative_path is needed to shed any leading slash that might exist in the request path

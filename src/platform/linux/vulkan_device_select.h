@@ -54,6 +54,43 @@ namespace platf::vk_select {
     const std::optional<drm_device_id_t> &target
   );
 
+  /**
+   * @brief Filter options applied when querying DRM format modifiers for capture.
+   */
+  struct capture_modifier_filter_t {
+    bool require_single_plane {false};  ///< Restrict modifiers to single-plane formats (plane_count == 1).
+    bool bgra_xrgb_only {false};  ///< Restrict DRM fourcc formats to ARGB8888 and XRGB8888.
+  };
+
+  /**
+   * @brief Candidate DRM format modifier paired with its plane count.
+   */
+  struct modifier_plane_info_t {
+    std::uint64_t modifier {0};  ///< DRM format modifier value.
+    std::uint32_t plane_count {0};  ///< Vulkan-reported DRM modifier plane count.
+  };
+
+  /**
+   * @brief Check whether a DRM fourcc format is allowed under @p filter.
+   *
+   * @param drm_format DRM fourcc format code.
+   * @param filter Capture modifier filter criteria.
+   * @return True if @p drm_format should be queried/advertised.
+   */
+  bool capture_format_allowed(std::uint32_t drm_format, const capture_modifier_filter_t &filter);
+
+  /**
+   * @brief Filter candidate modifiers according to @p filter.
+   *
+   * @param candidates Modifiers with plane counts reported by Vulkan.
+   * @param filter Capture modifier filter criteria.
+   * @return Filtered modifier list preserving input order.
+   */
+  std::vector<std::uint64_t> filter_capture_modifiers(
+    const std::vector<modifier_plane_info_t> &candidates,
+    const capture_modifier_filter_t &filter
+  );
+
 #ifdef SUNSHINE_BUILD_VULKAN
   /**
    * @brief Resolved DRM render node target metadata.
@@ -108,22 +145,26 @@ namespace platf::vk_select {
    * @param phys_dev Vulkan physical device handle.
    * @param vk_fmt Vulkan format to query.
    * @param required_features Required VkFormatFeatureFlags on the modifier tiling features.
+   * @param filter Optional filter restricting plane counts or formats.
    * @return Supported DRM format modifiers (may be empty).
    */
   std::vector<std::uint64_t> query_format_modifiers(
     VkPhysicalDevice phys_dev,
     VkFormat vk_fmt,
-    VkFormatFeatureFlags required_features
+    VkFormatFeatureFlags required_features,
+    const capture_modifier_filter_t &filter = {}
   );
 
   /**
    * @brief Query DRM format modifiers for common 8-bit capture formats on the resolved render device.
    *
    * @param required_features Required VkFormatFeatureFlags (e.g. SAMPLED_IMAGE or TRANSFER_SRC).
+   * @param filter Optional filter restricting plane counts or formats.
    * @return Map from DRM fourcc format code to supported modifiers.
    */
   std::map<std::uint32_t, std::vector<std::uint64_t>> get_supported_capture_modifiers(
-    VkFormatFeatureFlags required_features
+    VkFormatFeatureFlags required_features,
+    const capture_modifier_filter_t &filter = {}
   );
 #endif
 

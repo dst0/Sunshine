@@ -8,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -1681,6 +1682,52 @@ namespace config {
     return true;
   }
 
+  std::string resolve_assets_dir(const char *env_value) {
+    if (env_value == nullptr || *env_value == '\0') {
+      return SUNSHINE_ASSETS_DIR;
+    }
+
+    const std::string_view raw {env_value};
+    const fs::path path {raw};
+    if (!path.is_absolute()) {
+      BOOST_LOG(warning) << "Ignoring SUNSHINE_ASSETS_DIR ["sv << raw << "]: path must be absolute"sv;
+      return SUNSHINE_ASSETS_DIR;
+    }
+
+    for (const auto &part : path) {
+      if (part == "..") {
+        BOOST_LOG(warning) << "Ignoring SUNSHINE_ASSETS_DIR ["sv << raw << "]: '..' path components are not allowed"sv;
+        return SUNSHINE_ASSETS_DIR;
+      }
+    }
+
+    std::string cleaned {raw};
+    while (cleaned.size() > 1 && (cleaned.back() == '/' || cleaned.back() == '\\')) {
+      const fs::path candidate {cleaned};
+      if (candidate == candidate.root_path() && cleaned.size() <= candidate.root_path().string().size()) {
+        break;
+      }
+      cleaned.pop_back();
+    }
+
+    std::error_code ec;
+    if (!fs::is_directory(fs::path {cleaned}, ec) || ec) {
+      BOOST_LOG(warning) << "Ignoring SUNSHINE_ASSETS_DIR ["sv << raw << "]: not an existing directory"sv;
+      return SUNSHINE_ASSETS_DIR;
+    }
+    return cleaned;
+  }
+
+  const std::string &assets_dir() {
+    static const std::string dir = resolve_assets_dir(std::getenv("SUNSHINE_ASSETS_DIR"));
+    return dir;
+  }
+
+  std::string web_dir() {
+    const auto &base = assets_dir();
+    return base == "/" ? std::string {"/web/"} : base + "/web/";
+  }
+
   std::optional<std::uint64_t> parse_byte_size(std::string_view text) {
     const auto trim = [](std::string_view value) {
       const auto first = value.find_first_not_of(" \t\"");
@@ -2074,7 +2121,7 @@ namespace config {
 #ifndef __ANDROID__
     // TODO: Android can possibly support this
     if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
+      fs::copy_file(fs::path(assets_dir()) / "apps.json", stream.file_apps);
       fs::permissions(
         stream.file_apps,
         fs::perms::owner_read | fs::perms::owner_write,

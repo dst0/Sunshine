@@ -671,7 +671,7 @@ TEST_F(ProcessPNGTest, ValidateAppImagePath_ValidPNG) {
 TEST_F(ProcessPNGTest, ValidateAppImagePath_OldSteamDefault) {
   // Test the special case for old steam image path
   const std::string result = proc::validate_app_image_path("./assets/steam.png");
-  EXPECT_EQ(result, SUNSHINE_ASSETS_DIR "/steam.png");
+  EXPECT_EQ(result, config::assets_dir() + "/steam.png");
 }
 
 /**

@@ -1779,6 +1779,57 @@ TEST_F(SdsLazyOfferModuleTest, OnlyThePublisherCanCancelAClipboardOffer) {
   EXPECT_EQ(call(clipboard_offer_entry_start, std::move(gone)).status, 404);
 }
 
+TEST_F(SdsLazyOfferModuleTest, FailedCompleteReleasesStagingBudgetAndRetiresOffer) {
+  using enum sds::op_e;
+  publish_and_start("offer_fail_complete", options.files.file_max);
+
+  // Confirm the full staging budget is held before complete.
+  EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("blocked.bin", 1))).status, 507);
+
+  // Attempting to complete before uploading any bytes fails finalize_staged_entry() with 422.
+  auto complete_req = req(CERT_A);
+  complete_req.id = "offer_fail_complete";
+  EXPECT_EQ(call(clipboard_offer_complete, std::move(complete_req)).status, 422);
+
+  // Budget, lazy_offers_ map entry, and published clipboard generation must all be cleaned up.
+  EXPECT_EQ(call(drop_create, req(CERT_A, {}, drop_body("after_fail.bin", 1))).status, 201);
+  auto probe = req(CERT_A);
+  probe.id = "offer_fail_complete";
+  probe.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(probe)).status, 404);
+
+  const std::lock_guard lock {clipboard->mutex};
+  EXPECT_FALSE(clipboard->retired_generations.empty());
+}
+
+TEST_F(SdsLazyOfferModuleTest, ConcurrentCancelDuringPublishRetiresCommittedGeneration) {
+  using enum sds::op_e;
+  {
+    const std::lock_guard lock {clipboard->mutex};
+    clipboard->on_lazy_publish = [this]() {
+      auto cancel_req = req(CERT_A);
+      cancel_req.id = "offer_race";
+      EXPECT_EQ(call(clipboard_offer_cancel, std::move(cancel_req)).status, 200);
+    };
+  }
+
+  auto put_req = req(CERT_A);
+  put_req.body = R"({"offer_id":"offer_race","kind":"files","entries":[{"id":"e0","name":"race.bin","size":10}]})";
+  const auto put_reply = call(clipboard_offer_put, std::move(put_req));
+  EXPECT_EQ(put_reply.status, 409);
+
+  {
+    const std::lock_guard lock {clipboard->mutex};
+    clipboard->on_lazy_publish = nullptr;
+    EXPECT_FALSE(clipboard->retired_generations.empty());
+  }
+
+  auto probe = req(CERT_A);
+  probe.id = "offer_race";
+  probe.sub_id = "e0";
+  EXPECT_EQ(call(clipboard_offer_entry_start, std::move(probe)).status, 404);
+}
+
 TEST_F(SdsModuleTest, QueuedMetricsRequestsAreCheckedAgainAndShareThePendingWorkBudget) {
   // The metrics rate limit has its own tests; keep it out of the way here.
   sds::stop();

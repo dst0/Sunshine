@@ -382,6 +382,7 @@ namespace platf::wayland_mode {
       return true;
     }
 
+    const wl_fixed_t scale = head->scale > 0 ? head->scale : wl_fixed_from_int(1);
     std::optional<saved_mode_t> pending_save;
     if (revert && !saved_mode) {
       pending_save = saved_mode_t {
@@ -392,11 +393,11 @@ namespace platf::wayland_mode {
         .x = head->x,
         .y = head->y,
         .transform = head->transform,
-        .scale = head->scale > 0 ? head->scale : wl_fixed_from_int(1),
+        .scale = scale,
       };
     }
 
-    if (!apply_mode(ctx, *head, width, height, target_mhz, head->x, head->y, head->transform, head->scale)) {
+    if (!apply_mode(ctx, *head, width, height, target_mhz, head->x, head->y, head->transform, scale)) {
       BOOST_LOG(warning) << "Wayland wlr-output-management refused mode " << width << 'x' << height << '@' << fps;
       return false;
     }
@@ -413,19 +414,23 @@ namespace platf::wayland_mode {
       return;
     }
     const auto target = *saved_mode;
-    saved_mode.reset();
 
     wl_ctx_t ctx;
     if (!connect_output_manager(ctx)) {
+      BOOST_LOG(warning) << "Failed to revert Wayland output [" << target.head_name << "]: wlr-output-management unavailable";
       return;
     }
     auto *head = pick_head(ctx.state, target.head_name);
     if (!head) {
+      BOOST_LOG(warning) << "Failed to revert Wayland output [" << target.head_name << "]: output not found";
       return;
     }
-    if (apply_mode(ctx, *head, target.width, target.height, target.refresh_mhz, target.x, target.y, target.transform, target.scale)) {
-      BOOST_LOG(info) << "Reverted Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
+    if (!apply_mode(ctx, *head, target.width, target.height, target.refresh_mhz, target.x, target.y, target.transform, target.scale)) {
+      BOOST_LOG(warning) << "Failed to revert Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
+      return;
     }
+    saved_mode.reset();
+    BOOST_LOG(info) << "Reverted Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
   }
 
   bool has_saved_mode() {

@@ -215,6 +215,7 @@ set(INTEGRATION_TEST_FILES
     "src_assets/linux/misc/60-sunshine.conf"
     "src_assets/linux/misc/60-sunshine.rules"
     "tests/scripts/test_additional_install.sh"
+    "tests/scripts/test_linux_build_rust.sh"
 )
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/packaging/linux/copr/Sunshine.spec")

@@ -77,4 +77,41 @@ TEST(LosslessVulkanSelectTest, ExcludesCpuDevicesEvenWhenEligibleOrMatching) {
   EXPECT_FALSE(select_vulkan_device_index(cpu_only, drm_device_id_t {226, 128}).has_value());
 }
 
+TEST(LosslessVulkanSelectTest, FiltersSinglePlaneAndBgraXrgbForLosslessZeroCopy) {
+  using platf::vk_select::capture_format_allowed;
+  using platf::vk_select::capture_modifier_filter_t;
+  using platf::vk_select::filter_capture_modifiers;
+  using platf::vk_select::modifier_plane_info_t;
+
+  constexpr std::uint32_t kArgb8888 = 0x34325241u;
+  constexpr std::uint32_t kXrgb8888 = 0x34325258u;
+  constexpr std::uint32_t kAbgr8888 = 0x34324241u;
+  constexpr std::uint32_t kXbgr8888 = 0x34324258u;
+
+  const std::vector<modifier_plane_info_t> candidates {
+    {0ULL, 1u},
+    {0x0100000000000006ULL, 2u},
+    {0x0200000000000001ULL, 1u},
+    {0x0300000000000002ULL, 0u},
+  };
+
+  const capture_modifier_filter_t default_filter {};
+  EXPECT_TRUE(capture_format_allowed(kArgb8888, default_filter));
+  EXPECT_TRUE(capture_format_allowed(kAbgr8888, default_filter));
+  EXPECT_EQ(
+    filter_capture_modifiers(candidates, default_filter),
+    (std::vector<std::uint64_t> {0ULL, 0x0100000000000006ULL, 0x0200000000000001ULL, 0x0300000000000002ULL})
+  );
+
+  const capture_modifier_filter_t lossless_filter {true, true};
+  EXPECT_TRUE(capture_format_allowed(kArgb8888, lossless_filter));
+  EXPECT_TRUE(capture_format_allowed(kXrgb8888, lossless_filter));
+  EXPECT_FALSE(capture_format_allowed(kAbgr8888, lossless_filter));
+  EXPECT_FALSE(capture_format_allowed(kXbgr8888, lossless_filter));
+  EXPECT_EQ(
+    filter_capture_modifiers(candidates, lossless_filter),
+    (std::vector<std::uint64_t> {0ULL, 0x0200000000000001ULL})
+  );
+}
+
 #endif

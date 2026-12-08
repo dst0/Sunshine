@@ -230,6 +230,12 @@ INSTANTIATE_TEST_SUITE_P(
       true,
       "Rust setup honors disabled dependency installation"
     },
+    ExternalCommandTestData {
+      "bash tests/scripts/test_linux_build_rust.sh shadows-system-rust",
+      "linux",
+      true,
+      "Rust setup moves cargo bin ahead of older system rustc"
+    },
     // Cross-platform tests with xfail on Windows CI
     ExternalCommandTestData {
       SIMPLE_COMMAND,

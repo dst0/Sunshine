@@ -629,9 +629,16 @@ function ensure_rust_toolchain() {
   local rust_toolchain="${SDS_RUST_TOOLCHAIN:-${SDS_RUST_TOOLCHAIN_DEFAULT}}"
 
   refresh_rust_env() {
+    local rust_bin cleaned
     for rust_bin in /cargo/bin "$HOME/.cargo/bin"; do
-      if [[ -d "$rust_bin" && ":$PATH:" != *":$rust_bin:"* ]]; then
-        export PATH="$rust_bin:$PATH"
+      if [[ -d "$rust_bin" ]]; then
+        cleaned=":${PATH}:"
+        while [[ "$cleaned" == *":${rust_bin}:"* ]]; do
+          cleaned="${cleaned//":${rust_bin}:"/:}"
+        done
+        cleaned="${cleaned#:}"
+        cleaned="${cleaned%:}"
+        export PATH="${rust_bin}${cleaned:+:${cleaned}}"
       fi
     done
   }

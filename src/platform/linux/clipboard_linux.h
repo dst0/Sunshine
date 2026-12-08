@@ -8,8 +8,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -106,6 +112,85 @@ namespace sds::clipboard {
 
 #ifdef SUNSHINE_BUILD_WAYLAND
   namespace wl {
+    /**
+     * @brief Lazy-pull state shared between an advertised Wayland offer and its completion callback.
+     */
+    struct lazy_state_t {
+      std::string offer_id;
+      std::string kind;
+      bool ready = false;
+      bool pull_requested = false;
+      backend_t::lazy_pull_callback_t on_pull;
+      std::function<bool()> allowed;
+    };
+
+    /**
+     * @brief Selection payload owned by the Wayland backend.
+     */
+    struct owned_t {
+      item_t item;
+      std::string uri_list;
+      int image_fd = -1;
+      std::size_t image_size = 0;
+      std::shared_ptr<lazy_state_t> lazy;
+      std::string marker_mime;
+
+      ~owned_t();
+    };
+
+    /**
+     * @brief Tracks in-flight own selection markers and null-selection clears to ignore async compositor echoes.
+     */
+    struct own_selection_tracker_t {
+      static constexpr std::size_t max_pending_markers = 32;  ///< Maximum pending markers retained before oldest eviction.
+
+      std::deque<std::pair<std::string, std::shared_ptr<owned_t>>> pending_own_markers;  ///< Marker MIMEs and payloads awaiting compositor selection echo.
+      std::uint64_t pending_null_clears = 0;  ///< Outstanding set_selection(nullptr) clears awaiting selection(nullptr).
+
+      /**
+       * @brief Record an outgoing `set_selection(nullptr)` clear.
+       */
+      void record_null_clear();
+
+      /**
+       * @brief Record an outgoing `set_selection(nullptr)` clear only when a selection exists.
+       *
+       * @param has_selection True when the backend owns or observes a selection on the seat.
+       * @return True if a clear was recorded and should be sent to the compositor.
+       */
+      bool record_null_clear_if_needed(bool has_selection);
+
+      /**
+       * @brief Record an outgoing source marker MIME and its owned payload, evicting the oldest if at capacity.
+       *
+       * @param marker_mime Unique marker MIME offered on the data source.
+       * @param owned Payload associated with the outgoing data source.
+       */
+      void record_own_write(std::string marker_mime, std::shared_ptr<owned_t> owned = {});
+
+      /**
+       * @brief Consume a null selection event if it corresponds to an outstanding own clear.
+       *
+       * @return True when the null selection was an expected echo of our own clear.
+       */
+      bool consume_null_selection();
+
+      /**
+       * @brief Check whether an incoming offer's MIMEs match an active or pending own marker.
+       *
+       * If a pending marker matches, all pending markers up through that match are erased while
+       * preserving newer pending markers.
+       *
+       * @param mimes MIME types advertised on the incoming offer.
+       * @param active_marker Marker MIME of the currently owned selection, if any.
+       * @return Matched owned payload (or nullptr when matched only via `active_marker`), or `std::nullopt` for external offers.
+       */
+      std::optional<std::shared_ptr<owned_t>> consume_own_offer(
+        const std::vector<std::string> &mimes,
+        std::string_view active_marker = {}
+      );
+    };
+
     /**
      * @brief Create the Wayland wlr-data-control clipboard backend (own connection to WAYLAND_DISPLAY).
      *

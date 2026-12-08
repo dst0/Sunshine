@@ -321,6 +321,60 @@ TEST_F(SystemTrayTest, UpdatesAreIgnoredBeforeInitialization) {
   EXPECT_EQ(system_tray::end_tray(), 0);
 }
 
+  #if defined(_WIN32) || defined(__APPLE__)
+TEST_F(SystemTrayTest, VirtualHidNotificationsInitializeIconPathsWhenTrayIconIsUnset) {
+  // SetUp() resets tray.icon and tray.allIconPaths to nullptr without populating icon paths.
+  lvh::LicenseStatus license;
+  license.service_available = true;
+  license.state = lvh::LicenseState::unlicensed;
+  system_tray::update_tray_virtualhid_license(license, true);
+
+  {
+    const auto &tray_data = system_tray::tray_data_for_testing();
+    ASSERT_NE(tray_data.notification_icon, nullptr);
+    EXPECT_TRUE(std::string_view {tray_data.notification_icon}.ends_with("logo-libvirtualhid.svg"));
+    EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+  }
+
+  system_tray::reset_tray_data_for_testing();
+  system_tray::prepare_tray_virtualhid_license();
+  {
+    const auto &tray_data = system_tray::tray_data_for_testing();
+    if (tray_data.notification_title != nullptr) {
+      ASSERT_NE(tray_data.notification_icon, nullptr);
+      EXPECT_TRUE(std::string_view {tray_data.notification_icon}.ends_with("logo-libvirtualhid.svg"));
+      EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+    }
+  }
+
+  system_tray::reset_tray_data_for_testing();
+    #ifdef _WIN32
+  const auto supported_versions = std::format(">= {}", LIBVIRTUALHID_MINIMUM_VERSION);
+    #else
+  const auto supported_versions = std::format(">= {}", LIBVIRTUALHID_MACOS_MINIMUM_VERSION);
+    #endif
+  system_tray::update_tray_virtualhid_driver(true, "0.0.1", false, supported_versions);
+
+  {
+    const auto &tray_data = system_tray::tray_data_for_testing();
+    ASSERT_NE(tray_data.notification_icon, nullptr);
+    EXPECT_TRUE(std::string_view {tray_data.notification_icon}.ends_with("logo-libvirtualhid.svg"));
+    EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+  }
+
+  system_tray::reset_tray_data_for_testing();
+  system_tray::prepare_tray_virtualhid_driver();
+  {
+    const auto &tray_data = system_tray::tray_data_for_testing();
+    if (tray_data.notification_title != nullptr) {
+      ASSERT_NE(tray_data.notification_icon, nullptr);
+      EXPECT_TRUE(std::string_view {tray_data.notification_icon}.ends_with("logo-libvirtualhid.svg"));
+      EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
+    }
+  }
+}
+  #endif
+
   #ifdef __APPLE__
 TEST_F(SystemTrayTest, LeftClickUsesNativeMacOSMenu) {
   const auto &tray_data = system_tray::tray_data_for_testing();

@@ -5,6 +5,7 @@
 
 // standard includes
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +31,8 @@
 
 #ifdef __APPLE__
   #include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+  #include <sys/sysctl.h>
 #endif
 
 // local includes
@@ -98,6 +101,15 @@ namespace sds {
         return std::nullopt;
       }
       return canonical.parent_path();
+#elif defined(__FreeBSD__)
+      int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+      std::array<char, 4096> buf {};
+      std::size_t size = buf.size();
+      if (::sysctl(mib, 4, buf.data(), &size, nullptr, 0) != 0 || size == 0 || size >= buf.size()) {
+        return std::nullopt;
+      }
+      buf[size] = '\0';
+      return fs::path(buf.data()).parent_path();
 #else
       std::array<char, 4096> buf {};
       const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
@@ -125,7 +137,13 @@ namespace sds {
       std::size_t offset = 0;
       while (offset < out.size()) {
         const ssize_t got = ::read(fd, out.data() + offset, out.size() - offset);
-        if (got <= 0) {
+        if (got < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          break;
+        }
+        if (got == 0) {
           break;
         }
         offset += static_cast<std::size_t>(got);

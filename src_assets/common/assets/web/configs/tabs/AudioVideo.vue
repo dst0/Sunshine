@@ -87,14 +87,6 @@ const config = ref(props.config)
       </template>
     </PlatformLayout>
 
-    <!-- Microphone Passthrough (secure-desktop-stream) -->
-    <Checkbox class="mb-3"
-              id="mic_passthrough"
-              locale-prefix="config"
-              v-model="config.mic_passthrough"
-              default="true"
-    ></Checkbox>
-
     <PlatformLayout :platform="platform">
       <template #windows>
         <!-- Microphone Device -->

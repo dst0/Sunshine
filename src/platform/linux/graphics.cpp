@@ -13,6 +13,7 @@
 
 // local includes
 #include "graphics.h"
+#include "src/config.h"
 #include "src/file_handler.h"
 #include "src/logging.h"
 #include "src/video.h"
@@ -47,15 +48,29 @@ extern "C" {
  */
 #define DRM_FORMAT_MOD_INVALID fourcc_mod_code(0, ((1ULL << 56) - 1))
 
-#if !defined(SUNSHINE_SHADERS_DIR)  // for testing this needs to be defined in cmake as we don't do an install
-  /**
-   * @def SUNSHINE_SHADERS_DIR
-   * @brief Macro for SUNSHINE SHADERS DIR.
-   */
-  #define SUNSHINE_SHADERS_DIR SUNSHINE_ASSETS_DIR "/shaders/opengl"
-#endif
-
 using namespace std::literals;
+
+namespace {
+  /**
+   * @brief Return the OpenGL shader directory path.
+   *
+   * Uses compile-time `SUNSHINE_SHADERS_DIR` when explicitly defined (for example in unit tests),
+   * otherwise resolves relative to runtime `config::assets_dir()`.
+   *
+   * @return Shader directory path without trailing slash.
+   */
+  const std::string &shaders_dir() {
+#if defined(SUNSHINE_SHADERS_DIR)
+    static const std::string dir = SUNSHINE_SHADERS_DIR;
+#else
+    static const std::string dir = []() {
+      const auto &base = config::assets_dir();
+      return base == "/" ? std::string {"/shaders/opengl"} : base + "/shaders/opengl";
+    }();
+#endif
+    return dir;
+  }
+}  // namespace
 
 namespace gl {
   GladGLContext ctx;  ///< Loaded OpenGL function table for the active context.
@@ -1190,12 +1205,12 @@ namespace egl {
     auto width_i = 1.0f / sws.out_width;
 
     {
-      constexpr std::array<const char *, 5> sources {{
-        SUNSHINE_SHADERS_DIR "/ConvertUV.frag",
-        SUNSHINE_SHADERS_DIR "/ConvertUV.vert",
-        SUNSHINE_SHADERS_DIR "/ConvertY.frag",
-        SUNSHINE_SHADERS_DIR "/Scene.vert",
-        SUNSHINE_SHADERS_DIR "/Scene.frag",
+      constexpr std::array<std::string_view, 5> sources {{
+        "/ConvertUV.frag",
+        "/ConvertUV.vert",
+        "/ConvertY.frag",
+        "/Scene.vert",
+        "/Scene.frag",
       }};
 
       constexpr std::array<GLenum, 2> shader_type {{
@@ -1210,11 +1225,12 @@ namespace egl {
       for (size_t x = 0; x < count; ++x) {
         auto &compiled_source = compiled_sources[x];
 
-        compiled_source = gl::shader_t::compile(file_handler::read_file(sources[x]), shader_type[x % 2]);
+        const auto shader_path = shaders_dir() + std::string(sources[x]);
+        compiled_source = gl::shader_t::compile(file_handler::read_file(shader_path.c_str()), shader_type[x % 2]);
         gl_drain_errors;
 
         if (compiled_source.has_right()) {
-          BOOST_LOG(error) << sources[x] << ": "sv << compiled_source.right();
+          BOOST_LOG(error) << shader_path << ": "sv << compiled_source.right();
           error_flag = true;
         }
       }
@@ -1294,12 +1310,12 @@ namespace egl {
     sws.offsetY = offsetY_f;
 
     {
-      constexpr std::array<const char *, 5> sources {{
-        SUNSHINE_SHADERS_DIR "/Scene.vert",
-        SUNSHINE_SHADERS_DIR "/ConvertV.frag",
-        SUNSHINE_SHADERS_DIR "/ConvertU.frag",
-        SUNSHINE_SHADERS_DIR "/ConvertY.frag",
-        SUNSHINE_SHADERS_DIR "/Scene.frag",
+      constexpr std::array<std::string_view, 5> sources {{
+        "/Scene.vert",
+        "/ConvertV.frag",
+        "/ConvertU.frag",
+        "/ConvertY.frag",
+        "/Scene.frag",
       }};
 
       constexpr std::array<GLenum, 2> shader_type {{
@@ -1315,11 +1331,12 @@ namespace egl {
         auto &compiled_source = compiled_sources[x];
 
         int num = x == 0 ? 1 : 0;
-        compiled_source = gl::shader_t::compile(file_handler::read_file(sources[x]), shader_type[num]);
+        const auto shader_path = shaders_dir() + std::string(sources[x]);
+        compiled_source = gl::shader_t::compile(file_handler::read_file(shader_path.c_str()), shader_type[num]);
         gl_drain_errors;
 
         if (compiled_source.has_right()) {
-          BOOST_LOG(error) << sources[x] << ": "sv << compiled_source.right();
+          BOOST_LOG(error) << shader_path << ": "sv << compiled_source.right();
           error_flag = true;
         }
       }
@@ -1435,11 +1452,11 @@ namespace egl {
     const int content_y = (logical_height - content_h) / 2;
 
     {
-      constexpr std::array<const char *, 4> sources {{
-        SUNSHINE_SHADERS_DIR "/Scene.vert",
-        SUNSHINE_SHADERS_DIR "/ConvertYCoCgRPackY.frag",
-        SUNSHINE_SHADERS_DIR "/ConvertYCoCgRPackUV.frag",
-        SUNSHINE_SHADERS_DIR "/Scene.frag",
+      constexpr std::array<std::string_view, 4> sources {{
+        "/Scene.vert",
+        "/ConvertYCoCgRPackY.frag",
+        "/ConvertYCoCgRPackUV.frag",
+        "/Scene.frag",
       }};
 
       constexpr std::array<GLenum, 4> shader_type {{
@@ -1455,11 +1472,12 @@ namespace egl {
       bool error_flag = false;
       for (std::size_t x = 0; x < count; ++x) {
         auto &compiled_source = compiled_sources[x];
-        compiled_source = gl::shader_t::compile(file_handler::read_file(sources[x]), shader_type[x]);
+        const auto shader_path = shaders_dir() + std::string(sources[x]);
+        compiled_source = gl::shader_t::compile(file_handler::read_file(shader_path.c_str()), shader_type[x]);
         gl_drain_errors;
 
         if (compiled_source.has_right()) {
-          BOOST_LOG(error) << sources[x] << ": "sv << compiled_source.right();
+          BOOST_LOG(error) << shader_path << ": "sv << compiled_source.right();
           error_flag = true;
         }
       }

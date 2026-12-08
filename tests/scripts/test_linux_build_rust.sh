@@ -208,6 +208,16 @@ EOF
     [[ "$output" == *"SDS_AUTO_INSTALL_DEPS=0"* ]] || fail "reason not reported: $output"
     [[ ! -s "$test_root/calls" ]] || fail "installed something with SDS_AUTO_INSTALL_DEPS=0"
     ;;
+  shadows-system-rust)
+    # /usr/bin-equivalent appears before ~/.cargo/bin in PATH; refresh_rust_env must reorder ~/.cargo/bin first.
+    write_rust_stubs "$bin" 1.75.0
+    write_rust_stubs "$HOME/.cargo/bin" 1.85.0
+    export PATH="$bin:$HOME/.cargo/bin"
+    run_ensure
+    [[ $status -eq 0 ]] || fail "expected success when ~/.cargo/bin has newer Rust: $output"
+    [[ ! -s "$test_root/calls" ]] || fail "installed something although ~/.cargo/bin was ready: $(cat "$test_root/calls")"
+    [[ "$output" == *"rustc 1.85.0"* ]] || fail "did not reorder ~/.cargo/bin ahead of system PATH: $output"
+    ;;
   *)
     fail "unknown scenario"
     ;;
