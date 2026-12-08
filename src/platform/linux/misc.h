@@ -8,6 +8,11 @@
 #include <chrono>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -172,6 +177,73 @@ namespace platf {
    * @brief Resolve canonical lowercase PCI slot for a DRM kernel connector ID via `/sys/class/drm`.
    */
   std::string drm_connector_id_pci_slot(unsigned long connector_id);
+
+  /**
+   * @brief Parsed X11 display environment variables read from `SUNSHINE_X11_ENV_FILE`.
+   */
+  struct x11_env_vars_t {
+    std::optional<std::string> display;  ///< Parsed `DISPLAY` value when present and safe.
+    std::optional<std::string> xauthority;  ///< Parsed `XAUTHORITY` value when present and safe.
+  };
+
+  /**
+   * @brief Check whether a display backend name is in the exclusive switcher allowlist.
+   *
+   * @param backend Candidate backend argument.
+   * @return True only for `"wayland"` or `"x11"`.
+   */
+  bool is_allowed_display_switch_backend(std::string_view backend);
+
+  /**
+   * @brief Validate syntax of a `SUNSHINE_DISPLAY_SWITCH_CMD` executable path.
+   *
+   * Rejects empty paths, relative paths, whitespace, control characters, backslashes, and `".."`.
+   *
+   * @param cmd Candidate executable path.
+   * @return True when @p cmd satisfies path syntax constraints.
+   */
+  bool validate_display_switch_cmd_path_syntax(std::string_view cmd);
+
+  /**
+   * @brief Validate `lstat` and `stat` metadata for a display switcher executable.
+   *
+   * Requires a non-symlink regular file owned by root (`st_uid == 0`), not group/world
+   * writable (`(st_mode & 0022) == 0`), and executable (`(st_mode & 0111) != 0`).
+   *
+   * @param lst Result from `lstat`.
+   * @param st Result from `stat`.
+   * @return True when ownership and permission checks pass.
+   */
+  bool validate_display_switch_cmd_metadata(const struct stat &lst, const struct stat &st);
+
+  /**
+   * @brief Validate `SUNSHINE_DISPLAY_SWITCH_CMD` path syntax and on-disk permissions.
+   *
+   * @param cmd Candidate executable path.
+   * @return True when @p cmd is safe to execute directly via `execv`.
+   */
+  bool validate_display_switch_cmd(std::string_view cmd);
+
+  /**
+   * @brief Parse `DISPLAY=` and `XAUTHORITY=` entries from X11 environment file text without shell expansion.
+   *
+   * @param content Raw file contents.
+   * @return Parsed safe `DISPLAY` and `XAUTHORITY` values.
+   */
+  x11_env_vars_t parse_x11_env_content(std::string_view content);
+
+  /**
+   * @brief Safely validate and load `DISPLAY=` / `XAUTHORITY=` from an X11 environment file.
+   *
+   * Rejects symlinks (`O_NOFOLLOW`), non-regular files, files not owned by @p expected_uid,
+   * and group/world-writable files.
+   *
+   * @param path Path to the environment file.
+   * @param expected_uid Expected owner UID (typically `geteuid()`).
+   * @param[out] out Parsed X11 environment variables on success.
+   * @return True when the file passed validation and was read successfully.
+   */
+  bool load_x11_env_file(const std::filesystem::path &path, uid_t expected_uid, x11_env_vars_t &out);
 
   /**
    * @brief Generic frame pacing logic for Linux capture methods.

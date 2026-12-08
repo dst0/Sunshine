@@ -1884,8 +1884,11 @@ namespace nvhttp {
       return parsed;
     }
 
-    void apply_session_overrides(const parsed_session_overrides_t &overrides, const rtsp_stream::launch_session_t &launch_session) {
+    bool apply_session_overrides(const parsed_session_overrides_t &overrides, const rtsp_stream::launch_session_t &launch_session) {
       platf::set_session_display_backend_override(overrides.display_backend);
+      if (!platf::ensure_active_display_backend()) {
+        return false;
+      }
       platf::set_session_render_device_override(overrides.adapter);
       platf::set_session_capture_adapter_override(overrides.capture_adapter);
       video::set_session_encoder_override(overrides.encoder, overrides.hevc_requested, overrides.adapter.has_value());
@@ -1908,6 +1911,7 @@ namespace nvhttp {
                              << " (" << active_backend << ')';
         }
       }
+      return true;
     }
 
     void revert_session_overrides_and_display() {
@@ -2295,7 +2299,13 @@ namespace nvhttp {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
 
-      apply_session_overrides(*session_overrides, *launch_session);
+      if (!apply_session_overrides(*session_overrides, *launch_session)) {
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "Failed to switch display backend");
+        tree.put("root.gamesession", 0);
+
+        return;
+      }
 
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
@@ -2504,7 +2514,13 @@ namespace nvhttp {
 
     if (no_active_sessions) {
       revert_display_configuration = true;
-      apply_session_overrides(*session_overrides, *launch_session);
+      if (!apply_session_overrides(*session_overrides, *launch_session)) {
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "Failed to switch display backend");
+
+        return;
+      }
 
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could

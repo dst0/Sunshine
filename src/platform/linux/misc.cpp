@@ -28,6 +28,7 @@
 
 // platform includes
 #include <arpa/inet.h>
+#include <csignal>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <gio/gio.h>  // For RTKit
@@ -37,6 +38,8 @@
 #include <pwd.h>
 #include <sys/resource.h>  // For setpriority
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if !defined(__FreeBSD__)
@@ -1189,6 +1192,238 @@ namespace platf {
 
   static std::bitset<source::MAX_FLAGS> sources;
 
+  namespace {
+    std::string_view trim_ascii_sv(std::string_view sv) {
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+      }
+      return sv;
+    }
+
+    bool has_control_or_nul(std::string_view sv) {
+      for (const unsigned char ch : sv) {
+        if (ch < 0x20u || ch == 0x7fu) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    bool is_safe_x11_display_value(std::string_view val) {
+      if (val.empty() || val.size() > 128u) {
+        return false;
+      }
+      for (const unsigned char ch : val) {
+        if (std::isalnum(ch) || ch == ':' || ch == '.' || ch == '_' || ch == '-' || ch == '/') {
+          continue;
+        }
+        return false;
+      }
+      return true;
+    }
+
+    bool is_safe_x11_authority_value(std::string_view val) {
+      if (val.empty() || val.size() > 4096u || has_control_or_nul(val)) {
+        return false;
+      }
+      for (const char ch : val) {
+        if (ch == '$' || ch == '`' || ch == ';' || ch == '|' || ch == '&' || ch == '\'' || ch == '"') {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    std::string validated_display_switch_cmd() {
+      const char *env = std::getenv("SUNSHINE_DISPLAY_SWITCH_CMD");
+      if (env == nullptr || *env == '\0') {
+        return {};
+      }
+      if (!validate_display_switch_cmd(env)) {
+        BOOST_LOG(warning) << "Ignoring unsafe SUNSHINE_DISPLAY_SWITCH_CMD path [" << env << ']';
+        return {};
+      }
+      return std::string {env};
+    }
+
+    bool has_valid_display_switch_cmd() {
+      const char *env = std::getenv("SUNSHINE_DISPLAY_SWITCH_CMD");
+      if (env == nullptr || *env == '\0') {
+        return false;
+      }
+      return validate_display_switch_cmd(env);
+    }
+
+    void reload_x11_env_from_env_var() {
+      const char *env_file = std::getenv("SUNSHINE_X11_ENV_FILE");
+      if (env_file == nullptr || *env_file == '\0') {
+        return;
+      }
+      x11_env_vars_t vars;
+      if (!load_x11_env_file(env_file, ::geteuid(), vars)) {
+        BOOST_LOG(warning) << "Ignoring invalid SUNSHINE_X11_ENV_FILE [" << env_file << ']';
+        return;
+      }
+      if (vars.display && !vars.display->empty()) {
+        ::setenv("DISPLAY", vars.display->c_str(), 1);
+      }
+      if (vars.xauthority && !vars.xauthority->empty()) {
+        ::setenv("XAUTHORITY", vars.xauthority->c_str(), 1);
+      }
+    }
+  }  // namespace
+
+  bool is_allowed_display_switch_backend(std::string_view backend) {
+    return backend == "wayland" || backend == "x11";
+  }
+
+  bool validate_display_switch_cmd_path_syntax(std::string_view cmd) {
+    if (cmd.empty() || cmd.front() != '/') {
+      return false;
+    }
+    if (cmd.find("..") != std::string_view::npos) {
+      return false;
+    }
+    for (const unsigned char ch : cmd) {
+      if (ch < 0x20u || ch == 0x7fu || std::isspace(ch) || ch == '\\') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool validate_display_switch_cmd_metadata(const struct stat &lst, const struct stat &st) {
+    if (S_ISLNK(lst.st_mode)) {
+      return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      return false;
+    }
+    if (st.st_uid != 0) {
+      return false;
+    }
+    if ((st.st_mode & 0022) != 0) {
+      return false;
+    }
+    if ((st.st_mode & 0111) == 0) {
+      return false;
+    }
+    return true;
+  }
+
+  bool validate_display_switch_cmd(std::string_view cmd) {
+    if (!validate_display_switch_cmd_path_syntax(cmd)) {
+      return false;
+    }
+    const std::string path {cmd};
+    struct stat lst {};
+    if (::lstat(path.c_str(), &lst) != 0) {
+      return false;
+    }
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+      return false;
+    }
+    return validate_display_switch_cmd_metadata(lst, st);
+  }
+
+  x11_env_vars_t parse_x11_env_content(std::string_view content) {
+    x11_env_vars_t out;
+    std::size_t pos = 0;
+    while (pos <= content.size()) {
+      const std::size_t nl = content.find('\n', pos);
+      std::string_view line = (nl == std::string_view::npos)
+        ? content.substr(pos)
+        : content.substr(pos, nl - pos);
+      pos = (nl == std::string_view::npos) ? (content.size() + 1) : (nl + 1);
+
+      line = trim_ascii_sv(line);
+      if (line.empty() || line.front() == '#') {
+        continue;
+      }
+      const std::size_t eq = line.find('=');
+      if (eq == std::string_view::npos) {
+        continue;
+      }
+      const std::string_view key = trim_ascii_sv(line.substr(0, eq));
+      std::string_view val = trim_ascii_sv(line.substr(eq + 1));
+      if (val.size() >= 2u &&
+          ((val.front() == '"' && val.back() == '"') ||
+           (val.front() == '\'' && val.back() == '\''))) {
+        val.remove_prefix(1);
+        val.remove_suffix(1);
+      }
+      if (key == "DISPLAY") {
+        if (is_safe_x11_display_value(val)) {
+          out.display = std::string {val};
+        }
+      } else if (key == "XAUTHORITY") {
+        if (is_safe_x11_authority_value(val)) {
+          out.xauthority = std::string {val};
+        }
+      }
+    }
+    return out;
+  }
+
+  bool load_x11_env_file(const std::filesystem::path &path, uid_t expected_uid, x11_env_vars_t &out) {
+    out = {};
+    const std::string path_str = path.string();
+    if (path_str.empty() || path_str.front() != '/' ||
+        path_str.find("..") != std::string::npos ||
+        has_control_or_nul(path_str)) {
+      return false;
+    }
+
+    struct stat lst {};
+    if (::lstat(path_str.c_str(), &lst) != 0 || S_ISLNK(lst.st_mode)) {
+      return false;
+    }
+
+    file_t fd {::open(path_str.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+    if (fd.el < 0) {
+      return false;
+    }
+
+    struct stat fst {};
+    if (::fstat(fd.el, &fst) != 0) {
+      return false;
+    }
+    if (!S_ISREG(fst.st_mode) || fst.st_uid != expected_uid || (fst.st_mode & 0022) != 0) {
+      return false;
+    }
+    constexpr off_t kMaxEnvFileBytes = 64 * 1024;
+    if (fst.st_size < 0 || fst.st_size > kMaxEnvFileBytes) {
+      return false;
+    }
+
+    std::string content;
+    content.reserve(static_cast<std::size_t>(fst.st_size));
+    std::array<char, 4096> buf {};
+    while (true) {
+      const ssize_t n = ::read(fd.el, buf.data(), buf.size());
+      if (n == 0) {
+        break;
+      }
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      if (content.size() + static_cast<std::size_t>(n) > static_cast<std::size_t>(kMaxEnvFileBytes)) {
+        return false;
+      }
+      content.append(buf.data(), static_cast<std::size_t>(n));
+    }
+
+    out = parse_x11_env_content(content);
+    return true;
+  }
+
 #ifdef SUNSHINE_BUILD_CUDA
   std::vector<std::string> nvfbc_display_names();
   std::shared_ptr<display_t> nvfbc_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
@@ -1252,7 +1487,13 @@ namespace platf {
     // a dual private X11 + Wayland setup or capture = x11.
     if (std::string wl; lizardbyte::common::get_env("WAYLAND_DISPLAY", wl) && !wl.empty() &&
                         !std::getenv("SUNSHINE_PRIVATE_X11_INPUT") && config::video.capture != "x11") {
+#ifdef SUNSHINE_BUILD_WAYLAND
+      if (!has_valid_display_switch_cmd() || verify_wl()) {
+        return false;
+      }
+#else
       return false;
+#endif
     }
     return !x11_display_names().empty();
   }
@@ -1365,6 +1606,9 @@ namespace platf {
       return kms_display_names(hwdevice_type);
     }
 #endif
+    if (has_valid_display_switch_cmd()) {
+      ensure_active_display_backend();
+    }
     const auto backend = active_display_backend();
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11] && backend == "x11") {
@@ -1435,6 +1679,9 @@ namespace platf {
     platf::kms::drop_drm_worker_privileges();
 #endif
 
+    if (has_valid_display_switch_cmd()) {
+      ensure_active_display_backend();
+    }
     const auto backend = active_display_backend();
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11] && backend == "x11") {
@@ -1562,8 +1809,13 @@ namespace platf {
 #ifdef SUNSHINE_BUILD_X11
     // We enumerate this capture backend regardless of other suitable sources,
     // since it may be needed as a NvFBC fallback or dual Wayland/X11 session switching.
-    if ((auto_capture || selected_capture == "x11" || selected_capture == "nvfbc") && verify_x11()) {
-      sources[source::X11] = true;
+    if (auto_capture || selected_capture == "x11" || selected_capture == "nvfbc") {
+      if (has_valid_display_switch_cmd() && !sources[source::WAYLAND]) {
+        reload_x11_env_from_env_var();
+      }
+      if (verify_x11()) {
+        sources[source::X11] = true;
+      }
     }
 #endif
 #ifdef SUNSHINE_BUILD_DRM
@@ -1610,6 +1862,11 @@ namespace platf {
       return std::make_unique<deinit_t>();
     }
 #endif
+
+    if (sources.none() && has_valid_display_switch_cmd() &&
+        (auto_capture || selected_capture == "wlr" || selected_capture == "x11")) {
+      ensure_active_display_backend();
+    }
 
     if (sources.none()) {
       BOOST_LOG(error) << "Unable to initialize capture method"sv;
@@ -1703,6 +1960,7 @@ namespace platf {
     std::optional<std::string> session_capture_adapter_override;
     std::mutex session_display_backend_mutex;
     std::optional<std::string> session_display_backend_override;
+    std::mutex display_switch_mutex;
 
     std::string trim_ascii(std::string_view sv) {
       while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
@@ -2135,14 +2393,15 @@ namespace platf {
   }
 
   std::vector<std::string> available_display_backends() {
+    const bool switch_enabled = has_valid_display_switch_cmd();
     std::vector<std::string> backends;
 #ifdef SUNSHINE_BUILD_WAYLAND
-    if (sources[source::WAYLAND]) {
+    if (switch_enabled || sources[source::WAYLAND]) {
       backends.emplace_back("wayland");
     }
 #endif
 #ifdef SUNSHINE_BUILD_X11
-    if (sources[source::X11]) {
+    if (switch_enabled || sources[source::X11]) {
       backends.emplace_back("x11");
     }
 #endif
@@ -2163,6 +2422,14 @@ namespace platf {
         if (b == env_sv) {
           return b;
         }
+      }
+    }
+    if (has_valid_display_switch_cmd()) {
+      if (sources[source::WAYLAND]) {
+        return "wayland";
+      }
+      if (sources[source::X11]) {
+        return "x11";
       }
     }
     for (const auto &b : backends) {
@@ -2200,6 +2467,160 @@ namespace platf {
       }
     }
     return default_display_backend();
+  }
+
+  bool ensure_display_backend_ready(const std::string &backend) {
+    std::lock_guard lock(display_switch_mutex);
+    if (!is_allowed_display_switch_backend(backend)) {
+      return false;
+    }
+
+    const char *raw_cmd = std::getenv("SUNSHINE_DISPLAY_SWITCH_CMD");
+    if (raw_cmd == nullptr || *raw_cmd == '\0') {
+      return true;
+    }
+    const auto cmd = validated_display_switch_cmd();
+    if (cmd.empty()) {
+      return false;
+    }
+
+    auto refresh_state = [&]() -> std::pair<bool, bool> {
+#ifdef SUNSHINE_BUILD_WAYLAND
+      const bool wl_ok = verify_wl();
+#else
+      const bool wl_ok = false;
+#endif
+      if (backend == "x11" && !wl_ok) {
+        reload_x11_env_from_env_var();
+      }
+#ifdef SUNSHINE_BUILD_X11
+      const bool x11_ok = verify_x11();
+#else
+      const bool x11_ok = false;
+#endif
+      sources[source::WAYLAND] = wl_ok;
+      sources[source::X11] = x11_ok;
+      return {wl_ok, x11_ok};
+    };
+
+    const auto [wl_before, x11_before] = refresh_state();
+    if (backend == "wayland" && wl_before && !x11_before) {
+      window_system = window_system_e::WAYLAND;
+      return true;
+    }
+    if (backend == "x11" && x11_before && !wl_before) {
+      window_system = window_system_e::X11;
+      return true;
+    }
+
+    BOOST_LOG(info) << "Switching exclusive display backend to '" << backend << "' via " << cmd;
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+      BOOST_LOG(error) << "Failed to fork display switch command [" << cmd << "]: " << std::strerror(errno);
+      return false;
+    }
+    if (pid == 0) {
+      char *const argv[] = {
+        const_cast<char *>(cmd.c_str()),
+        const_cast<char *>(backend.c_str()),
+        nullptr,
+      };
+      ::execv(cmd.c_str(), argv);
+      ::_exit(127);
+    }
+
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 25s;
+    bool exited = false;
+    bool timed_out = false;
+    while (true) {
+      const pid_t w = ::waitpid(pid, &status, WNOHANG);
+      if (w == pid) {
+        exited = true;
+        break;
+      }
+      if (w < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        BOOST_LOG(error) << "waitpid failed for display switch command [" << cmd << "]: " << std::strerror(errno);
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        timed_out = true;
+        break;
+      }
+      std::this_thread::sleep_for(20ms);
+    }
+
+    if (timed_out) {
+      BOOST_LOG(error) << "Display switch command [" << cmd << ' ' << backend << "] timed out after 25s; sending SIGKILL";
+      ::kill(pid, SIGKILL);
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      refresh_state();
+      return false;
+    }
+    if (!exited) {
+      refresh_state();
+      return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      if (WIFEXITED(status)) {
+        BOOST_LOG(error) << "Display switch command [" << cmd << ' ' << backend
+                         << "] exited with status " << WEXITSTATUS(status);
+      } else if (WIFSIGNALED(status)) {
+        BOOST_LOG(error) << "Display switch command [" << cmd << ' ' << backend
+                         << "] terminated by signal " << WTERMSIG(status);
+      }
+      refresh_state();
+      return false;
+    }
+
+    if (backend == "x11") {
+      reload_x11_env_from_env_var();
+    }
+#ifdef SUNSHINE_BUILD_WAYLAND
+    const bool wl_after = verify_wl();
+#else
+    const bool wl_after = false;
+#endif
+#ifdef SUNSHINE_BUILD_X11
+    const bool x11_after = verify_x11();
+#else
+    const bool x11_after = false;
+#endif
+    sources[source::WAYLAND] = wl_after;
+    sources[source::X11] = x11_after;
+    if (backend == "wayland" && !x11_after) {
+      ::unsetenv("DISPLAY");
+    }
+
+    if (backend == "wayland") {
+      if (wl_after) {
+        window_system = window_system_e::WAYLAND;
+        return true;
+      }
+      BOOST_LOG(warning) << "Display switch to 'wayland' completed but Wayland display is not reachable";
+      return false;
+    }
+
+    if (x11_after) {
+      window_system = window_system_e::X11;
+      return true;
+    }
+    BOOST_LOG(warning) << "Display switch to 'x11' completed but X11 display is not reachable";
+    return false;
+  }
+
+  bool ensure_active_display_backend() {
+    if (!has_valid_display_switch_cmd()) {
+      return true;
+    }
+    const auto target = active_display_backend();
+    if (target.empty()) {
+      return true;
+    }
+    return ensure_display_backend_ready(target);
   }
 
 #if !defined(__FreeBSD__)

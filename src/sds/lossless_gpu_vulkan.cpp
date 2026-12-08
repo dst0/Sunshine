@@ -13,11 +13,14 @@
 #include <vulkan/vulkan.h>
 #endif
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <list>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "src/config.h"
@@ -998,6 +1001,14 @@ namespace sds::lossless {
         dmabuf_cache_.clear();
       }
 
+      /**
+       * @brief Import (or retrieve from LRU cache) a Linux DMA-BUF frame as a Vulkan image.
+       *
+       * Supports both single-plane and multi-plane single-BO modifiers (such as AMD RDNA3 DCC).
+       *
+       * @param frame Borrowed DMA-BUF frame descriptor.
+       * @return Cached image entry on success, or `nullptr` on validation or driver failure.
+       */
       dmabuf_cache_entry_t *get_or_import_dmabuf(const dmabuf_frame_t &frame) {
         if (frame.dev != 0 && frame.ino != 0) {
           for (auto it = dmabuf_cache_.begin(); it != dmabuf_cache_.end(); ++it) {
@@ -1013,8 +1024,55 @@ namespace sds::lossless {
           }
         }
 
+        const int expected = query_modifier_plane_count(VK_FORMAT_B8G8R8A8_UNORM, frame.modifier);
+        const auto validation = validate_dmabuf_frame_planes(frame, expected);
+        if (!validation.valid) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF validation failed (modifier=0x"
+                             << std::hex << frame.modifier << std::dec
+                             << ", expected_planes=" << expected
+                             << ", avail_planes=" << frame.plane_count
+                             << "): " << validation.reason;
+          return nullptr;
+        }
+
+        VkPhysicalDeviceExternalImageFormatInfo ext_fmt_info {};
+        ext_fmt_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+        ext_fmt_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_fmt_info {};
+        mod_fmt_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+        mod_fmt_info.pNext = &ext_fmt_info;
+        mod_fmt_info.drmFormatModifier = frame.modifier;
+        mod_fmt_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkPhysicalDeviceImageFormatInfo2 fmt_info {};
+        fmt_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        fmt_info.pNext = &mod_fmt_info;
+        fmt_info.format = VK_FORMAT_B8G8R8A8_UNORM;
+        fmt_info.type = VK_IMAGE_TYPE_2D;
+        fmt_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        fmt_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+        VkExternalImageFormatProperties ext_img_props {};
+        ext_img_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+
+        VkImageFormatProperties2 img_fmt_props {};
+        img_fmt_props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        img_fmt_props.pNext = &ext_img_props;
+
+        const VkResult fmt_res = vkGetPhysicalDeviceImageFormatProperties2(phys_, &fmt_info, &img_fmt_props);
+        if (fmt_res != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF vkGetPhysicalDeviceImageFormatProperties2 failed: modifier=0x"
+                             << std::hex << frame.modifier << std::dec
+                             << ", planes=" << validation.plane_count
+                             << ", result=" << fmt_res;
+          return nullptr;
+        }
+
         const int dup_fd = dup(frame.fds[0]);
         if (dup_fd < 0) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF dup(fd) failed for modifier=0x"
+                             << std::hex << frame.modifier << std::dec;
           return nullptr;
         }
 
@@ -1029,27 +1087,17 @@ namespace sds::lossless {
         ext_ci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
         std::array<VkSubresourceLayout, 4> drm_layouts {};
+        for (std::uint32_t i = 0; i < validation.plane_count; ++i) {
+          drm_layouts[i].offset = validation.layouts[i].offset;
+          drm_layouts[i].rowPitch = validation.layouts[i].row_pitch;
+        }
+
         VkImageDrmFormatModifierExplicitCreateInfoEXT drm_ci {};
         drm_ci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
-
-        if (frame.modifier == DRM_FORMAT_MOD_INVALID) {
-          close(dup_fd);
-          return nullptr;
-        }
-
-        const int avail_planes = static_cast<int>(std::clamp<std::uint32_t>(frame.plane_count, 1u, 4u));
-        const int expected = query_modifier_plane_count(VK_FORMAT_B8G8R8A8_UNORM, frame.modifier);
-        if (expected != 1 || avail_planes < 1) {
-          close(dup_fd);
-          return nullptr;
-        }
-        drm_layouts[0].offset = frame.offsets[0];
-        drm_layouts[0].rowPitch = frame.pitches[0];
         drm_ci.drmFormatModifier = frame.modifier;
-        drm_ci.drmFormatModifierPlaneCount = 1u;
+        drm_ci.drmFormatModifierPlaneCount = validation.plane_count;
         drm_ci.pPlaneLayouts = drm_layouts.data();
         ext_ci.pNext = &drm_ci;
-        const VkImageTiling tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 
         VkImageCreateInfo img_ci {};
         img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1060,19 +1108,36 @@ namespace sds::lossless {
         img_ci.mipLevels = 1;
         img_ci.arrayLayers = 1;
         img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        img_ci.tiling = tiling;
+        img_ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
         img_ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         img_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
         VkImage img = VK_NULL_HANDLE;
-        if (vkCreateImage(device_, &img_ci, nullptr, &img) != VK_SUCCESS) {
+        const VkResult create_res = vkCreateImage(device_, &img_ci, nullptr, &img);
+        if (create_res != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF vkCreateImage failed: modifier=0x"
+                             << std::hex << frame.modifier << std::dec
+                             << ", planes=" << validation.plane_count
+                             << ", result=" << create_res;
           close(dup_fd);
           return nullptr;
         }
 
-        VkMemoryRequirements mem_req {};
-        vkGetImageMemoryRequirements(device_, img, &mem_req);
+        VkImageMemoryRequirementsInfo2 req_info {};
+        req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+        req_info.image = img;
+
+        VkMemoryDedicatedRequirements ded_reqs {};
+        ded_reqs.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+
+        VkMemoryRequirements2 mem_req2 {};
+        mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        mem_req2.pNext = &ded_reqs;
+
+        vkGetImageMemoryRequirements2(device_, &req_info, &mem_req2);
+        const VkMemoryRequirements &mem_req = mem_req2.memoryRequirements;
+
         const std::uint32_t type_mask = fd_props.memoryTypeBits ? (fd_props.memoryTypeBits & mem_req.memoryTypeBits) : mem_req.memoryTypeBits;
         const std::uint32_t effective_mask = type_mask ? type_mask : mem_req.memoryTypeBits;
         std::uint32_t mem_idx = find_memory_type(effective_mask, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -1080,15 +1145,26 @@ namespace sds::lossless {
           mem_idx = find_memory_type(effective_mask, 0);
         }
         if (mem_idx == UINT32_MAX) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF no compatible memory type: modifier=0x"
+                             << std::hex << frame.modifier << std::dec
+                             << ", planes=" << validation.plane_count
+                             << ", mask=0x" << std::hex << effective_mask << std::dec;
           close(dup_fd);
           vkDestroyImage(device_, img, nullptr);
           return nullptr;
         }
 
+        VkMemoryDedicatedAllocateInfo dedicated_info {};
+        dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated_info.image = img;
+
         VkImportMemoryFdInfoKHR import_fd {};
         import_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
         import_fd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         import_fd.fd = dup_fd;
+        if (ded_reqs.requiresDedicatedAllocation || ded_reqs.prefersDedicatedAllocation) {
+          import_fd.pNext = &dedicated_info;
+        }
 
         VkMemoryAllocateInfo alloc_info {};
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -1097,12 +1173,22 @@ namespace sds::lossless {
         alloc_info.memoryTypeIndex = mem_idx;
 
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (vkAllocateMemory(device_, &alloc_info, nullptr, &mem) != VK_SUCCESS) {
+        const VkResult alloc_res = vkAllocateMemory(device_, &alloc_info, nullptr, &mem);
+        if (alloc_res != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF vkAllocateMemory failed: modifier=0x"
+                             << std::hex << frame.modifier << std::dec
+                             << ", planes=" << validation.plane_count
+                             << ", result=" << alloc_res;
           close(dup_fd);
           vkDestroyImage(device_, img, nullptr);
           return nullptr;
         }
-        if (vkBindImageMemory(device_, img, mem, 0) != VK_SUCCESS) {
+        const VkResult bind_res = vkBindImageMemory(device_, img, mem, 0);
+        if (bind_res != VK_SUCCESS) {
+          BOOST_LOG(warning) << "SDLL Vulkan DMA-BUF vkBindImageMemory failed: modifier=0x"
+                             << std::hex << frame.modifier << std::dec
+                             << ", planes=" << validation.plane_count
+                             << ", result=" << bind_res;
           vkFreeMemory(device_, mem, nullptr);
           vkDestroyImage(device_, img, nullptr);
           return nullptr;
@@ -1316,6 +1402,62 @@ namespace sds::lossless {
     };
 #endif
   }  // namespace
+
+  dmabuf_validation_result_t validate_dmabuf_frame_planes(
+    const dmabuf_frame_t &frame,
+    int expected_planes
+  ) {
+    dmabuf_validation_result_t res;
+    constexpr std::uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffULL;
+#if defined(SUNSHINE_BUILD_VULKAN)
+    static_assert(kDrmFormatModInvalid == DRM_FORMAT_MOD_INVALID);
+#endif
+    if (frame.modifier == kDrmFormatModInvalid) {
+      res.reason = "invalid DRM format modifier";
+      return res;
+    }
+    if (expected_planes < 1 || expected_planes > 4) {
+      res.reason = "unsupported expected plane count";
+      return res;
+    }
+    if (frame.plane_count < 1u || frame.plane_count > 4u ||
+        frame.plane_count < static_cast<std::uint32_t>(expected_planes)) {
+      res.reason = "insufficient available DMA-BUF planes";
+      return res;
+    }
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.pitches[0] == 0 ||
+        frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u) {
+      res.reason = "invalid frame dimensions or primary plane pitch";
+      return res;
+    }
+
+    dev_t dev0 = 0;
+    ino_t ino0 = 0;
+    for (int i = 0; i < expected_planes; ++i) {
+      if (frame.fds[i] < 0) {
+        res.reason = "missing DMA-BUF fd for plane " + std::to_string(i);
+        return res;
+      }
+      struct stat st {};
+      if (::fstat(frame.fds[i], &st) != 0) {
+        res.reason = "fstat failed for plane " + std::to_string(i);
+        return res;
+      }
+      if (i == 0) {
+        dev0 = st.st_dev;
+        ino0 = st.st_ino;
+      } else if (st.st_dev != dev0 || st.st_ino != ino0) {
+        res.reason = "disjoint DMA-BUF planes (st_dev/st_ino mismatch at plane " + std::to_string(i) + ")";
+        return res;
+      }
+      res.layouts[i] = {frame.offsets[i], frame.pitches[i]};
+    }
+
+    res.valid = true;
+    res.plane_count = static_cast<std::uint32_t>(expected_planes);
+    return res;
+  }
 
   std::unique_ptr<encoder_backend_t> make_gpu_encoder_backend() {
 #if defined(SUNSHINE_BUILD_VULKAN)

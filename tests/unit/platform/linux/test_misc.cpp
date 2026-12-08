@@ -10,14 +10,20 @@
   #include "../../../tests_log_checker.h"
 
   // standard includes
+  #include <algorithm>
   #include <array>
   #include <cstdlib>
+  #include <filesystem>
+  #include <fstream>
   #include <optional>
   #include <string>
+  #include <sys/stat.h>
+  #include <unistd.h>
 
   // local includes
   #include "src/config.h"
   #include "src/logging.h"
+  #include "src/platform/common.h"
   #include "src/platform/linux/misc.h"
   #include "src/utility.h"
 
@@ -137,6 +143,162 @@ TEST(LinuxCaptureSessionHint, LogsOnlyWithoutSessionVariablesAndWithoutKms) {
   ASSERT_EQ(unsetenv("WAYLAND_DISPLAY"), 0);
   ASSERT_EQ(setenv("DISPLAY", ":1", 1), 0);
   EXPECT_FALSE(platf::log_missing_graphical_session_hint());
+}
+
+TEST(DisplayBackendSwitcherTest, EnforcesArgumentAllowlistAndCommandValidation) {
+  EXPECT_TRUE(platf::is_allowed_display_switch_backend("wayland"));
+  EXPECT_TRUE(platf::is_allowed_display_switch_backend("x11"));
+  EXPECT_FALSE(platf::is_allowed_display_switch_backend(""));
+  EXPECT_FALSE(platf::is_allowed_display_switch_backend("drm"));
+  EXPECT_FALSE(platf::is_allowed_display_switch_backend("; rm"));
+  EXPECT_FALSE(platf::is_allowed_display_switch_backend("wayland;id"));
+  EXPECT_FALSE(platf::is_allowed_display_switch_backend("X11"));
+
+  EXPECT_TRUE(platf::validate_display_switch_cmd_path_syntax("/usr/local/bin/switch-display-backend.sh"));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax(""));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("switch-display-backend.sh"));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("/usr/bin/../sbin/switch.sh"));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("/usr/bin/switch backend.sh"));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("/usr/bin/switch\nbackend.sh"));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("/usr/bin/switch\\backend.sh"));
+
+  struct stat regular_lst {};
+  regular_lst.st_mode = S_IFREG | 0755;
+  regular_lst.st_uid = 0;
+  struct stat regular_st = regular_lst;
+  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+
+  regular_st.st_mode = S_IFREG | 0700;
+  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+
+  regular_st.st_mode = S_IFREG | 0775;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+
+  regular_st.st_mode = S_IFREG | 0757;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+
+  regular_st.st_mode = S_IFREG | 0644;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+
+  regular_st.st_mode = S_IFREG | 0755;
+  regular_st.st_uid = 1000;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+
+  struct stat symlink_lst {};
+  symlink_lst.st_mode = S_IFLNK | 0777;
+  symlink_lst.st_uid = 0;
+  regular_st.st_uid = 0;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(symlink_lst, regular_st));
+
+  struct stat dir_st {};
+  dir_st.st_mode = S_IFDIR | 0755;
+  dir_st.st_uid = 0;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(dir_st, dir_st));
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / ("sds_switch_test_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  auto cleanup_dir = util::fail_guard([&]() {
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+  });
+
+  const auto link_path = tmp_dir / "switch-link";
+  std::filesystem::create_symlink("/usr/bin/true", link_path);
+  EXPECT_FALSE(platf::validate_display_switch_cmd(link_path.string()));
+
+  const auto user_exec = tmp_dir / "user-exec.sh";
+  {
+    std::ofstream ofs(user_exec);
+    ofs << "#!/bin/sh\nexit 0\n";
+  }
+  ASSERT_EQ(::chmod(user_exec.c_str(), 0755), 0);
+  if (::geteuid() != 0) {
+    EXPECT_FALSE(platf::validate_display_switch_cmd(user_exec.string()));
+  }
+  EXPECT_FALSE(platf::validate_display_switch_cmd((tmp_dir / "missing").string()));
+}
+
+TEST(DisplayBackendSwitcherTest, ParsesAndValidatesX11EnvFileSafely) {
+  const auto parsed = platf::parse_x11_env_content(
+    "# Comment line\n"
+    "UNRELATED=ignored\n"
+    "DISPLAY=\":1\"\n"
+    "XAUTHORITY='/run/user/1000/xauth-abc'\n"
+  );
+  ASSERT_TRUE(parsed.display.has_value());
+  EXPECT_EQ(*parsed.display, ":1");
+  ASSERT_TRUE(parsed.xauthority.has_value());
+  EXPECT_EQ(*parsed.xauthority, "/run/user/1000/xauth-abc");
+
+  const auto unsafe = platf::parse_x11_env_content(
+    "DISPLAY=:0;id\n"
+    "XAUTHORITY=/tmp/$(whoami)\n"
+  );
+  EXPECT_FALSE(unsafe.display.has_value());
+  EXPECT_FALSE(unsafe.xauthority.has_value());
+
+  const auto unsafe_cmd_sub = platf::parse_x11_env_content(
+    "DISPLAY=$(id)\n"
+    "XAUTHORITY=`id`\n"
+  );
+  EXPECT_FALSE(unsafe_cmd_sub.display.has_value());
+  EXPECT_FALSE(unsafe_cmd_sub.xauthority.has_value());
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / ("sds_x11_env_test_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  auto cleanup_dir = util::fail_guard([&]() {
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+  });
+
+  const auto env_file = tmp_dir / "x11.env";
+  {
+    std::ofstream ofs(env_file);
+    ofs << "DISPLAY=:2\nXAUTHORITY=/run/user/1000/.Xauthority\n";
+  }
+  ASSERT_EQ(::chmod(env_file.c_str(), 0600), 0);
+
+  platf::x11_env_vars_t loaded;
+  ASSERT_TRUE(platf::load_x11_env_file(env_file, ::geteuid(), loaded));
+  ASSERT_TRUE(loaded.display.has_value());
+  EXPECT_EQ(*loaded.display, ":2");
+  ASSERT_TRUE(loaded.xauthority.has_value());
+  EXPECT_EQ(*loaded.xauthority, "/run/user/1000/.Xauthority");
+
+  // Wrong owner uid rejected.
+  EXPECT_FALSE(platf::load_x11_env_file(env_file, ::geteuid() + 1, loaded));
+
+  // Symlink rejected.
+  const auto env_link = tmp_dir / "x11-link.env";
+  std::filesystem::create_symlink(env_file, env_link);
+  EXPECT_FALSE(platf::load_x11_env_file(env_link, ::geteuid(), loaded));
+
+  // Group-writable rejected.
+  ASSERT_EQ(::chmod(env_file.c_str(), 0660), 0);
+  EXPECT_FALSE(platf::load_x11_env_file(env_file, ::geteuid(), loaded));
+}
+
+TEST(DisplayBackendSwitcherTest, AdvertisesAllCompiledBackendsWhenSwitchCmdIsValid) {
+  logging::log_flush();
+  environment_guard_t switch_guard {"SUNSHINE_DISPLAY_SWITCH_CMD"};
+  environment_guard_t default_guard {"SUNSHINE_DEFAULT_DISPLAY_BACKEND"};
+
+  ASSERT_EQ(setenv("SUNSHINE_DISPLAY_SWITCH_CMD", "/nonexistent/switch.sh", 1), 0);
+  EXPECT_FALSE(platf::ensure_display_backend_ready("x11"));
+  EXPECT_FALSE(platf::ensure_display_backend_ready("; rm"));
+
+  if (platf::validate_display_switch_cmd("/usr/bin/true")) {
+    ASSERT_EQ(setenv("SUNSHINE_DISPLAY_SWITCH_CMD", "/usr/bin/true", 1), 0);
+    const auto backends = platf::available_display_backends();
+  #ifdef SUNSHINE_BUILD_WAYLAND
+    EXPECT_NE(std::ranges::find(backends, "wayland"), backends.end());
+  #endif
+  #ifdef SUNSHINE_BUILD_X11
+    EXPECT_NE(std::ranges::find(backends, "x11"), backends.end());
+    ASSERT_EQ(setenv("SUNSHINE_DEFAULT_DISPLAY_BACKEND", "x11", 1), 0);
+    EXPECT_EQ(platf::default_display_backend(), "x11");
+  #endif
+  }
 }
 
 #endif  // __linux__

@@ -1705,6 +1705,23 @@ namespace platf {
   std::string active_display_backend();
 
   /**
+   * @brief Ensure the requested display backend is active and reachable on Linux.
+   *
+   * When an exclusive display switch command is configured, switches to @p backend if needed.
+   *
+   * @param backend Target display backend name ("wayland" or "x11").
+   * @return True when the backend is ready or switching is not applicable; false on failure.
+   */
+  bool ensure_display_backend_ready(const std::string &backend);
+
+  /**
+   * @brief Ensure the current active display backend (override or default) is active and reachable.
+   *
+   * @return True when ready or switching is not applicable; false on switch or probe failure.
+   */
+  bool ensure_active_display_backend();
+
+  /**
    * @brief Gets the supported gamepads for this platform backend.
    * @details This may be called prior to `platf::input()`!
    * @param input Pointer to the platform's `input_t` or `nullptr`.
