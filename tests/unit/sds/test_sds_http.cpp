@@ -1431,7 +1431,7 @@ TEST_F(SdsHttpTest, UploadOverHttpsAndSessionIsolation) {
   ASSERT_EQ(completed.status, 201) << completed.body;
   const auto name = nlohmann::json::parse(completed.body)["name"].get<std::string>();
   EXPECT_EQ(name, "Caf\xC3\xA9 menu.pdf") << "NFD names are stored as NFC";
-  EXPECT_EQ(test_utils::sds::read_file(options.files.inbox / name), data);
+  EXPECT_EQ(test_utils::sds::read_file(options.files.inbox / test_utils::sds::utf8_path(name)), data);
 }
 
 TEST_F(SdsHttpTest, ServerInfoIsAnsweredWhileAnUploadChunkIsBeingWritten) {

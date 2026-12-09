@@ -254,6 +254,7 @@ class Sunshine < Formula
           "--exclude-throw-branches",
           "--exclude-unreachable-branches",
           "--gcov-ignore-parse-errors=negative_hits.warn_once_per_file",
+          "--gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file",
           "--xml-pretty",
           "-o=#{coverage_report}"
       end

@@ -68,6 +68,16 @@ namespace test_utils::sds {
   }
 
   /**
+   * @brief Convert a UTF-8 relative name into a filesystem path across Windows and POSIX.
+   *
+   * @param utf8 UTF-8 encoded path segment.
+   * @return Filesystem path.
+   */
+  inline std::filesystem::path utf8_path(const std::string_view utf8) {
+    return std::filesystem::path {std::u8string_view {reinterpret_cast<const char8_t *>(utf8.data()), utf8.size()}};
+  }
+
+  /**
    * @brief Read a whole file (allowing concurrent write/delete handles on Windows).
    *
    * @param path File.
