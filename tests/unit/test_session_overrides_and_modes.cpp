@@ -3,24 +3,30 @@
  * @brief Unit tests for adapter enumeration, session encoder overrides, XRandR CVT timings, and XDND helpers.
  */
 
+// test includes
 #include "../tests_common.h"
 
+// standard includes
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
+
+// local includes
 #include <src/config.h>
 #include <src/platform/common.h>
 #include <src/process.h>
 #include <src/video.h>
 #include <src/video_packed444.h>
-#include <string>
 
 #ifdef SUNSHINE_BUILD_X11
+  // local includes
   #include <src/platform/linux/misc.h>
   #include <src/platform/linux/x11_display_mode.h>
   #include <src/platform/linux/xdnd_x11.h>
 #endif
 #ifdef SUNSHINE_BUILD_WAYLAND
+  // local includes
   #include <src/platform/linux/clipboard_linux.h>
   #include <src/platform/linux/wayland_display_mode.h>
   #include <src/platform/linux/wayland_virtual_input.h>

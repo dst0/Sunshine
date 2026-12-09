@@ -15,6 +15,11 @@ class Sunshine < Formula
   LLVM_PROFILE_FILE_ENV = "LLVM_PROFILE_FILE".freeze
   TEST_BINARY = "test_sunshine".freeze
   TEST_RESULTS_XML = "tests/test_results.xml".freeze
+  CLONE_URL = "@GITHUB_CLONE_URL@".freeze
+  HAS_UPSTREAM_RELEASES = (
+    CLONE_URL.include?("SunshineStream/Sunshine") ||
+    CLONE_URL.include?("LizardByte/Sunshine")
+  ).freeze
   IS_UPSTREAM_REPO = ENV.fetch("GITHUB_REPOSITORY", "") == "SunshineStream/Sunshine"
 
   desc "@PROJECT_DESCRIPTION@"
@@ -27,7 +32,7 @@ class Sunshine < Formula
   head "@GITHUB_CLONE_URL@", branch: "@GITHUB_DEFAULT_BRANCH@"
 
   # https://docs.brew.sh/Brew-Livecheck#githublatest-strategy-block
-  if IS_UPSTREAM_REPO
+  if HAS_UPSTREAM_RELEASES
     livecheck do
       url :stable
       regex(/^v?(\d+\.\d+\.\d+)$/i)
@@ -249,6 +254,7 @@ class Sunshine < Formula
           "--exclude-throw-branches",
           "--exclude-unreachable-branches",
           "--gcov-ignore-parse-errors=negative_hits.warn_once_per_file",
+          "--gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file",
           "--xml-pretty",
           "-o=#{coverage_report}"
       end

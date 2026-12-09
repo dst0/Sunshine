@@ -364,7 +364,7 @@ namespace sds::clipboard::wl {
         auto fut = done->get_future();
         if (post({
               [this, generation, done]() {
-                if (generation_ == generation && owned_ && (owned_->item.file_offer || owned_->lazy)) {
+                if (should_retire_owned_clipboard(generation, owning_, owned_, source_ != nullptr, active_source_marker_, own_tracker_)) {
                   take_ownership(std::make_shared<owned_t>());
                 }
                 done->set_value();
@@ -424,14 +424,17 @@ namespace sds::clipboard::wl {
         auto fut = done->get_future();
         if (post({
               [this, id, native_offer = std::move(native_offer), staged_image_path = std::move(staged_image_path), allowed = std::move(allowed), done]() mutable {
-                if (owning_ && owned_ && owned_->lazy && owned_->lazy->offer_id == id) {
+                const auto target = resolve_active_lazy_offer(id, owning_, owned_, source_ != nullptr, active_source_marker_, own_tracker_);
+                if (target && !target->lazy->failed) {
                   if (!allowed || allowed()) {
                     auto updated = std::make_shared<owned_t>();
-                    updated->lazy = owned_->lazy;
-                    updated->lazy->allowed = std::move(allowed);
-                    updated->marker_mime = owned_->marker_mime;
+                    updated->generation = target->generation;
+                    updated->lazy = target->lazy;
+                    updated->marker_mime = target->marker_mime;
                     if (updated->lazy->kind == "files") {
                       if (!native_offer.starts_with("copy\n")) {
+                        target->lazy->failed = true;
+                        own_tracker_.update_own_offer(target->marker_mime, nullptr);
                         reject_pending_lazy_sends();
                         done->set_value();
                         return;
@@ -442,6 +445,8 @@ namespace sds::clipboard::wl {
                       int fd = -1;
                       std::size_t img_size = 0;
                       if (!helpers::open_verified_staged_image(staged_image_path, fd, img_size)) {
+                        target->lazy->failed = true;
+                        own_tracker_.update_own_offer(target->marker_mime, nullptr);
                         reject_pending_lazy_sends();
                         done->set_value();
                         return;
@@ -449,11 +454,16 @@ namespace sds::clipboard::wl {
                       updated->image_fd = fd;
                       updated->image_size = img_size;
                     }
+                    updated->lazy->allowed = std::move(allowed);
                     updated->lazy->ready = true;
                     own_tracker_.update_own_offer(updated->marker_mime, updated);
-                    owned_ = std::move(updated);
-                    flush_pending_lazy_sends();
+                    if (owning_ && owned_ == target) {
+                      owned_ = std::move(updated);
+                      flush_pending_lazy_sends();
+                    }
                   } else {
+                    target->lazy->failed = true;
+                    own_tracker_.update_own_offer(target->marker_mime, nullptr);
                     reject_pending_lazy_sends();
                   }
                 }
@@ -471,8 +481,11 @@ namespace sds::clipboard::wl {
         const std::string id {offer_id};
         post({
           [this, id]() {
-            if (owning_ && owned_ && owned_->lazy && owned_->lazy->offer_id == id) {
+            if (const auto target = resolve_active_lazy_offer(id, owning_, owned_, source_ != nullptr, active_source_marker_, own_tracker_)) {
+              target->lazy->failed = true;
+              own_tracker_.update_own_offer(target->marker_mime, nullptr);
               reject_pending_lazy_sends();
+              take_ownership(std::make_shared<owned_t>());
             }
           },
           []() {
@@ -698,17 +711,21 @@ namespace sds::clipboard::wl {
         zwlr_data_control_offer_v1_destroy(offer);
       }
 
-      void on_selection(zwlr_data_control_offer_v1 *offer) {
+      void destroy_current_offer() {
         current_offer_.reset();
         if (current_offer_proxy_) {
           zwlr_data_control_offer_v1_destroy(current_offer_proxy_);
           current_offer_proxy_ = nullptr;
         }
+      }
+
+      void on_selection(zwlr_data_control_offer_v1 *offer) {
         if (!offer) {
+          destroy_current_offer();
           if (own_tracker_.consume_null_selection()) {
             return;
           }
-          ++generation_;
+          generation_ = ++max_generation_;
           owning_ = false;
           owned_.reset();
           reject_pending_lazy_sends();
@@ -724,17 +741,36 @@ namespace sds::clipboard::wl {
 
         const std::string_view active_marker = (owning_ && owned_) ? std::string_view {owned_->marker_mime} : std::string_view {};
         auto matched_owned = own_tracker_.consume_own_offer(st->mimes, active_marker);
-        current_offer_proxy_ = st->proxy;
-        current_offer_ = std::move(st);
         if (matched_owned) {
-          if (should_restore_own_selection(owning_, source_ != nullptr, active_source_marker_, *matched_owned)) {
-            owning_ = true;
-            owned_ = std::move(*matched_owned);
+          switch (classify_own_selection_echo(owning_, source_ != nullptr, active_source_marker_, *matched_owned)) {
+            case own_echo_action_e::restore_owned:
+              destroy_current_offer();
+              current_offer_proxy_ = st->proxy;
+              current_offer_ = std::move(st);
+              owning_ = true;
+              owned_ = std::move(*matched_owned);
+              if (owned_->generation != 0) {
+                generation_ = owned_->generation;
+              }
+              return;
+            case own_echo_action_e::keep_active:
+              destroy_current_offer();
+              current_offer_proxy_ = st->proxy;
+              current_offer_ = std::move(st);
+              return;
+            case own_echo_action_e::discard_superseded:
+              if (st->proxy) {
+                zwlr_data_control_offer_v1_destroy(st->proxy);
+              }
+              return;
           }
-          return;
         }
 
-        ++generation_;
+        destroy_current_offer();
+        current_offer_proxy_ = st->proxy;
+        current_offer_ = std::move(st);
+
+        generation_ = ++max_generation_;
         owning_ = false;
         owned_.reset();
         reject_pending_lazy_sends();
@@ -757,7 +793,8 @@ namespace sds::clipboard::wl {
           return -1;
         }
         reject_pending_lazy_sends();
-        ++generation_;
+        generation_ = ++max_generation_;
+        next->generation = generation_;
         next->marker_mime = std::string {mime_marker_prefix} + std::to_string(generation_);
 
         if (next->item.empty() && !next->lazy) {
@@ -850,7 +887,7 @@ namespace sds::clipboard::wl {
           return;
         }
         if (owned_->lazy && !owned_->lazy->ready) {
-          if (pending_lazy_sends_.size() >= max_outgoing_transfers) {
+          if (owned_->lazy->failed || pending_lazy_sends_.size() >= max_outgoing_transfers) {
             ::close(fd);
             return;
           }
@@ -1058,6 +1095,7 @@ namespace sds::clipboard::wl {
       zwlr_data_control_offer_v1 *current_offer_proxy_ = nullptr;
 
       std::uint64_t generation_ = 1;
+      std::uint64_t max_generation_ = 1;
       bool owning_ = false;
       std::shared_ptr<const owned_t> owned_;
       std::string active_source_marker_;
@@ -1092,6 +1130,18 @@ namespace sds::clipboard::wl {
       pending_own_markers.pop_front();
     }
     pending_own_markers.emplace_back(std::move(marker_mime), std::move(owned));
+  }
+
+  std::shared_ptr<owned_t> own_selection_tracker_t::find_own_offer(std::string_view marker_mime) const {
+    if (marker_mime.empty()) {
+      return nullptr;
+    }
+    for (const auto &entry : pending_own_markers) {
+      if (entry.first == marker_mime) {
+        return entry.second;
+      }
+    }
+    return nullptr;
   }
 
   void own_selection_tracker_t::update_own_offer(std::string_view marker_mime, std::shared_ptr<owned_t> updated) {
@@ -1135,17 +1185,82 @@ namespace sds::clipboard::wl {
     return std::nullopt;
   }
 
+  own_echo_action_e classify_own_selection_echo(
+    bool owning,
+    bool has_source,
+    std::string_view active_source_marker,
+    const std::shared_ptr<owned_t> &matched_owned
+  ) {
+    if (!has_source || active_source_marker.empty()) {
+      return own_echo_action_e::discard_superseded;
+    }
+    if (owning) {
+      if (matched_owned == nullptr || matched_owned->marker_mime == active_source_marker) {
+        return own_echo_action_e::keep_active;
+      }
+      return own_echo_action_e::discard_superseded;
+    }
+    if (
+      matched_owned != nullptr &&
+      matched_owned->marker_mime == active_source_marker &&
+      (!matched_owned->lazy || !matched_owned->lazy->failed)
+    ) {
+      return own_echo_action_e::restore_owned;
+    }
+    return own_echo_action_e::discard_superseded;
+  }
+
   bool should_restore_own_selection(
     bool owning,
     bool has_source,
     std::string_view active_source_marker,
     const std::shared_ptr<owned_t> &matched_owned
   ) {
-    return !owning &&
-           has_source &&
-           !active_source_marker.empty() &&
-           matched_owned != nullptr &&
-           matched_owned->marker_mime == active_source_marker;
+    return classify_own_selection_echo(owning, has_source, active_source_marker, matched_owned) == own_echo_action_e::restore_owned;
+  }
+
+  std::shared_ptr<const owned_t> resolve_active_lazy_offer(
+    std::string_view offer_id,
+    bool owning,
+    const std::shared_ptr<const owned_t> &owned,
+    bool has_source,
+    std::string_view active_source_marker,
+    const own_selection_tracker_t &tracker
+  ) {
+    if (offer_id.empty()) {
+      return nullptr;
+    }
+    if (owning && owned && owned->lazy && owned->lazy->offer_id == offer_id) {
+      return owned;
+    }
+    if (!owning && has_source && !active_source_marker.empty()) {
+      if (auto pending = tracker.find_own_offer(active_source_marker); pending && pending->lazy && pending->lazy->offer_id == offer_id) {
+        return pending;
+      }
+    }
+    return nullptr;
+  }
+
+  bool should_retire_owned_clipboard(
+    std::uint64_t target_generation,
+    bool owning,
+    const std::shared_ptr<const owned_t> &owned,
+    bool has_source,
+    std::string_view active_source_marker,
+    const own_selection_tracker_t &tracker
+  ) {
+    if (target_generation == 0) {
+      return false;
+    }
+    if (owning && owned && owned->generation == target_generation && (owned->item.file_offer || owned->lazy)) {
+      return true;
+    }
+    if (!owning && has_source && !active_source_marker.empty()) {
+      if (auto pending = tracker.find_own_offer(active_source_marker); pending && pending->generation == target_generation && (pending->item.file_offer || pending->lazy)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   std::unique_ptr<backend_t> make_backend() {

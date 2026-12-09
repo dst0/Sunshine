@@ -1081,7 +1081,14 @@ namespace platf {
       ec = impersonate_current_user(user_token, [&]() {
         std::wstring env_block = create_environment_block(cloned_env);
         std::wstring wcmd = resolve_command_string(cmd, start_dir, user_token, creation_flags);
-        ret = CreateProcessAsUserW(user_token, nullptr, (LPWSTR) wcmd.c_str(), nullptr, nullptr, !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES), creation_flags, env_block.data(), start_dir.empty() ? nullptr : start_dir.c_str(), (LPSTARTUPINFOW) &startup_info, &process_info);
+        const BOOL inherit_handles = !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES);
+        const LPCWSTR start_dir_ptr = start_dir.empty() ? nullptr : start_dir.c_str();
+        std::wstring cmd_buf = wcmd;
+        ret = CreateProcessAsUserW(user_token, nullptr, cmd_buf.data(), nullptr, nullptr, inherit_handles, creation_flags, env_block.data(), start_dir_ptr, (LPSTARTUPINFOW) &startup_info, &process_info);
+        if (!ret && (creation_flags & CREATE_BREAKAWAY_FROM_JOB) && GetLastError() == ERROR_ACCESS_DENIED) {
+          cmd_buf = wcmd;
+          ret = CreateProcessAsUserW(user_token, nullptr, cmd_buf.data(), nullptr, nullptr, inherit_handles, creation_flags & ~CREATE_BREAKAWAY_FROM_JOB, env_block.data(), start_dir_ptr, (LPSTARTUPINFOW) &startup_info, &process_info);
+        }
       });
     }
     // Otherwise, launch the process using CreateProcessW()
@@ -1105,7 +1112,15 @@ namespace platf {
 
       std::wstring env_block = create_environment_block(cloned_env);
       std::wstring wcmd = resolve_command_string(cmd, start_dir, nullptr, creation_flags);
-      ret = CreateProcessW(nullptr, (LPWSTR) wcmd.c_str(), nullptr, nullptr, !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES), creation_flags, env_block.data(), start_dir.empty() ? nullptr : start_dir.c_str(), (LPSTARTUPINFOW) &startup_info, &process_info);
+      const BOOL inherit_handles = !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES);
+      const LPCWSTR start_dir_ptr = start_dir.empty() ? nullptr : start_dir.c_str();
+      std::wstring cmd_buf = wcmd;
+      ret = CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, inherit_handles, creation_flags, env_block.data(), start_dir_ptr, (LPSTARTUPINFOW) &startup_info, &process_info);
+      if (!ret && (creation_flags & CREATE_BREAKAWAY_FROM_JOB) && GetLastError() == ERROR_ACCESS_DENIED) {
+        // Retry without CREATE_BREAKAWAY_FROM_JOB when running inside a Job Object that disallows breakaway (e.g. CI runners).
+        cmd_buf = wcmd;
+        ret = CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, inherit_handles, creation_flags & ~CREATE_BREAKAWAY_FROM_JOB, env_block.data(), start_dir_ptr, (LPSTARTUPINFOW) &startup_info, &process_info);
+      }
     }
 
     // Use the results of the launch to create a bp::child object

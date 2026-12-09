@@ -32,6 +32,12 @@ if(SUNSHINE_LLVM_COVERAGE)
 else()
     set(CMAKE_CXX_FLAGS "-fprofile-arcs -ftest-coverage -ggdb -O0")
     set(CMAKE_C_FLAGS "-fprofile-arcs -ftest-coverage -ggdb -O0")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        string(APPEND CMAKE_CXX_FLAGS " -fprofile-update=prefer-atomic")
+    endif()
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        string(APPEND CMAKE_C_FLAGS " -fprofile-update=prefer-atomic")
+    endif()
 endif()
 
 set(SUNSHINE_TEST_GCOV_ROOT

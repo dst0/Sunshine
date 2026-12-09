@@ -16,6 +16,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -977,7 +978,7 @@ TEST_F(PairingSessionRegistryTest, ConcurrentInsertionAndCancellationLeaveConsis
   for (std::size_t index = 0; index < session_count; ++index) {
     workers.emplace_back([index, &successful_cancellations]() {
       std::string pairing_id;
-      if (insert_pair_session(pending_session(std::format("concurrent-{}", index), "Client", "192.0.2.10"), pairing_id) == pair_session_insert_e::ADDED && cancel_pairing(pairing_id)) {
+      if (insert_pair_session(pending_session(std::format("concurrent-{}", index), "Client", std::format("192.0.2.{}", 10 + index)), pairing_id) == pair_session_insert_e::ADDED && cancel_pairing(pairing_id)) {
         ++successful_cancellations;
       }
     });
@@ -989,6 +990,31 @@ TEST_F(PairingSessionRegistryTest, ConcurrentInsertionAndCancellationLeaveConsis
 }
 
 namespace {
+  /**
+   * @brief Check whether binding additional `127.0.0.2..max_last_octet` loopback aliases succeeds on this host.
+   *
+   * macOS and FreeBSD `lo0` only configure `127.0.0.1` by default (`EADDRNOTAVAIL` on `.2+`).
+   *
+   * @param max_last_octet Highest `127.0.0.x` last octet required by the caller.
+   * @return True when every tested loopback alias can be bound.
+   */
+  bool loopback_aliases_available(int max_last_octet = 9) {
+    boost::asio::io_context io;
+    for (int octet = 2; octet <= max_last_octet; ++octet) {
+      boost::asio::ip::tcp::socket probe {io};
+      boost::system::error_code ec;
+      probe.open(boost::asio::ip::tcp::v4(), ec);
+      if (ec) {
+        return false;
+      }
+      probe.bind({boost::asio::ip::make_address(std::format("127.0.0.{}", octet)), 0}, ec);
+      if (ec) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * @brief Keep-alive holders: each repeatedly sends `GET /sds` (a keep-alive 404 on the plain
    *        server) from a loopback alias and reconnects whenever the server closes it.
@@ -1040,8 +1066,16 @@ namespace {
         std::size_t responses = 0;
         std::array<char, 1024> buffer {};
         while (!stop.stop_requested()) {
-          boost::asio::write(socket, boost::asio::buffer(std::string_view {"GET /sds HTTP/1.1\r\nHost: localhost\r\n\r\n"}), ec);
-          if (ec || socket.read_some(boost::asio::buffer(buffer), ec) == 0 || ec) {
+          bool ok = false;
+          {
+            request_slots_.acquire();
+            auto release_slot = util::fail_guard([this]() {
+              request_slots_.release();
+            });
+            boost::asio::write(socket, boost::asio::buffer(std::string_view {"GET /sds HTTP/1.1\r\nHost: localhost\r\n\r\n"}), ec);
+            ok = !ec && socket.read_some(boost::asio::buffer(buffer), ec) != 0 && !ec;
+          }
+          if (!ok) {
             break;
           }
           ++responses;
@@ -1056,6 +1090,7 @@ namespace {
       }
     }
 
+    std::counting_semaphore<4> request_slots_ {4};  ///< Bounds concurrent in-flight `/sds` requests so idle keep-alive slots remain unprotected under slow emulation.
     std::vector<std::jthread> threads_;  ///< Holder threads.
   };
 
@@ -1166,6 +1201,9 @@ namespace {
 }  // namespace
 
 TEST_F(PairingConnectionAttackTest, KeepAliveHoldersOnLoopbackAliasesCannotBlockPairing) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // Eight keep-alive holders on each of four loopback aliases used to fill the whole pool.
   keep_alive_holders_t holders {port_, alias_holders(8), std::chrono::milliseconds {300}};
   std::this_thread::sleep_for(std::chrono::milliseconds {700});
@@ -1178,6 +1216,9 @@ TEST_F(PairingConnectionAttackTest, KeepAliveHoldersOnLoopbackAliasesCannotBlock
 }
 
 TEST_F(PairingMultiAddressAttackTest, PendingPairingSurvivesAMultiAddressKeepAliveAttack) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   keep_alive_holders_t holders {port_, alias_holders(6), std::chrono::milliseconds {20}};
   std::this_thread::sleep_for(std::chrono::milliseconds {500});
 
@@ -1298,6 +1339,9 @@ TEST_F(PairingConnectionAttackTest, ANewerRequestFromTheSameHostReplacesItsOldes
 }
 
 TEST_F(PairingConnectionAttackTest, AParkedPairingRequestSurvivesAFloodFromItsOwnSource) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // The pairing request waits for the PIN; every loopback alias counts as the same source.
   auto response = std::async(std::launch::async, [this]() {
     return request(server_certificate_target("flooded"));
@@ -1329,12 +1373,16 @@ TEST_F(PairingShortContentTimeoutTest, AParkedPairingRequestOutlivesTheContentTi
 }
 
 TEST_F(PairingMultiAddressAttackTest, StalledRequestFloodFromManyAliasesNeverRefusesPairing) {
+  if (!loopback_aliases_available(9)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // Plain HTTP has no handshake; eight addresses (more than twice the pool) keep opening sockets
   // that stall in the middle of a request head. Such a socket is not busy, so it is displaced.
   std::atomic_size_t opened {0};
   std::jthread flood {[this, &opened](const std::stop_token &token) {
     boost::asio::io_context io;
     std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+    auto next_tick = std::chrono::steady_clock::now();
     for (std::size_t i = 0; !token.stop_requested(); ++i) {
       auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
       boost::system::error_code ec;
@@ -1347,9 +1395,17 @@ TEST_F(PairingMultiAddressAttackTest, StalledRequestFloodFromManyAliasesNeverRef
         ++opened;
       }
       if (held.size() > 400) {
+        boost::system::error_code ignored;
+        for (std::size_t idx = 0; idx < 200; ++idx) {
+          held[idx]->set_option(boost::asio::socket_base::linger(true, 0), ignored);
+          held[idx]->close(ignored);
+        }
         held.erase(held.begin(), held.begin() + 200);
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds {2});
+      next_tick += std::chrono::milliseconds {2};
+      if (std::chrono::steady_clock::now() < next_tick) {
+        std::this_thread::sleep_until(next_tick);
+      }
     }
   }};
   std::this_thread::sleep_for(std::chrono::milliseconds {500});
@@ -1410,6 +1466,9 @@ namespace {
 }  // namespace
 
 TEST_F(PairingProtectedFloodTest, ProtectedFloodAndAConnectLoopNeverLockOutAPairingUser) {
+  if (!loopback_aliases_available(6)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // Four addresses fill the pool with running handlers (protected); a fifth connects and closes
   // in a loop.
   boost::asio::io_context io;

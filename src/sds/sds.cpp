@@ -1440,7 +1440,7 @@ namespace sds {
        * @param respond Completion callback.
        */
       void clipboard_put(const client_t &client, request_t request, const authority_t &authority, reply_fn respond) {
-        const auto reservation = reserve_work(client.cert, request.body.capacity());
+        const auto reservation = reserve_work(client.cert, request.body.size());
         if (!reservation) {
           admission_rejected(respond);
           return;
@@ -1512,8 +1512,8 @@ namespace sds {
           respond(reply_t::failure(415, "unsupported_media_type", "file clipboard requires application/json"));
           return;
         }
-        const auto reservation = reserve_work(client.cert, put ? request.body.capacity() : baseline ? 0 :
-                                                                                                      file_clipboard::wire_max);
+        const auto reservation = reserve_work(client.cert, put ? request.body.size() : baseline ? 0 :
+                                                                                                  file_clipboard::wire_max);
         if (!reservation) {
           admission_rejected(respond);
           return;
@@ -1682,7 +1682,7 @@ namespace sds {
           return;
         }
 
-        const auto reservation = reserve_work(client.cert, request.body.capacity());
+        const auto reservation = reserve_work(client.cert, request.body.size());
         if (!reservation) {
           admission_rejected(respond);
           return;
@@ -2278,7 +2278,7 @@ namespace sds {
           }
         }
 
-        const auto reservation = reserve_work(client.cert, op == op_e::clipboard_offer_entry_chunk ? request.body.capacity() : 0);
+        const auto reservation = reserve_work(client.cert, op == op_e::clipboard_offer_entry_chunk ? request.body.size() : 0);
         if (!reservation) {
           admission_rejected(respond);
           return;
@@ -2592,7 +2592,7 @@ namespace sds {
           return;
         }
 
-        const auto reservation = reserve_work(client.cert, op == op_e::drop_chunk ? request.body.capacity() : 0);
+        const auto reservation = reserve_work(client.cert, op == op_e::drop_chunk ? request.body.size() : 0);
         if (!reservation) {
           admission_rejected(respond);
           return;
