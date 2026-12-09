@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <cmath>
 #include <deque>
 #include <filesystem>
 #include <list>
@@ -1559,6 +1560,9 @@ namespace video {
     int last_probed_config_hevc_mode = -1;
     int last_probed_config_av1_mode = -1;
     probe_snapshot_t default_probe_snapshot;
+#ifdef SUNSHINE_TESTS
+    std::function<int()> test_probe_encoders_override;
+#endif
 
     void capture_default_snapshot_unlocked(const std::string &render_device) {
       if (!chosen_encoder) {
@@ -1808,6 +1812,7 @@ namespace video {
 
     // Get all the monitor names now, rather than at boot, to
     // get the most up-to-date list available monitors
+    bool any_tile_refinement = capture_ctxs.front().config.tile_refinement;
     std::vector<std::string> display_names;
     int display_p = -1;
     refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
@@ -1921,7 +1926,7 @@ namespace video {
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
 
-      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &artificial_reinit](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &artificial_reinit, &any_tile_refinement](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
           if (!capture_ctx->images->running()) {
             capture_ctx = capture_ctxs.erase(capture_ctx);
@@ -1941,11 +1946,21 @@ namespace video {
         }
 
         while (capture_ctx_queue->peek()) {
-          capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
+          auto next_ctx = capture_ctx_queue->pop();
+          if (next_ctx) {
+            if (next_ctx->config.tile_refinement && !any_tile_refinement) {
+              any_tile_refinement = true;
+              artificial_reinit = true;
+            }
+            capture_ctxs.emplace_back(std::move(*next_ctx));
+          }
         }
 
         if (switch_display_event->peek()) {
           artificial_reinit = true;
+        }
+
+        if (artificial_reinit) {
           return false;
         }
 
@@ -2007,7 +2022,9 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+              config_t display_cfg = capture_ctxs.empty() ? config_t {} : capture_ctxs.front().config;
+              display_cfg.tile_refinement = any_tile_refinement;
+              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], display_cfg);
               if (disp) {
                 break;
               }
@@ -2753,26 +2770,200 @@ namespace video {
     return nullptr;
   }
 
+  bool scale_bgra_for_tile_refinement(
+    const std::uint8_t *src_bgra,
+    int src_stride,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
+    std::vector<std::uint8_t> &scratch,
+    std::optional<std::array<int, 4>> *cursor_xywh
+  ) {
+    if (!src_bgra || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 || src_w > 16384 || src_h > 16384 || dst_w > 16384 || dst_h > 16384 || src_stride < src_w * 4) {
+      return false;
+    }
+
+    const double scale = std::min(
+      static_cast<double>(dst_w) / static_cast<double>(src_w),
+      static_cast<double>(dst_h) / static_cast<double>(src_h)
+    );
+    const int scaled_w = std::clamp(static_cast<int>(std::lround(static_cast<double>(src_w) * scale)), 1, dst_w);
+    const int scaled_h = std::clamp(static_cast<int>(std::lround(static_cast<double>(src_h) * scale)), 1, dst_h);
+    const int offset_x = (dst_w - scaled_w) / 2;
+    const int offset_y = (dst_h - scaled_h) / 2;
+
+    const std::size_t dst_row_bytes = static_cast<std::size_t>(dst_w) * 4u;
+    const std::size_t total_bytes = dst_row_bytes * static_cast<std::size_t>(dst_h);
+    scratch.resize(total_bytes);
+
+    const auto fill_black_pixels = [](std::uint8_t *row, int start_x, int end_x) {
+      for (int x = start_x; x < end_x; ++x) {
+        std::uint8_t *p = row + static_cast<std::size_t>(x) * 4u;
+        p[0] = 0;
+        p[1] = 0;
+        p[2] = 0;
+        p[3] = 255;
+      }
+    };
+
+    for (int y = 0; y < offset_y; ++y) {
+      fill_black_pixels(scratch.data() + static_cast<std::size_t>(y) * dst_row_bytes, 0, dst_w);
+    }
+    for (int y = offset_y + scaled_h; y < dst_h; ++y) {
+      fill_black_pixels(scratch.data() + static_cast<std::size_t>(y) * dst_row_bytes, 0, dst_w);
+    }
+
+    std::vector<int> x0_tab(static_cast<std::size_t>(scaled_w));
+    std::vector<int> x1_tab(static_cast<std::size_t>(scaled_w));
+    std::vector<int> wx_tab(static_cast<std::size_t>(scaled_w));
+    for (int dx = 0; dx < scaled_w; ++dx) {
+      const double fx = ((static_cast<double>(dx) + 0.5) * static_cast<double>(src_w) / static_cast<double>(scaled_w)) - 0.5;
+      if (fx <= 0.0) {
+        x0_tab[static_cast<std::size_t>(dx)] = 0;
+        x1_tab[static_cast<std::size_t>(dx)] = 0;
+        wx_tab[static_cast<std::size_t>(dx)] = 0;
+      } else if (fx >= static_cast<double>(src_w - 1)) {
+        x0_tab[static_cast<std::size_t>(dx)] = src_w - 1;
+        x1_tab[static_cast<std::size_t>(dx)] = src_w - 1;
+        wx_tab[static_cast<std::size_t>(dx)] = 0;
+      } else {
+        const int ix = static_cast<int>(fx);
+        x0_tab[static_cast<std::size_t>(dx)] = ix;
+        x1_tab[static_cast<std::size_t>(dx)] = std::min(ix + 1, src_w - 1);
+        wx_tab[static_cast<std::size_t>(dx)] = std::clamp(static_cast<int>((fx - static_cast<double>(ix)) * 256.0 + 0.5), 0, 256);
+      }
+    }
+
+    for (int dy = 0; dy < scaled_h; ++dy) {
+      int y0 = 0;
+      int y1 = 0;
+      int wy = 0;
+      const double fy = ((static_cast<double>(dy) + 0.5) * static_cast<double>(src_h) / static_cast<double>(scaled_h)) - 0.5;
+      if (fy <= 0.0) {
+        y0 = 0;
+        y1 = 0;
+        wy = 0;
+      } else if (fy >= static_cast<double>(src_h - 1)) {
+        y0 = src_h - 1;
+        y1 = src_h - 1;
+        wy = 0;
+      } else {
+        const int iy = static_cast<int>(fy);
+        y0 = iy;
+        y1 = std::min(iy + 1, src_h - 1);
+        wy = std::clamp(static_cast<int>((fy - static_cast<double>(iy)) * 256.0 + 0.5), 0, 256);
+      }
+      const int wy_inv = 256 - wy;
+
+      const std::uint8_t *row0 = src_bgra + static_cast<std::size_t>(y0) * static_cast<std::size_t>(src_stride);
+      const std::uint8_t *row1 = src_bgra + static_cast<std::size_t>(y1) * static_cast<std::size_t>(src_stride);
+      std::uint8_t *dst_row = scratch.data() + static_cast<std::size_t>(offset_y + dy) * dst_row_bytes;
+
+      if (offset_x > 0) {
+        fill_black_pixels(dst_row, 0, offset_x);
+      }
+      if (offset_x + scaled_w < dst_w) {
+        fill_black_pixels(dst_row, offset_x + scaled_w, dst_w);
+      }
+
+      for (int dx = 0; dx < scaled_w; ++dx) {
+        const std::size_t idx = static_cast<std::size_t>(dx);
+        const std::size_t sx0 = static_cast<std::size_t>(x0_tab[idx]) * 4u;
+        const std::size_t sx1 = static_cast<std::size_t>(x1_tab[idx]) * 4u;
+        const int wx = wx_tab[idx];
+        const int wx_inv = 256 - wx;
+        const int w00 = wx_inv * wy_inv;
+        const int w10 = wx * wy_inv;
+        const int w01 = wx_inv * wy;
+        const int w11 = wx * wy;
+        std::uint8_t *out = dst_row + static_cast<std::size_t>(offset_x + dx) * 4u;
+        out[0] = static_cast<std::uint8_t>((row0[sx0 + 0] * w00 + row0[sx1 + 0] * w10 + row1[sx0 + 0] * w01 + row1[sx1 + 0] * w11 + 32768) >> 16);
+        out[1] = static_cast<std::uint8_t>((row0[sx0 + 1] * w00 + row0[sx1 + 1] * w10 + row1[sx0 + 1] * w01 + row1[sx1 + 1] * w11 + 32768) >> 16);
+        out[2] = static_cast<std::uint8_t>((row0[sx0 + 2] * w00 + row0[sx1 + 2] * w10 + row1[sx0 + 2] * w01 + row1[sx1 + 2] * w11 + 32768) >> 16);
+        out[3] = 255;
+      }
+    }
+
+    if (cursor_xywh && cursor_xywh->has_value()) {
+      const auto [cx, cy, cw, ch] = **cursor_xywh;
+      if (cw <= 0 || ch <= 0) {
+        cursor_xywh->reset();
+      } else {
+        const double max_x = static_cast<double>(dst_w);
+        const double max_y = static_cast<double>(dst_h);
+        const double off_x = static_cast<double>(offset_x);
+        const double off_y = static_cast<double>(offset_y);
+        const int x0 = static_cast<int>(std::clamp(off_x + std::floor(static_cast<double>(cx) * scale), 0.0, max_x));
+        const int y0 = static_cast<int>(std::clamp(off_y + std::floor(static_cast<double>(cy) * scale), 0.0, max_y));
+        const int x1 = static_cast<int>(std::clamp(off_x + std::ceil((static_cast<double>(cx) + static_cast<double>(cw)) * scale), 0.0, max_x));
+        const int y1 = static_cast<int>(std::clamp(off_y + std::ceil((static_cast<double>(cy) + static_cast<double>(ch)) * scale), 0.0, max_y));
+        if (x1 > x0 && y1 > y0) {
+          *cursor_xywh = std::array<int, 4> {x0, y0, x1 - x0, y1 - y0};
+        } else {
+          cursor_xywh->reset();
+        }
+      }
+    }
+
+    return true;
+  }
+
   /**
-   * @brief Safely tap a CPU-mapped BGRA capture image into the SDS tile refiner.
+   * @brief Safely tap a CPU-mapped or readback BGRA capture image into the SDS tile refiner.
    *
-   * Skips VRAM-only frames (`is_vram_only` / `data == nullptr`) and non-BGRA images without blocking.
+   * Skips frames with no CPU BGRA buffer (`!data` and `!cpu_bgra_data`) without blocking, and scales
+   * into `scratch` whenever the captured frame dimensions differ from the negotiated stream size.
+   *
+   * @param img Captured frame from the platform display backend.
+   * @param disp Active capture display (checked to skip torn mid-resize frames).
+   * @param stream_width Negotiated client stream width (`config.width`).
+   * @param stream_height Negotiated client stream height (`config.height`).
+   * @param scratch Reusable BGRA8 scratch buffer for resolution mismatch scaling.
    */
-  void tap_tile_refinement_frame(const platf::img_t &img, const platf::display_t *disp) {
+  void tap_tile_refinement_frame(
+    const platf::img_t &img,
+    const platf::display_t *disp,
+    int stream_width,
+    int stream_height,
+    std::vector<std::uint8_t> &scratch
+  ) {
     if (!sds::tile_refinement_wanted()) {
       return;
     }
-    if (img.is_vram_only || !img.data || img.pixel_pitch != 4 || img.width <= 0 || img.height <= 0 || img.row_pitch < img.width * 4) {
+    const bool has_direct_bgra = !img.is_vram_only && img.data != nullptr && img.pixel_pitch == 4;
+    const std::uint8_t *bgra = has_direct_bgra ? img.data : img.cpu_bgra_data;
+    const int row_pitch = has_direct_bgra ? img.row_pitch : img.cpu_bgra_row_pitch;
+    if (!bgra || img.width <= 0 || img.height <= 0 || row_pitch < img.width * 4) {
       return;
     }
     if (disp && (img.width != disp->width || img.height != disp->height)) {
       return;
     }
-    std::optional<sds::cursor_rect_t> cursor_rect;
-    if (img.has_cursor_rect && img.cursor_w > 0 && img.cursor_h > 0) {
-      cursor_rect = sds::cursor_rect_t {img.cursor_x, img.cursor_y, img.cursor_w, img.cursor_h};
+
+    const int target_w = stream_width > 0 ? stream_width : img.width;
+    const int target_h = stream_height > 0 ? stream_height : img.height;
+    if (img.width == target_w && img.height == target_h) {
+      std::optional<sds::cursor_rect_t> cursor_rect;
+      if (img.has_cursor_rect && img.cursor_w > 0 && img.cursor_h > 0) {
+        cursor_rect = sds::cursor_rect_t {img.cursor_x, img.cursor_y, img.cursor_w, img.cursor_h};
+      }
+      sds::submit_bgra_frame(bgra, row_pitch, img.width, img.height, cursor_rect);
+      return;
     }
-    sds::submit_bgra_frame(img.data, img.row_pitch, img.width, img.height, cursor_rect);
+
+    std::optional<std::array<int, 4>> cursor_xywh;
+    if (img.has_cursor_rect && img.cursor_w > 0 && img.cursor_h > 0) {
+      cursor_xywh = std::array<int, 4> {img.cursor_x, img.cursor_y, img.cursor_w, img.cursor_h};
+    }
+    if (!scale_bgra_for_tile_refinement(bgra, row_pitch, img.width, img.height, target_w, target_h, scratch, &cursor_xywh)) {
+      return;
+    }
+    std::optional<sds::cursor_rect_t> scaled_cursor;
+    if (cursor_xywh.has_value()) {
+      scaled_cursor = sds::cursor_rect_t {(*cursor_xywh)[0], (*cursor_xywh)[1], (*cursor_xywh)[2], (*cursor_xywh)[3]};
+    }
+    sds::submit_bgra_frame(scratch.data(), target_w * 4, target_w, target_h, scaled_cursor);
   }
 
   /**
@@ -2845,6 +3036,8 @@ namespace video {
       }
     }
 
+    std::vector<std::uint8_t> tile_refinement_scratch;
+
     while (true) {
       bool requested_idr_frame = false;
 
@@ -2869,7 +3062,7 @@ namespace video {
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
           frame_timestamp = img->frame_timestamp;
-          tap_tile_refinement_frame(*img, disp.get());
+          tap_tile_refinement_frame(*img, disp.get(), config.width, config.height, tile_refinement_scratch);
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
@@ -3152,6 +3345,7 @@ namespace video {
     }
 
     auto ec = platf::capture_e::ok;
+    std::vector<std::uint8_t> tile_refinement_scratch;
     while (encode_session_ctx_queue.running()) {
       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&captured_image, bool frame_captured) {
         while (encode_session_ctx_queue.peek()) {
@@ -3172,7 +3366,20 @@ namespace video {
         }
 
         if (frame_captured && captured_image) {
-          tap_tile_refinement_frame(*captured_image, disp.get());
+          int target_w = 0;
+          int target_h = 0;
+          for (const auto &ctx : synced_session_ctxs) {
+            if (ctx && ctx->config.tile_refinement) {
+              target_w = ctx->config.width;
+              target_h = ctx->config.height;
+              break;
+            }
+          }
+          if (target_w <= 0 && !synced_session_ctxs.empty() && synced_session_ctxs.front()) {
+            target_w = synced_session_ctxs.front()->config.width;
+            target_h = synced_session_ctxs.front()->config.height;
+          }
+          tap_tile_refinement_frame(*captured_image, disp.get(), target_w, target_h, tile_refinement_scratch);
         }
 
         KITTY_WHILE_LOOP(auto pos = std::begin(synced_sessions), pos != std::end(synced_sessions), {
@@ -3673,6 +3880,11 @@ namespace video {
       capture_lossless(std::move(mail), config);
       return;
     }
+    if (!chosen_encoder) {
+      BOOST_LOG(error) << "Cannot start compressed video capture: no active encoder has been probed"sv;
+      mail->event<bool>(mail::shutdown)->raise(true);
+      return;
+    }
     if (config.packed_ycocgr_mode == 0) {
       config.packed_ycocgr_mode = get_session_packed_ycocgr_mode();
     }
@@ -4012,6 +4224,16 @@ namespace video {
   }
 
   int probe_encoders() {
+#ifdef SUNSHINE_TESTS
+    std::function<int()> probe_override;
+    {
+      std::lock_guard lock(session_override_mutex);
+      probe_override = test_probe_encoders_override;
+    }
+    if (probe_override) {
+      return probe_override();
+    }
+#endif
     if (!allow_encoder_probing(display_device::enumerate_devices())) {
       // Error already logged
       return -1;
@@ -4287,6 +4509,31 @@ namespace video {
 
     return 0;
   }
+
+  bool has_chosen_encoder() {
+    return chosen_encoder != nullptr;
+  }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    encoder_t *get_chosen_encoder_for_test() {
+      return chosen_encoder;
+    }
+
+    encoder_t *get_software_encoder_for_test() {
+      return &software;
+    }
+
+    void set_chosen_encoder_for_test(encoder_t *encoder) {
+      chosen_encoder = encoder;
+    }
+
+    void set_probe_encoders_override_for_test(std::function<int()> fn) {
+      std::lock_guard lock(session_override_mutex);
+      test_probe_encoders_override = std::move(fn);
+    }
+  }  // namespace test_support
+#endif
 
   bool is_vaapi_encoder_active() {
     return last_encoder_probe_is_vaapi;

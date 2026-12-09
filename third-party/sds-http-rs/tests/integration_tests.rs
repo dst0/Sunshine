@@ -27,7 +27,8 @@ fn temp_dir(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("sds_http_rs_{name}_{}_{nanos}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("sds_http_rs_{name}_{}_{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -165,7 +166,11 @@ impl Drop for ReqCtx {
     }
 }
 
-extern "C" fn attach_control_cb(ud: *mut c_void, _conn: *mut c_void, control: *mut SdsHttpConnectionControl) {
+extern "C" fn attach_control_cb(
+    ud: *mut c_void,
+    _conn: *mut c_void,
+    control: *mut SdsHttpConnectionControl,
+) {
     let state = unsafe { &*(ud as *const TestServerState) };
     let shared = unsafe { (&*control).0.clone() };
     if state.authenticate_on_attach.load(Ordering::SeqCst) {
@@ -257,7 +262,10 @@ extern "C" fn create_req_cb(
         let name = unsafe { std::slice::from_raw_parts(hdr.name, hdr.name_len) };
         if name.eq_ignore_ascii_case(b"content-length") {
             let val = unsafe { std::slice::from_raw_parts(hdr.value, hdr.value_len) };
-            cl = std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            cl = std::str::from_utf8(val)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         }
     }
     Box::into_raw(Box::new(ReqCtx {
@@ -508,7 +516,9 @@ fn pq_tls13_only_rejects_tls12_and_classical_kx() {
 
         let hs_len = (body.len() as u32).to_be_bytes();
         let rec_len = ((body.len() + 4) as u16).to_be_bytes();
-        let mut record = vec![0x16, 0x03, 0x01, rec_len[0], rec_len[1], 0x01, hs_len[1], hs_len[2], hs_len[3]];
+        let mut record = vec![
+            0x16, 0x03, 0x01, rec_len[0], rec_len[1], 0x01, hs_len[1], hs_len[2], hs_len[3],
+        ];
         record.extend_from_slice(&body);
 
         tcp.write_all(&record).await.unwrap();
@@ -535,10 +545,8 @@ fn pq_tls13_only_rejects_tls12_and_classical_kx() {
 
     // 3. Classical TLS 1.3 client (X25519 + secp256r1 only, NO X25519MLKEM768) MUST fail handshake.
     let mut classical_provider = aws_lc_rs::default_provider();
-    classical_provider.kx_groups = vec![
-        aws_lc_rs::kx_group::X25519,
-        aws_lc_rs::kx_group::SECP256R1,
-    ];
+    classical_provider.kx_groups =
+        vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1];
     let classical_cfg = Arc::new(
         ClientConfig::builder_with_provider(Arc::new(classical_provider.clone()))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -736,7 +744,11 @@ fn mtls_rejects_missing_cert_mismatched_signature_and_calls_verify_failed() {
     assert_eq!(ok_resp.status_code, "200 OK");
     assert_eq!(srv.state.dispatched_count.load(Ordering::SeqCst), 1);
     drop(ok_cli);
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
 }
 
 #[test]
@@ -778,7 +790,12 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
         let _ = s.write_all(payload);
         let mut buf = [0u8; 64];
         let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "expected immediate close without body for {:?}", String::from_utf8_lossy(payload));
+        assert_eq!(
+            n,
+            0,
+            "expected immediate close without body for {:?}",
+            String::from_utf8_lossy(payload)
+        );
     }
     assert_eq!(srv.state.dispatched_count.load(Ordering::SeqCst), 0);
 
@@ -793,7 +810,9 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
     }
 
     // on_request_header rejects before body is read
-    srv.state.reject_header_if_body_gt.store(100, Ordering::SeqCst);
+    srv.state
+        .reject_header_if_body_gt
+        .store(100, Ordering::SeqCst);
     {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
         s.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 200\r\n\r\n")
@@ -816,7 +835,11 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
         let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
         assert_eq!(n, 0);
     }
-    assert!(wait_until(|| srv.state.live_requests.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_requests
+        .load(Ordering::SeqCst)
+        == 0));
 
     // Keep-alive multiple requests + async background reply releases per-request lease every cycle
     srv.state.delay_response_ms.store(30, Ordering::SeqCst);
@@ -838,7 +861,11 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
             .unwrap();
         assert_eq!(r.status_code, "200 OK");
         assert_eq!(r.body, payload.as_bytes());
-        assert!(wait_until(|| srv.state.live_requests.load(Ordering::SeqCst) == 0));
+        assert!(wait_until(|| srv
+            .state
+            .live_requests
+            .load(Ordering::SeqCst)
+            == 0));
         assert_eq!(srv.state.live_connections.load(Ordering::SeqCst), 1);
     }
 
@@ -848,8 +875,16 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
     assert!(client
         .request("GET", "/abort", &[], &[], 5, 5, 1024 * 1024)
         .is_err());
-    assert!(wait_until(|| srv.state.live_requests.load(Ordering::SeqCst) == 0));
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_requests
+        .load(Ordering::SeqCst)
+        == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
 
     // close_connection_after_response injects Connection: close and drops socket
     srv.state.abort_response.store(false, Ordering::SeqCst);
@@ -862,7 +897,11 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
         .headers
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close")));
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
 
     drop(client);
     srv.stop();
@@ -933,13 +972,16 @@ fn slowloris_header_drip_times_out_within_single_deadline() {
 /// Blocks until the peer closes `sock` (EOF or reset) or `limit` elapses; returns the wait.
 fn wait_for_peer_close(sock: &mut std::net::TcpStream, limit: Duration) -> Option<Duration> {
     let start = std::time::Instant::now();
-    sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
     let mut buf = [0u8; 256];
     while start.elapsed() < limit {
         match std::io::Read::read(sock, &mut buf) {
             Ok(0) => return Some(start.elapsed()),
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => return Some(start.elapsed()),
         }
     }
@@ -971,17 +1013,27 @@ fn silent_sockets_are_closed_by_the_handshake_and_first_byte_deadline() {
     // before the 5 s request timeout that used to bound it.
     let mut plain = RunningTestServer::start(settings(false), false);
     let mut silent = std::net::TcpStream::connect(("127.0.0.1", plain.port)).unwrap();
-    let waited = wait_for_peer_close(&mut silent, Duration::from_secs(4)).expect("silent plain socket stays open");
+    let waited = wait_for_peer_close(&mut silent, Duration::from_secs(4))
+        .expect("silent plain socket stays open");
     assert!(waited < Duration::from_secs(2), "closed after {waited:?}");
-    assert!(wait_until(|| plain.state.errors.lock().unwrap().contains(&ErrorKind::TimedOut)));
+    assert!(wait_until(|| plain
+        .state
+        .errors
+        .lock()
+        .unwrap()
+        .contains(&ErrorKind::TimedOut)));
     assert_eq!(plain.state.dispatched_count.load(Ordering::SeqCst), 0);
 
     // The deadline only covers the first request: an idle keep-alive gap longer than it is fine.
     let mut keep_alive = std::net::TcpStream::connect(("127.0.0.1", plain.port)).unwrap();
-    keep_alive.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    keep_alive
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let mut buf = [0u8; 256];
     for _ in 0..2 {
-        keep_alive.write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        keep_alive
+            .write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
         let n = std::io::Read::read(&mut keep_alive, &mut buf).unwrap();
         assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
         thread::sleep(Duration::from_millis(700));
@@ -992,9 +1044,14 @@ fn silent_sockets_are_closed_by_the_handshake_and_first_byte_deadline() {
     // HTTPS: a TCP peer that never sends a ClientHello is dropped by the handshake deadline.
     let mut tls = RunningTestServer::start(settings(true), false);
     let mut no_hello = std::net::TcpStream::connect(("127.0.0.1", tls.port)).unwrap();
-    let waited = wait_for_peer_close(&mut no_hello, Duration::from_secs(4)).expect("silent TLS socket stays open");
+    let waited = wait_for_peer_close(&mut no_hello, Duration::from_secs(4))
+        .expect("silent TLS socket stays open");
     assert!(waited < Duration::from_secs(2), "closed after {waited:?}");
-    assert!(wait_until(|| tls.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| tls
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
     assert_eq!(tls.state.dispatched_count.load(Ordering::SeqCst), 0);
     tls.stop();
 }
@@ -1008,7 +1065,10 @@ fn keep_alive_until_closed(port: u16, gap: Duration, limit: Duration) -> (usize,
     let mut answered = 0;
     let mut buf = [0u8; 512];
     while start.elapsed() < limit {
-        if sock.write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n").is_err() {
+        if sock
+            .write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .is_err()
+        {
             return (answered, true);
         }
         match std::io::Read::read(&mut sock, &mut buf) {
@@ -1045,18 +1105,39 @@ fn unauthenticated_connections_hit_the_lifetime_cap_and_can_be_evicted() {
 
     // Keep-alive requests do not extend an unauthenticated connection past its lifetime.
     let start = std::time::Instant::now();
-    let (answered, closed) = keep_alive_until_closed(srv.port, Duration::from_millis(150), Duration::from_secs(4));
-    assert!(closed, "an unauthenticated keep-alive holder must be closed");
-    assert!(start.elapsed() < Duration::from_secs(2), "closed after {:?}", start.elapsed());
+    let (answered, closed) =
+        keep_alive_until_closed(srv.port, Duration::from_millis(150), Duration::from_secs(4));
+    assert!(
+        closed,
+        "an unauthenticated keep-alive holder must be closed"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "closed after {:?}",
+        start.elapsed()
+    );
     assert!(answered >= 1 && answered <= 6, "{answered} responses");
-    assert!(wait_until(|| srv.state.errors.lock().unwrap().contains(&ErrorKind::TimedOut)));
+    assert!(wait_until(|| srv
+        .state
+        .errors
+        .lock()
+        .unwrap()
+        .contains(&ErrorKind::TimedOut)));
 
     // Once the embedder marks it authenticated, the cap no longer applies.
-    srv.state.authenticate_on_attach.store(true, Ordering::SeqCst);
-    let (answered, closed) = keep_alive_until_closed(srv.port, Duration::from_millis(150), Duration::from_millis(1500));
+    srv.state
+        .authenticate_on_attach
+        .store(true, Ordering::SeqCst);
+    let (answered, closed) = keep_alive_until_closed(
+        srv.port,
+        Duration::from_millis(150),
+        Duration::from_millis(1500),
+    );
     assert!(!closed, "an authenticated connection keeps its keep-alive");
     assert!(answered >= 6, "{answered} responses");
-    srv.state.authenticate_on_attach.store(false, Ordering::SeqCst);
+    srv.state
+        .authenticate_on_attach
+        .store(false, Ordering::SeqCst);
 
     // Admission control can evict a connection at any time through its control handle.
     let mut victim = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
@@ -1065,9 +1146,18 @@ fn unauthenticated_connections_hit_the_lifetime_cap_and_can_be_evicted() {
     assert!(!control.is_closed());
     let start = std::time::Instant::now();
     control.close();
-    let waited = wait_for_peer_close(&mut victim, Duration::from_secs(3)).expect("evicted socket stays open");
-    assert!(waited < Duration::from_secs(1), "closed after {waited:?} (started {:?} ago)", start.elapsed());
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    let waited = wait_for_peer_close(&mut victim, Duration::from_secs(3))
+        .expect("evicted socket stays open");
+    assert!(
+        waited < Duration::from_secs(1),
+        "closed after {waited:?} (started {:?} ago)",
+        start.elapsed()
+    );
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
     srv.stop();
 }
 
@@ -1095,53 +1185,100 @@ fn parked_responses_outlive_the_content_timeout_and_die_with_their_client() {
 
     // A parked response may take longer than timeout_content, and its connection counts as busy.
     let mut client = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
-    client.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    client
+        .write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
     assert!(wait_until(|| srv.state.parked.lock().unwrap().len() == 1));
     let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
-    assert!(control.is_busy(), "a request waiting for its response is in flight");
+    assert!(
+        control.is_busy(),
+        "a request waiting for its response is in flight"
+    );
     thread::sleep(Duration::from_millis(1600));
     let parked = srv.state.parked.lock().unwrap().pop().unwrap();
-    parked.send(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(), false);
-    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    parked.send(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        false,
+    );
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let mut buf = [0u8; 256];
     let n = std::io::Read::read(&mut client, &mut buf).unwrap();
-    assert!(buf[..n].starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&buf[..n]));
-    assert!(wait_until(|| !control.is_busy()), "an idle keep-alive connection is not busy");
+    assert!(
+        buf[..n].starts_with(b"HTTP/1.1 200"),
+        "{:?}",
+        String::from_utf8_lossy(&buf[..n])
+    );
+    assert!(
+        wait_until(|| !control.is_busy()),
+        "an idle keep-alive connection is not busy"
+    );
     drop(client);
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
 
     // A client that goes away while its response is parked releases the connection at once.
     let mut gone = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
-    gone.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    gone.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
     assert!(wait_until(|| srv.state.parked.lock().unwrap().len() == 1));
     let start = std::time::Instant::now();
     drop(gone);
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
-    assert!(start.elapsed() < Duration::from_millis(900), "released after {:?}", start.elapsed());
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
+    assert!(
+        start.elapsed() < Duration::from_millis(900),
+        "released after {:?}",
+        start.elapsed()
+    );
     assert!(srv.state.errors.lock().unwrap().contains(&ErrorKind::Eof));
     srv.state.parked.lock().unwrap().clear();
 
     // Writing the response is not protected either: a client that stops reading stays evictable.
     let mut slow_reader = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
-    slow_reader.write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    slow_reader
+        .write_all(b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
     assert!(wait_until(|| srv.state.parked.lock().unwrap().len() == 1));
     let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
     assert!(control.is_busy(), "a parked response is protected");
     let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n".to_vec();
     big.resize(big.len() + 16 * 1024 * 1024, b'x');
-    srv.state.parked.lock().unwrap().pop().unwrap().send(big, false);
+    srv.state
+        .parked
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .send(big, false);
     thread::sleep(Duration::from_millis(300));
-    assert!(!control.is_busy(), "a response being written (to a peer that does not read) is not protected");
+    assert!(
+        !control.is_busy(),
+        "a response being written (to a peer that does not read) is not protected"
+    );
     drop(slow_reader);
 
     // A client still sending its request is not busy: stalling the body keeps it evictable.
     let before = srv.state.controls.lock().unwrap().len();
     let mut slow = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
-    slow.write_all(b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nab").unwrap();
-    assert!(wait_until(|| srv.state.controls.lock().unwrap().len() > before));
+    slow.write_all(b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nab")
+        .unwrap();
+    assert!(wait_until(
+        || srv.state.controls.lock().unwrap().len() > before
+    ));
     let control = srv.state.controls.lock().unwrap().last().unwrap().clone();
     thread::sleep(Duration::from_millis(150));
-    assert!(!control.is_busy(), "a request still being received is not in flight");
+    assert!(
+        !control.is_busy(),
+        "a request still being received is not in flight"
+    );
     drop(slow);
     srv.stop();
 
@@ -1149,7 +1286,12 @@ fn parked_responses_outlive_the_content_timeout_and_die_with_their_client() {
     // otherwise protect a socket for the whole handshake deadline.
     let mut tls = RunningTestServer::start(settings(true), false);
     let mut stalled = std::net::TcpStream::connect(("127.0.0.1", tls.port)).unwrap();
-    assert!(wait_until(|| !tls.state.controls.lock().unwrap().is_empty()));
+    assert!(wait_until(|| !tls
+        .state
+        .controls
+        .lock()
+        .unwrap()
+        .is_empty()));
     let control = tls.state.controls.lock().unwrap().last().unwrap().clone();
     stalled.write_all(&[0x16, 0x03, 0x01]).unwrap();
     thread::sleep(Duration::from_millis(150));
@@ -1231,7 +1373,11 @@ fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
     assert!(!resp.headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("keep-alive")
     }));
-    assert!(wait_until(|| srv.state.live_connections.load(Ordering::SeqCst) == 0));
+    assert!(wait_until(|| srv
+        .state
+        .live_connections
+        .load(Ordering::SeqCst)
+        == 0));
     srv.stop();
 }
 
@@ -1424,11 +1570,7 @@ fn pq_tls13_http_upgrade_raw_binary_stream_and_backpressure() {
         }
     }
     extern "C" fn attach_body(_: *mut c_void, _: *mut c_void, _: *const u8, _: usize) {}
-    extern "C" fn dispatch_req(
-        ud: *mut c_void,
-        _: *mut c_void,
-        sender: *mut ResponseSenderHandle,
-    ) {
+    extern "C" fn dispatch_req(ud: *mut c_void, _: *mut c_void, sender: *mut ResponseSenderHandle) {
         let ctx = unsafe { &*(ud as *const Ctx) };
         let sender = unsafe { Box::from_raw(sender) };
         let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: sds-lossless-v1\r\n\r\n".to_vec();
@@ -1641,11 +1783,7 @@ fn upgrade_stream_closes_cleanly_on_server_shutdown_and_fires_on_closed_once() {
         let st = unsafe { &*(ud as *const State) };
         st.closed_count.fetch_add(1, Ordering::AcqRel);
     }
-    extern "C" fn dispatch_req(
-        ud: *mut c_void,
-        _: *mut c_void,
-        sender: *mut ResponseSenderHandle,
-    ) {
+    extern "C" fn dispatch_req(ud: *mut c_void, _: *mut c_void, sender: *mut ResponseSenderHandle) {
         let ctx = unsafe { &*(ud as *const Ctx) };
         let sender = unsafe { Box::from_raw(sender) };
         let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: sds-lossless-v1\r\n\r\n".to_vec();
@@ -1774,9 +1912,17 @@ fn link_local_peers_keep_their_scope() {
     assert_eq!(peer_address_string(&on_two), "fe80::1%2");
     assert_ne!(peer_address_string(&on_two), peer_address_string(&on_three));
     // Global and unscoped addresses are unchanged.
-    let global = SocketAddr::V6(SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4000, 0, 2));
+    let global = SocketAddr::V6(SocketAddrV6::new(
+        "2001:db8::1".parse().unwrap(),
+        4000,
+        0,
+        2,
+    ));
     assert_eq!(peer_address_string(&global), "2001:db8::1");
     let unscoped = SocketAddr::V6(SocketAddrV6::new(link_local, 4000, 0, 0));
     assert_eq!(peer_address_string(&unscoped), "fe80::1");
-    assert_eq!(peer_address_string(&"192.0.2.1:4000".parse().unwrap()), "192.0.2.1");
+    assert_eq!(
+        peer_address_string(&"192.0.2.1:4000".parse().unwrap()),
+        "192.0.2.1"
+    );
 }

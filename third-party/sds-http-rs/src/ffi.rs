@@ -116,17 +116,18 @@ pub struct SdsHttpServerCallbacks {
     pub drop_connection: Option<extern "C" fn(*mut c_void, *mut c_void)>,
     pub on_connection_accepted: Option<extern "C" fn(*mut c_void, *mut c_void) -> bool>,
     pub on_verify_client: Option<extern "C" fn(*mut c_void, u64, *const u8, usize) -> bool>,
-    pub on_verify_failed: Option<extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle)>,
+    pub on_verify_failed:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle)>,
     pub on_connection_authenticated: Option<extern "C" fn(*mut c_void, *mut c_void) -> bool>,
     pub create_request:
         Option<extern "C" fn(*mut c_void, *mut c_void, *const ServerRequestHeadFfi) -> *mut c_void>,
     pub drop_request: Option<extern "C" fn(*mut c_void, *mut c_void)>,
     pub on_request_header: Option<extern "C" fn(*mut c_void, *mut c_void) -> bool>,
     pub attach_request_body: Option<extern "C" fn(*mut c_void, *mut c_void, *const u8, usize)>,
-    pub dispatch_request: Option<extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle)>,
-    pub on_error: Option<
-        extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize),
-    >,
+    pub dispatch_request:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle)>,
+    pub on_error:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize)>,
     pub attach_connection_control:
         Option<extern "C" fn(*mut c_void, *mut c_void, *mut SdsHttpConnectionControl)>,
 }
@@ -244,7 +245,10 @@ pub unsafe extern "C" fn sds_http_header_vec_free(vec: SdsHttpHeaderVec) {
 /// # Safety
 /// If `raw_len > 0`, `raw` must point to `raw_len` valid bytes for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn sds_http_has_canonical_header_lines(raw: *const u8, raw_len: usize) -> bool {
+pub unsafe extern "C" fn sds_http_has_canonical_header_lines(
+    raw: *const u8,
+    raw_len: usize,
+) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let slice = unsafe { bytes_slice(raw, raw_len) };
         has_canonical_header_lines(slice)
@@ -380,14 +384,22 @@ pub unsafe extern "C" fn sds_http_server_create(
         let cfg = unsafe { &*config };
         let cbs = unsafe { &*callbacks };
 
-        let (Some(create_connection), Some(drop_connection), Some(create_request), Some(drop_request), Some(attach_request_body), Some(dispatch_request)) = (
+        let (
+            Some(create_connection),
+            Some(drop_connection),
+            Some(create_request),
+            Some(drop_request),
+            Some(attach_request_body),
+            Some(dispatch_request),
+        ) = (
             cbs.create_connection,
             cbs.drop_connection,
             cbs.create_request,
             cbs.drop_request,
             cbs.attach_request_body,
             cbs.dispatch_request,
-        ) else {
+        )
+        else {
             unsafe { write_out_error(out_error, "missing required server callback".into()) };
             return std::ptr::null_mut();
         };
@@ -646,7 +658,9 @@ pub unsafe extern "C" fn sds_http_raw_stream_release(stream: *mut SdsHttpRawStre
 /// # Safety
 /// `control` must be null or a handle passed to `attach_connection_control` not yet released.
 #[no_mangle]
-pub unsafe extern "C" fn sds_http_connection_control_close(control: *const SdsHttpConnectionControl) {
+pub unsafe extern "C" fn sds_http_connection_control_close(
+    control: *const SdsHttpConnectionControl,
+) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !control.is_null() {
             unsafe { (&*control).0.close() };
@@ -657,7 +671,9 @@ pub unsafe extern "C" fn sds_http_connection_control_close(control: *const SdsHt
 /// # Safety
 /// `control` must be null or a handle passed to `attach_connection_control` not yet released.
 #[no_mangle]
-pub unsafe extern "C" fn sds_http_connection_control_is_busy(control: *const SdsHttpConnectionControl) -> bool {
+pub unsafe extern "C" fn sds_http_connection_control_is_busy(
+    control: *const SdsHttpConnectionControl,
+) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if control.is_null() {
             return false;
@@ -670,7 +686,10 @@ pub unsafe extern "C" fn sds_http_connection_control_is_busy(control: *const Sds
 /// # Safety
 /// `sender` must be a live sender passed to `dispatch_request`, before the handler returns.
 #[no_mangle]
-pub unsafe extern "C" fn sds_http_response_set_wait_limit(sender: *const ResponseSenderHandle, wait_ms: u64) {
+pub unsafe extern "C" fn sds_http_response_set_wait_limit(
+    sender: *const ResponseSenderHandle,
+    wait_ms: u64,
+) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !sender.is_null() {
             unsafe { (&*sender).set_wait_limit_ms(wait_ms) };
@@ -694,7 +713,9 @@ pub unsafe extern "C" fn sds_http_connection_control_mark_authenticated(
 /// # Safety
 /// `control` must be null or a handle passed to `attach_connection_control`, released only once.
 #[no_mangle]
-pub unsafe extern "C" fn sds_http_connection_control_release(control: *mut SdsHttpConnectionControl) {
+pub unsafe extern "C" fn sds_http_connection_control_release(
+    control: *mut SdsHttpConnectionControl,
+) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !control.is_null() {
             unsafe { drop(Box::from_raw(control)) };
@@ -786,8 +807,7 @@ pub unsafe extern "C" fn sds_http_client_request(
         let cli = unsafe { &*client };
         let method_str =
             String::from_utf8_lossy(unsafe { bytes_slice(method, method_len) }).into_owned();
-        let path_str =
-            String::from_utf8_lossy(unsafe { bytes_slice(path, path_len) }).into_owned();
+        let path_str = String::from_utf8_lossy(unsafe { bytes_slice(path, path_len) }).into_owned();
 
         let hdr_slices = if headers.is_null() || header_count == 0 {
             &[]
@@ -796,7 +816,8 @@ pub unsafe extern "C" fn sds_http_client_request(
         };
         let mut hdr_pairs = Vec::with_capacity(hdr_slices.len());
         for h in hdr_slices {
-            let k = String::from_utf8_lossy(unsafe { bytes_slice(h.name, h.name_len) }).into_owned();
+            let k =
+                String::from_utf8_lossy(unsafe { bytes_slice(h.name, h.name_len) }).into_owned();
             let v =
                 String::from_utf8_lossy(unsafe { bytes_slice(h.value, h.value_len) }).into_owned();
             hdr_pairs.push((k, v));

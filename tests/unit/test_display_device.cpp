@@ -725,3 +725,110 @@ TEST(DisplayDeviceRevert, RedockRestoresPendingSettings) {
   EXPECT_GE(manager_ptr->progress().revert_calls, 2);
   EXPECT_TRUE(wait_until_revert_stops());
 }
+
+TEST(DisplayDeviceSessionResolutionOverride, SdsMatchResolutionFalseSuppressesModeChangesEvenWithSops) {
+  config::video_t video_config {};
+  video_config.dd.configuration_option = config_option_e::ensure_active;
+  video_config.dd.resolution_option = resolution_option_e::automatic;
+  video_config.dd.refresh_rate_option = refresh_rate_option_e::automatic;
+  video_config.dd.hdr_option = hdr_option_e::automatic;
+  video_config.dd.mode_remapping.mixed = {{"", "", "1280x720", "120"}};
+  video_config.output_name = "display-1";
+
+  rtsp_stream::launch_session_t session {};
+  session.width = 2560;
+  session.height = 1440;
+  session.fps = 120;
+  session.enable_sops = true;
+  session.enable_hdr = true;
+  session.sds_match_resolution = false;
+
+  const auto result = display_device::parse_configuration(video_config, session, true);
+  const auto &parsed = std::get<display_device::SingleDisplayConfiguration>(result);
+  EXPECT_EQ(parsed.m_device_id, "display-1");
+  EXPECT_EQ(parsed.m_device_prep, device_prep_t::EnsureActive);
+  EXPECT_FALSE(parsed.m_resolution.has_value());
+  EXPECT_FALSE(parsed.m_refresh_rate.has_value());
+#ifdef __APPLE__
+  EXPECT_FALSE(parsed.m_hdr_state.has_value());
+#else
+  EXPECT_EQ(parsed.m_hdr_state, hdr_state_e::Enabled);
+#endif
+}
+
+TEST(DisplayDeviceSessionResolutionOverride, SdsMatchResolutionTrueMatchesWithoutSopsAndPromotesDisabledConfig) {
+  config::video_t video_config {};
+  video_config.dd.configuration_option = config_option_e::verify_only;
+  video_config.dd.resolution_option = resolution_option_e::disabled;
+  video_config.dd.refresh_rate_option = refresh_rate_option_e::disabled;
+
+  rtsp_stream::launch_session_t session {};
+  session.width = 3440;
+  session.height = 1440;
+  session.fps = 100;
+  session.enable_sops = false;
+  session.sds_match_resolution = true;
+
+  const auto active_result = display_device::parse_configuration(video_config, session);
+  const auto &active_parsed = std::get<display_device::SingleDisplayConfiguration>(active_result);
+  EXPECT_EQ(active_parsed.m_resolution, (resolution_t {3440, 1440}));
+  EXPECT_EQ(active_parsed.m_refresh_rate, (display_device::FloatingPoint {rational_t {100, 1}}));
+
+  config::video_t disabled_config {};
+  disabled_config.dd.configuration_option = config_option_e::disabled;
+  disabled_config.dd.hdr_option = hdr_option_e::automatic;
+  disabled_config.output_name = "win-display";
+
+  const auto unpromoted = display_device::parse_configuration(disabled_config, session, false);
+  EXPECT_TRUE(std::holds_alternative<display_device::configuration_disabled_tag_t>(unpromoted));
+
+  const auto promoted = display_device::parse_configuration(disabled_config, session, true);
+  const auto &promoted_parsed = std::get<display_device::SingleDisplayConfiguration>(promoted);
+  EXPECT_EQ(promoted_parsed.m_device_id, "win-display");
+  EXPECT_EQ(promoted_parsed.m_device_prep, device_prep_t::VerifyOnly);
+  EXPECT_EQ(promoted_parsed.m_resolution, (resolution_t {3440, 1440}));
+  EXPECT_EQ(promoted_parsed.m_refresh_rate, (display_device::FloatingPoint {rational_t {100, 1}}));
+  EXPECT_FALSE(promoted_parsed.m_hdr_state.has_value());
+}
+
+TEST(DisplayDeviceSessionResolutionOverride, DisconnectRevertAndActiveResolutionQueriesHonorSessionFlags) {
+  EXPECT_FALSE(display_device::should_revert_on_disconnect(false, true, std::nullopt, std::nullopt));
+  EXPECT_TRUE(display_device::should_revert_on_disconnect(true, true, std::nullopt, std::nullopt));
+  EXPECT_TRUE(display_device::should_revert_on_disconnect(false, false, std::nullopt, std::nullopt));
+  EXPECT_TRUE(display_device::should_revert_on_disconnect(false, true, true, std::nullopt));
+  EXPECT_TRUE(display_device::should_revert_on_disconnect(false, true, true, true));
+  EXPECT_FALSE(display_device::should_revert_on_disconnect(true, false, true, false));
+
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  const auto persistence = display_device::test_make_watched_persistence();
+  auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+  auto *manager_ptr = manager.get();
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  EXPECT_FALSE(display_device::query_active_resolution().has_value());
+
+  display_device::EnumeratedDevice primary_dev {
+    .m_device_id = "id-primary",
+    .m_display_name = "\\\\.\\DISPLAY1",
+    .m_friendly_name = "Primary Monitor",
+    .m_info = display_device::EnumeratedDevice::Info {
+      .m_resolution = {2560, 1440},
+      .m_primary = true,
+    }
+  };
+  display_device::EnumeratedDevice secondary_dev {
+    .m_device_id = "id-secondary",
+    .m_display_name = "\\\\.\\DISPLAY2",
+    .m_friendly_name = "Secondary Monitor",
+    .m_info = display_device::EnumeratedDevice::Info {
+      .m_resolution = {3840, 2160},
+      .m_primary = false,
+    }
+  };
+  manager_ptr->set_devices({primary_dev, secondary_dev});
+
+  EXPECT_EQ(display_device::query_active_resolution(), (std::optional<std::pair<int, int>> {{2560, 1440}}));
+  EXPECT_EQ(display_device::query_active_resolution("id-secondary"), (std::optional<std::pair<int, int>> {{3840, 2160}}));
+  EXPECT_EQ(display_device::query_active_resolution("\\\\.\\DISPLAY2"), (std::optional<std::pair<int, int>> {{3840, 2160}}));
+  EXPECT_EQ(display_device::query_active_resolution("unknown-id"), (std::optional<std::pair<int, int>> {{2560, 1440}}));
+}
