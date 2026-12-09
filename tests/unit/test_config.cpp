@@ -540,8 +540,56 @@ TEST(ConfigAssetsDirTest, ResolvesValidDirectoryAndStripsTrailingSlashes) {
   EXPECT_EQ(config::resolve_assets_dir((backslash_dir.string() + "//").c_str()), backslash_dir.string());
 #endif
   const std::string web = config::web_dir();
+#ifdef _WIN32
+  EXPECT_TRUE(web.ends_with("/web/") || web.ends_with("\\web/")) << web;
+  EXPECT_EQ(web.find("\\/"), std::string::npos) << web;
+#else
   EXPECT_FALSE(web.starts_with("//"));
   EXPECT_TRUE(web.ends_with("/web/"));
+#endif
+}
+
+TEST(ConfigAssetsDirTest, TrimsRedundantSeparatorsWhilePreservingWindowsAndPosixRoots) {
+  // Drive roots and non-alpha pseudo-drives under Windows semantics.
+  EXPECT_EQ(config::trim_assets_dir_separators("C:\\", true), "C:\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("C:\\\\\\", true), "C:\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("C:/", true), "C:/");
+  EXPECT_EQ(config::trim_assets_dir_separators("C:///", true), "C:/");
+  EXPECT_EQ(config::trim_assets_dir_separators("1:\\\\", true), "1:");
+  EXPECT_EQ(config::trim_assets_dir_separators("C:\\Program Files\\Sunshine\\assets\\\\", true), "C:\\Program Files\\Sunshine\\assets");
+
+  // Extended-length Windows drive roots (`\\?\C:\`, `//?/C:/`, `\\.\C:\`).
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\?\\C:\\", true), "\\\\?\\C:\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\?\\C:\\\\\\", true), "\\\\?\\C:\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("//?/C:/", true), "//?/C:/");
+  EXPECT_EQ(config::trim_assets_dir_separators("//?/C:///", true), "//?/C:/");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\.\\D:\\\\", true), "\\\\.\\D:\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\?\\C:\\assets\\\\", true), "\\\\?\\C:\\assets");
+
+  // UNC and extended-length UNC share roots (`\\server\share\`, `\\?\UNC\server\share\`).
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\", true), "\\\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\server\\share\\", true), "\\\\server\\share\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\server\\share\\\\\\", true), "\\\\server\\share\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("//server/share///", true), "//server/share/");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\server\\share\\assets\\\\", true), "\\\\server\\share\\assets");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\?\\UNC\\server\\share\\", true), "\\\\?\\UNC\\server\\share\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\?\\UNC\\server\\share\\\\\\", true), "\\\\?\\UNC\\server\\share\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("\\\\?\\UNC\\server\\share\\assets\\", true), "\\\\?\\UNC\\server\\share\\assets");
+
+  // POSIX semantics preserve `/` and never strip literal backslashes.
+  EXPECT_EQ(config::trim_assets_dir_separators("/", false), "/");
+  EXPECT_EQ(config::trim_assets_dir_separators("////", false), "/");
+  EXPECT_EQ(config::trim_assets_dir_separators("/opt/sunshine/back\\", false), "/opt/sunshine/back\\");
+  EXPECT_EQ(config::trim_assets_dir_separators("/opt/sunshine/back\\//", false), "/opt/sunshine/back\\");
+
+  // Joining relative assets onto roots never emits `C:\/...` or `//...` double separators.
+  EXPECT_EQ(config::join_assets_path("C:\\", "web/", true), "C:\\web/");
+  EXPECT_EQ(config::join_assets_path("C:\\", "/cursor_vs.hlsl", true), "C:\\cursor_vs.hlsl");
+  EXPECT_EQ(config::join_assets_path("\\\\?\\C:\\", "shaders/directx", true), "\\\\?\\C:\\shaders/directx");
+  EXPECT_EQ(config::join_assets_path("\\\\server\\share\\", "box.png", true), "\\\\server\\share\\box.png");
+  EXPECT_EQ(config::join_assets_path("C:\\Sunshine\\assets", "box.png", true), "C:\\Sunshine\\assets/box.png");
+  EXPECT_EQ(config::join_assets_path("/", "web/", false), "/web/");
+  EXPECT_EQ(config::join_assets_path("/usr/share/sunshine", "web/", false), "/usr/share/sunshine/web/");
 }
 
 TEST(ConfigAssetsDirTest, FallsBackOnInvalidOrMissingOverride) {
@@ -555,12 +603,13 @@ TEST(ConfigAssetsDirTest, FallsBackOnInvalidOrMissingOverride) {
     std::filesystem::remove_all(temp_root, ec);
   });
 
-  EXPECT_EQ(config::resolve_assets_dir(nullptr), SUNSHINE_ASSETS_DIR);
-  EXPECT_EQ(config::resolve_assets_dir(""), SUNSHINE_ASSETS_DIR);
-  EXPECT_EQ(config::resolve_assets_dir("relative/assets"), SUNSHINE_ASSETS_DIR);
+  const std::string expected_default = config::trim_assets_dir_separators(SUNSHINE_ASSETS_DIR);
+  EXPECT_EQ(config::resolve_assets_dir(nullptr), expected_default);
+  EXPECT_EQ(config::resolve_assets_dir(""), expected_default);
+  EXPECT_EQ(config::resolve_assets_dir("relative/assets"), expected_default);
   const std::string traversal = (temp_root / "nested" / "..").string();
-  EXPECT_EQ(config::resolve_assets_dir(traversal.c_str()), SUNSHINE_ASSETS_DIR);
+  EXPECT_EQ(config::resolve_assets_dir(traversal.c_str()), expected_default);
   const std::string missing = (temp_root / "does_not_exist").string();
-  EXPECT_EQ(config::resolve_assets_dir(missing.c_str()), SUNSHINE_ASSETS_DIR);
-  EXPECT_EQ(config::resolve_assets_dir(regular_file.string().c_str()), SUNSHINE_ASSETS_DIR);
+  EXPECT_EQ(config::resolve_assets_dir(missing.c_str()), expected_default);
+  EXPECT_EQ(config::resolve_assets_dir(regular_file.string().c_str()), expected_default);
 }

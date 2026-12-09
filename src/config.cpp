@@ -1684,44 +1684,82 @@ namespace config {
 
   namespace {
     /**
-     * @brief Return whether a path ends with a platform directory separator.
+     * @brief Check whether a character is a Windows path separator (`/` or `\`).
      *
-     * @param path Path string to inspect.
-     * @return True if `path` ends with `/` (or `\\` on Windows).
+     * @param ch Character to inspect.
+     * @return True for `/` or `\`.
      */
-    bool ends_with_separator(std::string_view path) {
-      if (path.empty()) {
-        return false;
-      }
-#ifdef _WIN32
-      return path.back() == '/' || path.back() == '\\';
-#else
-      return path.back() == '/';
-#endif
+    constexpr bool is_win_sep(char ch) {
+      return ch == '/' || ch == '\\';
     }
 
     /**
-     * @brief Strip redundant trailing directory separators while preserving filesystem roots.
+     * @brief Check whether `<server>\<share>\` has two non-empty components and a single trailing separator.
      *
-     * On POSIX, backslashes are valid filename characters and are never stripped.
-     *
-     * @param raw Path string to normalize.
-     * @return Normalized path string.
+     * @param rest Substring beginning immediately after the UNC prefix (`\\` or `\\?\UNC\`).
+     * @return True when `rest` is a bare UNC share root ending in one separator.
      */
-    std::string trim_trailing_separators(std::string_view raw) {
-      std::string cleaned {raw};
-      while (cleaned.size() > 1 && ends_with_separator(cleaned)) {
-#ifdef _WIN32
-        if (cleaned.size() == 3 && std::isalpha(static_cast<unsigned char>(cleaned[0])) && cleaned[1] == ':') {
-          break;
-        }
-        if (cleaned.size() == 2 && cleaned[0] == '\\' && cleaned[1] == '\\') {
-          break;
-        }
-#endif
-        cleaned.pop_back();
+    bool is_unc_share_root_tail(std::string_view rest) {
+      if (rest.empty() || is_win_sep(rest.front()) || !is_win_sep(rest.back())) {
+        return false;
       }
-      return cleaned;
+      std::size_t sep1 = 0;
+      while (sep1 < rest.size() && !is_win_sep(rest[sep1])) {
+        ++sep1;
+      }
+      std::size_t share_start = sep1;
+      while (share_start < rest.size() && is_win_sep(rest[share_start])) {
+        ++share_start;
+      }
+      if (share_start >= rest.size() - 1) {
+        return false;
+      }
+      std::size_t sep2 = share_start;
+      while (sep2 < rest.size() && !is_win_sep(rest[sep2])) {
+        ++sep2;
+      }
+      return sep2 == rest.size() - 1;
+    }
+
+    /**
+     * @brief Check whether a path string is a Windows root whose trailing separator must be preserved.
+     *
+     * @param s Candidate path string of length >= 2 ending with `/` or `\`.
+     * @return True when popping the final separator would alter the Windows root identity.
+     */
+    bool is_windows_protected_root(std::string_view s) {
+      if (s.size() == 2 && is_win_sep(s[0]) && is_win_sep(s[1])) {
+        return true;
+      }
+      if (s.size() == 3 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':' && is_win_sep(s[2])) {
+        return true;
+      }
+      const bool is_ext_prefix =
+        s.size() >= 4 &&
+        is_win_sep(s[0]) &&
+        (is_win_sep(s[1]) || s[1] == '?') &&
+        (s[2] == '?' || s[2] == '.') &&
+        is_win_sep(s[3]);
+      if (is_ext_prefix) {
+        if (s.size() == 7 && std::isalpha(static_cast<unsigned char>(s[4])) && s[5] == ':' && is_win_sep(s[6])) {
+          return true;
+        }
+        if (
+          s.size() > 8 &&
+          (s[4] == 'U' || s[4] == 'u') &&
+          (s[5] == 'N' || s[5] == 'n') &&
+          (s[6] == 'C' || s[6] == 'c') &&
+          is_win_sep(s[7]) &&
+          is_unc_share_root_tail(s.substr(8))
+        ) {
+          return true;
+        }
+        return false;
+      }
+      if (s.size() >= 5 && is_win_sep(s[0]) && is_win_sep(s[1]) && !is_win_sep(s[2])) {
+        return is_unc_share_root_tail(s.substr(2));
+      }
+      return false;
     }
 
     /**
@@ -1730,9 +1768,40 @@ namespace config {
      * @return Normalized `SUNSHINE_ASSETS_DIR` fallback string.
      */
     std::string default_assets_dir() {
-      return trim_trailing_separators(SUNSHINE_ASSETS_DIR);
+      return trim_assets_dir_separators(SUNSHINE_ASSETS_DIR);
     }
   }  // namespace
+
+  std::string trim_assets_dir_separators(std::string_view raw, bool windows_paths) {
+    std::string cleaned {raw};
+    const auto has_trailing_sep = [windows_paths](std::string_view path) {
+      return !path.empty() && (path.back() == '/' || (windows_paths && path.back() == '\\'));
+    };
+    while (cleaned.size() > 1 && has_trailing_sep(cleaned)) {
+      if (windows_paths && is_windows_protected_root(cleaned)) {
+        break;
+      }
+      cleaned.pop_back();
+    }
+    return cleaned;
+  }
+
+  std::string join_assets_path(std::string_view base, std::string_view relative, bool windows_paths) {
+    while (!relative.empty() && (relative.front() == '/' || (windows_paths && relative.front() == '\\'))) {
+      relative.remove_prefix(1);
+    }
+    if (base.empty()) {
+      return std::string {relative};
+    }
+    if (relative.empty()) {
+      return std::string {base};
+    }
+    const bool base_has_sep = base.back() == '/' || (windows_paths && base.back() == '\\');
+    if (base_has_sep) {
+      return std::string {base} + std::string {relative};
+    }
+    return std::string {base} + "/" + std::string {relative};
+  }
 
   std::string resolve_assets_dir(const char *env_value) {
     if (env_value == nullptr || *env_value == '\0') {
@@ -1753,7 +1822,7 @@ namespace config {
       }
     }
 
-    std::string cleaned = trim_trailing_separators(raw);
+    std::string cleaned = trim_assets_dir_separators(raw);
 
     std::error_code ec;
     if (!fs::is_directory(fs::path {cleaned}, ec) || ec) {
@@ -1769,11 +1838,7 @@ namespace config {
   }
 
   std::string web_dir() {
-    const auto &base = assets_dir();
-    if (ends_with_separator(base)) {
-      return base + "web/";
-    }
-    return base + "/web/";
+    return join_assets_path(assets_dir(), "web/");
   }
 
   std::optional<std::uint64_t> parse_byte_size(std::string_view text) {

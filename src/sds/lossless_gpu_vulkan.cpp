@@ -7,32 +7,31 @@
 
 #ifdef __linux__
 
-#if defined(SUNSHINE_BUILD_VULKAN)
-#include <drm_fourcc.h>
-#include <unistd.h>
-#include <vulkan/vulkan.h>
-#endif
+  #if defined(SUNSHINE_BUILD_VULKAN)
+    #include <drm_fourcc.h>
+    #include <unistd.h>
+    #include <vulkan/vulkan.h>
+  #endif
 
-#include <sys/stat.h>
+  #include "src/config.h"
+  #include "src/logging.h"
+  #include "src/platform/common.h"
+  #include "src/platform/linux/vulkan_device_select.h"
 
-#include <algorithm>
-#include <array>
-#include <cstring>
-#include <list>
-#include <mutex>
-#include <string>
-#include <vector>
-
-#include "src/config.h"
-#include "src/logging.h"
-#include "src/platform/common.h"
-#include "src/platform/linux/vulkan_device_select.h"
+  #include <algorithm>
+  #include <array>
+  #include <cstring>
+  #include <list>
+  #include <mutex>
+  #include <string>
+  #include <sys/stat.h>
+  #include <vector>
 
 namespace sds::lossless {
   namespace {
-#if defined(SUNSHINE_BUILD_VULKAN)
+  #if defined(SUNSHINE_BUILD_VULKAN)
     constexpr std::uint32_t kLosslessSpirv[] =
-#include "shaders/sds_lossless_encode.spv.inc"
+    #include "shaders/sds_lossless_encode.spv.inc"
       ;
 
     struct vulkan_push_t {
@@ -79,9 +78,7 @@ namespace sds::lossless {
         return;
       }
       for (int y = 0; y < height; ++y) {
-        std::memcpy(dst + static_cast<std::size_t>(y) * dst_stride,
-                    src + static_cast<std::size_t>(y) * src_stride,
-                    static_cast<std::size_t>(dst_stride));
+        std::memcpy(dst + static_cast<std::size_t>(y) * dst_stride, src + static_cast<std::size_t>(y) * src_stride, static_cast<std::size_t>(dst_stride));
       }
     }
 
@@ -143,9 +140,7 @@ namespace sds::lossless {
             cand.render_minor = drm_id.render_minor;
           }
 
-          if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU &&
-              props.limits.maxComputeSharedMemorySize >= 16384u &&
-              props.limits.maxComputeWorkGroupInvocations >= 64u) {
+          if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && props.limits.maxComputeSharedMemorySize >= 16384u && props.limits.maxComputeWorkGroupInvocations >= 64u) {
             std::uint32_t qcount = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(phys[idx], &qcount, nullptr);
             std::vector<VkQueueFamilyProperties> qprops(qcount);
@@ -374,12 +369,24 @@ namespace sds::lossless {
           destroy_host_buf(slots_);
           destroy_host_buf(row_crcs_);
           destroy_host_buf(crc_table_);
-          if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
-          if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
-          if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
-          if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeline_, nullptr);
-          if (pipeline_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
-          if (dsl_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
+          if (fence_ != VK_NULL_HANDLE) {
+            vkDestroyFence(device_, fence_, nullptr);
+          }
+          if (cmd_pool_ != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(device_, cmd_pool_, nullptr);
+          }
+          if (desc_pool_ != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
+          }
+          if (pipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, pipeline_, nullptr);
+          }
+          if (pipeline_layout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
+          }
+          if (dsl_ != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
+          }
           vkDestroyDevice(device_, nullptr);
         }
         if (instance_ != VK_NULL_HANDLE) {
@@ -499,7 +506,13 @@ namespace sds::lossless {
         std::vector<copy_rect_t> copy_rects;
         if (!is_keyframe && (!use_cpu_shadow || prev_cpu_.size() == frame_bytes)) {
           copy_rects = detect_scroll_copy_rects(
-            prev_host_ptr, dst_stride, curr_host_ptr, dst_stride, width, height);
+            prev_host_ptr,
+            dst_stride,
+            curr_host_ptr,
+            dst_stride,
+            width,
+            height
+          );
         }
 
         vulkan_push_t pc {};
@@ -523,8 +536,7 @@ namespace sds::lossless {
           bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
           bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
           bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-          vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               0, 1, &bar, 0, nullptr, 0, nullptr);
+          vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
         }
 
         pc.stage = 1;
@@ -541,8 +553,7 @@ namespace sds::lossless {
         end_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         end_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         end_bar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &end_bar, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &end_bar, 0, nullptr, 0, nullptr);
         vkEndCommandBuffer(cmd_buf_);
 
         vkResetFences(device_, 1, &fence_);
@@ -570,8 +581,18 @@ namespace sds::lossless {
         }
 
         if (!assemble_encoded_packet(
-              width, height, total_tiles, frame_id, capture_ts_us, hash_algo,
-              is_keyframe, frame_hash, copy_rects, out_packet, out_stats)) {
+              width,
+              height,
+              total_tiles,
+              frame_id,
+              capture_ts_us,
+              hash_algo,
+              is_keyframe,
+              frame_hash,
+              copy_rects,
+              out_packet,
+              out_stats
+            )) {
           return false;
         }
 
@@ -595,11 +616,7 @@ namespace sds::lossless {
         std::vector<std::uint8_t> &out_packet,
         encode_stats_t *out_stats
       ) override {
-        if (!ready_ || !dmabuf_supported_ || frame.fds[0] < 0 ||
-            frame.width <= 0 || frame.height <= 0 ||
-            frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM ||
-            frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u ||
-            (frame.fourcc != DRM_FORMAT_XRGB8888 && frame.fourcc != DRM_FORMAT_ARGB8888)) {
+        if (!ready_ || !dmabuf_supported_ || frame.fds[0] < 0 || frame.width <= 0 || frame.height <= 0 || frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM || frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u || (frame.fourcc != DRM_FORMAT_XRGB8888 && frame.fourcc != DRM_FORMAT_ARGB8888)) {
           return false;
         }
 
@@ -649,8 +666,7 @@ namespace sds::lossless {
         src_bar.dstQueueFamilyIndex = queue_family_;
         src_bar.image = imported->image;
         src_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &src_bar);
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &src_bar);
 
         VkBufferImageCopy region {};
         region.bufferOffset = 0;
@@ -671,16 +687,13 @@ namespace sds::lossless {
         rel_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
         rel_bar.image = imported->image;
         rel_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &rel_bar);
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &rel_bar);
 
         VkMemoryBarrier copy_bar {};
         copy_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         copy_bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         copy_bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &copy_bar, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &copy_bar, 0, nullptr, 0, nullptr);
 
         vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
         vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &desc_set_, 0, nullptr);
@@ -692,8 +705,7 @@ namespace sds::lossless {
         crc_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         crc_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         crc_bar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &crc_bar, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &crc_bar, 0, nullptr, 0, nullptr);
         vkEndCommandBuffer(cmd_buf_);
 
         vkResetFences(device_, 1, &fence_);
@@ -731,7 +743,11 @@ namespace sds::lossless {
         std::vector<copy_rect_t> copy_rects;
         if (!is_keyframe && prev_row_hashes_.size() == static_cast<std::size_t>(height)) {
           copy_rects = detect_scroll_copy_rects_from_row_hashes(
-            prev_row_hashes_.data(), curr_row_hashes_.data(), width, height);
+            prev_row_hashes_.data(),
+            curr_row_hashes_.data(),
+            width,
+            height
+          );
         }
 
         std::array<std::uint8_t, 32> frame_hash {};
@@ -744,7 +760,11 @@ namespace sds::lossless {
             BOOST_LOG(info) << "SDLL zero-copy with blake3 reads frame on CPU";
           });
           frame_hash = blake3_rgb24_from_bgra(
-            static_cast<const std::uint8_t *>(curr_.mapped), dst_stride, width, height);
+            static_cast<const std::uint8_t *>(curr_.mapped),
+            dst_stride,
+            width,
+            height
+          );
         }
 
         // Submission B: stage 0 (if copy rects) + stage 1 (tile encoding).
@@ -764,8 +784,7 @@ namespace sds::lossless {
           bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
           bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
           bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-          vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               0, 1, &bar, 0, nullptr, 0, nullptr);
+          vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar, 0, nullptr, 0, nullptr);
         }
 
         pc.stage = 1;
@@ -776,21 +795,29 @@ namespace sds::lossless {
         end_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         end_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         end_bar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &end_bar, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &end_bar, 0, nullptr, 0, nullptr);
         vkEndCommandBuffer(cmd_buf_);
 
         vkResetFences(device_, 1, &fence_);
-        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS ||
-            vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS || vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
           has_prev_ = false;
           prev_row_hashes_.clear();
           return false;
         }
 
         if (!assemble_encoded_packet(
-              width, height, total_tiles, frame_id, capture_ts_us, hash_algo,
-              is_keyframe, frame_hash, copy_rects, out_packet, out_stats)) {
+              width,
+              height,
+              total_tiles,
+              frame_id,
+              capture_ts_us,
+              hash_algo,
+              is_keyframe,
+              frame_hash,
+              copy_rects,
+              out_packet,
+              out_stats
+            )) {
           return false;
         }
 
@@ -837,24 +864,36 @@ namespace sds::lossless {
         pc.is_keyframe = is_keyframe ? 1u : 0u;
         pc.copy_rect_count = static_cast<std::uint32_t>(std::min<std::size_t>(copy_rects.size(), MAX_COPY_RECTS));
         if (pc.copy_rect_count > 0) {
-          pc.rects0[0] = copy_rects[0].src_x; pc.rects0[1] = copy_rects[0].src_y;
-          pc.rects0[2] = copy_rects[0].dst_x; pc.rects0[3] = copy_rects[0].dst_y;
-          pc.sizes0[0] = copy_rects[0].w; pc.sizes0[1] = copy_rects[0].h;
+          pc.rects0[0] = copy_rects[0].src_x;
+          pc.rects0[1] = copy_rects[0].src_y;
+          pc.rects0[2] = copy_rects[0].dst_x;
+          pc.rects0[3] = copy_rects[0].dst_y;
+          pc.sizes0[0] = copy_rects[0].w;
+          pc.sizes0[1] = copy_rects[0].h;
         }
         if (pc.copy_rect_count > 1) {
-          pc.sizes0[2] = copy_rects[1].src_x; pc.sizes0[3] = copy_rects[1].src_y;
-          pc.rects1[0] = copy_rects[1].dst_x; pc.rects1[1] = copy_rects[1].dst_y;
-          pc.rects1[2] = copy_rects[1].w; pc.rects1[3] = copy_rects[1].h;
+          pc.sizes0[2] = copy_rects[1].src_x;
+          pc.sizes0[3] = copy_rects[1].src_y;
+          pc.rects1[0] = copy_rects[1].dst_x;
+          pc.rects1[1] = copy_rects[1].dst_y;
+          pc.rects1[2] = copy_rects[1].w;
+          pc.rects1[3] = copy_rects[1].h;
         }
         if (pc.copy_rect_count > 2) {
-          pc.rects2[0] = copy_rects[2].src_x; pc.rects2[1] = copy_rects[2].src_y;
-          pc.rects2[2] = copy_rects[2].dst_x; pc.rects2[3] = copy_rects[2].dst_y;
-          pc.sizes2[0] = copy_rects[2].w; pc.sizes2[1] = copy_rects[2].h;
+          pc.rects2[0] = copy_rects[2].src_x;
+          pc.rects2[1] = copy_rects[2].src_y;
+          pc.rects2[2] = copy_rects[2].dst_x;
+          pc.rects2[3] = copy_rects[2].dst_y;
+          pc.sizes2[0] = copy_rects[2].w;
+          pc.sizes2[1] = copy_rects[2].h;
         }
         if (pc.copy_rect_count > 3) {
-          pc.sizes2[2] = copy_rects[3].src_x; pc.sizes2[3] = copy_rects[3].src_y;
-          pc.rects3[0] = copy_rects[3].dst_x; pc.rects3[1] = copy_rects[3].dst_y;
-          pc.rects3[2] = copy_rects[3].w; pc.rects3[3] = copy_rects[3].h;
+          pc.sizes2[2] = copy_rects[3].src_x;
+          pc.sizes2[3] = copy_rects[3].src_y;
+          pc.rects3[0] = copy_rects[3].dst_x;
+          pc.rects3[1] = copy_rects[3].dst_y;
+          pc.rects3[2] = copy_rects[3].w;
+          pc.rects3[3] = copy_rects[3].h;
         }
       }
 
@@ -889,19 +928,27 @@ namespace sds::lossless {
           }
           const std::uint8_t mode = static_cast<std::uint8_t>((hdr_w >> 8) & 0xFFu);
           const std::uint16_t plen = static_cast<std::uint16_t>((hdr_w >> 16) & 0xFFFFu);
-          if (plen == 0 || plen > MAX_TILE_PAYLOAD ||
-              mode < static_cast<std::uint8_t>(tile_mode_e::solid) ||
-              mode > static_cast<std::uint8_t>(tile_mode_e::raw_rgb24)) {
+          if (plen == 0 || plen > MAX_TILE_PAYLOAD || mode < static_cast<std::uint8_t>(tile_mode_e::solid) || mode > static_cast<std::uint8_t>(tile_mode_e::raw_rgb24)) {
             return false;
           }
           dirty_slots_.push_back(dirty_slot_ref_t {static_cast<std::uint32_t>(i), mode, plen});
           dirty_bytes += TILE_HEADER_SIZE + plen;
           switch (static_cast<tile_mode_e>(mode)) {
-            case tile_mode_e::solid: ++stats.solid_tiles; break;
-            case tile_mode_e::palette: ++stats.palette_tiles; break;
-            case tile_mode_e::ycocgr_med_rice: ++stats.med_rice_tiles; break;
-            case tile_mode_e::ycocgr_temporal_rice: ++stats.temporal_rice_tiles; break;
-            case tile_mode_e::raw_rgb24: ++stats.raw_tiles; break;
+            case tile_mode_e::solid:
+              ++stats.solid_tiles;
+              break;
+            case tile_mode_e::palette:
+              ++stats.palette_tiles;
+              break;
+            case tile_mode_e::ycocgr_med_rice:
+              ++stats.med_rice_tiles;
+              break;
+            case tile_mode_e::ycocgr_temporal_rice:
+              ++stats.temporal_rice_tiles;
+              break;
+            case tile_mode_e::raw_rgb24:
+              ++stats.raw_tiles;
+              break;
           }
         }
         const std::uint32_t dirty_count = static_cast<std::uint32_t>(dirty_slots_.size());
@@ -1012,10 +1059,7 @@ namespace sds::lossless {
       dmabuf_cache_entry_t *get_or_import_dmabuf(const dmabuf_frame_t &frame) {
         if (frame.dev != 0 && frame.ino != 0) {
           for (auto it = dmabuf_cache_.begin(); it != dmabuf_cache_.end(); ++it) {
-            if (it->dev == frame.dev && it->ino == frame.ino &&
-                it->modifier == frame.modifier && it->fourcc == frame.fourcc &&
-                it->width == frame.width && it->height == frame.height &&
-                it->pitch0 == frame.pitches[0] && it->offset0 == frame.offsets[0]) {
+            if (it->dev == frame.dev && it->ino == frame.ino && it->modifier == frame.modifier && it->fourcc == frame.fourcc && it->width == frame.width && it->height == frame.height && it->pitch0 == frame.pitches[0] && it->offset0 == frame.offsets[0]) {
               if (it != dmabuf_cache_.begin()) {
                 dmabuf_cache_.splice(dmabuf_cache_.begin(), dmabuf_cache_, it);
               }
@@ -1259,8 +1303,7 @@ namespace sds::lossless {
         if (device_only) {
           mem_idx = find_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
           if (mem_idx == UINT32_MAX) {
-            mem_idx = find_memory_type(mr.memoryTypeBits,
-                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            mem_idx = find_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
           }
         } else {
           const VkMemoryPropertyFlags cached_want =
@@ -1344,9 +1387,7 @@ namespace sds::lossless {
       bool ensure_buffers(int height, int segs_x, std::size_t frame_bytes, std::size_t total_tiles) {
         bool need_desc = false;
         if (frame_bytes > curr_.size || frame_bytes > prev_.size || frame_bytes > pred_.size) {
-          if (!create_host_buf(frame_bytes, curr_) ||
-              !create_host_buf(frame_bytes, prev_) ||
-              !create_storage_buf(frame_bytes, true, pred_)) {
+          if (!create_host_buf(frame_bytes, curr_) || !create_host_buf(frame_bytes, prev_) || !create_storage_buf(frame_bytes, true, pred_)) {
             return false;
           }
           need_desc = true;
@@ -1400,7 +1441,7 @@ namespace sds::lossless {
       std::vector<std::uint64_t> curr_row_hashes_;
       std::string device_info_;
     };
-#endif
+  #endif
   }  // namespace
 
   dmabuf_validation_result_t validate_dmabuf_frame_planes(
@@ -1409,9 +1450,9 @@ namespace sds::lossless {
   ) {
     dmabuf_validation_result_t res;
     constexpr std::uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffULL;
-#if defined(SUNSHINE_BUILD_VULKAN)
+  #if defined(SUNSHINE_BUILD_VULKAN)
     static_assert(kDrmFormatModInvalid == DRM_FORMAT_MOD_INVALID);
-#endif
+  #endif
     if (frame.modifier == kDrmFormatModInvalid) {
       res.reason = "invalid DRM format modifier";
       return res;
@@ -1420,14 +1461,11 @@ namespace sds::lossless {
       res.reason = "unsupported expected plane count";
       return res;
     }
-    if (frame.plane_count < 1u || frame.plane_count > 4u ||
-        frame.plane_count < static_cast<std::uint32_t>(expected_planes)) {
+    if (frame.plane_count < 1u || frame.plane_count > 4u || frame.plane_count < static_cast<std::uint32_t>(expected_planes)) {
       res.reason = "insufficient available DMA-BUF planes";
       return res;
     }
-    if (frame.width <= 0 || frame.height <= 0 ||
-        frame.pitches[0] == 0 ||
-        frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u) {
+    if (frame.width <= 0 || frame.height <= 0 || frame.pitches[0] == 0 || frame.pitches[0] < static_cast<std::uint32_t>(frame.width) * 4u) {
       res.reason = "invalid frame dimensions or primary plane pitch";
       return res;
     }
@@ -1460,22 +1498,22 @@ namespace sds::lossless {
   }
 
   std::unique_ptr<encoder_backend_t> make_gpu_encoder_backend() {
-#if defined(SUNSHINE_BUILD_VULKAN)
+  #if defined(SUNSHINE_BUILD_VULKAN)
     auto enc = std::make_unique<vulkan_encoder_backend_t>();
     return enc->is_ready() ? std::move(enc) : nullptr;
-#else
+  #else
     return nullptr;
-#endif
+  #endif
   }
 
   std::string available_encoder_backends() {
     static const std::string cached = []() -> std::string {
-#if defined(SUNSHINE_BUILD_VULKAN)
+  #if defined(SUNSHINE_BUILD_VULKAN)
       auto enc = make_gpu_encoder_backend();
       if (enc) {
         return "vulkan,cpu";
       }
-#endif
+  #endif
       return "cpu";
     }();
     return cached;

@@ -32,10 +32,6 @@
 namespace fs = std::filesystem;
 namespace pt = boost::property_tree;
 
-namespace sds {
-  void invalidate_mic_sink_cache_for_test();
-}
-
 namespace {
   /**
    * @brief Isolated paired-client state.

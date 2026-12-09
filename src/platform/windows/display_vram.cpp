@@ -5,9 +5,11 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <span>
 #include <string>
+#include <string_view>
 
 // platform includes
 #include <d3dcompiler.h>
@@ -44,28 +46,31 @@ namespace platf::dxgi {
      * Uses `SUNSHINE_SHADERS_DIR` when explicitly defined for unit tests; otherwise joins
      * runtime `config::assets_dir()` with `shaders/directx` without duplicate separators.
      *
-     * @return Shaders directory path without a trailing separator.
+     * @return Shaders directory path (preserving any required Windows drive/UNC root separator).
      */
     const std::string &shaders_dir() {
       static const std::string dir = []() -> std::string {
 #if defined(SUNSHINE_SHADERS_DIR)
         std::string base {SUNSHINE_SHADERS_DIR};
-        while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
-          if (base.size() == 3 && base[1] == ':') {
-            break;
-          }
-          base.pop_back();
+        if (base.size() == 3 && std::isalpha(static_cast<unsigned char>(base[0])) && base[1] == ':' && (base[2] == '/' || base[2] == '\\')) {
+          return base;
         }
-        return base;
+        return config::trim_assets_dir_separators(base, true);
 #else
-        const auto &assets = config::assets_dir();
-        if (!assets.empty() && (assets.back() == '/' || assets.back() == '\\')) {
-          return assets + "shaders/directx";
-        }
-        return assets + "/shaders/directx";
+        return config::join_assets_path(config::assets_dir(), "shaders/directx", true);
 #endif
       }();
       return dir;
+    }
+
+    /**
+     * @brief Join a shader filename onto `shaders_dir()` without producing `C:\/...` double separators.
+     *
+     * @param filename Shader filename (e.g. `"cursor_vs.hlsl"`).
+     * @return Full shader file path.
+     */
+    std::string shader_file_path(std::string_view filename) {
+      return config::join_assets_path(shaders_dir(), filename, true);
     }
   }  // namespace
 }  // namespace platf::dxgi
@@ -2189,12 +2194,12 @@ namespace platf::dxgi {
 
 #ifndef DOXYGEN
   #define compile_vertex_shader_helper(x) \
-    if (!(x##_hlsl = compile_vertex_shader((shaders_dir() + "/" #x ".hlsl").c_str()))) \
+    if (!(x##_hlsl = compile_vertex_shader(shader_file_path(#x ".hlsl").c_str()))) \
       return -1;
 #endif
 #ifndef DOXYGEN
   #define compile_pixel_shader_helper(x) \
-    if (!(x##_hlsl = compile_pixel_shader((shaders_dir() + "/" #x ".hlsl").c_str()))) \
+    if (!(x##_hlsl = compile_pixel_shader(shader_file_path(#x ".hlsl").c_str()))) \
       return -1;
 #endif
 

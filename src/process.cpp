@@ -831,15 +831,7 @@ namespace proc {
      * @return Full asset file path.
      */
     std::string asset_file_path(std::string_view relative) {
-      const auto &base = config::assets_dir();
-#ifdef _WIN32
-      if (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
-#else
-      if (!base.empty() && base.back() == '/') {
-#endif
-        return base + std::string {relative};
-      }
-      return base + "/" + std::string {relative};
+      return config::join_assets_path(config::assets_dir(), relative);
     }
   }  // namespace
 

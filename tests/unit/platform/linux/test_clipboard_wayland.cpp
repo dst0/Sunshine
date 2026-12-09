@@ -227,6 +227,201 @@ TEST(ClipboardWaylandTrackerTest, TracksNullSelectionClearsWithoutSwallowingExte
   EXPECT_FALSE(tracker.consume_null_selection());
 }
 
+TEST(ClipboardWaylandTrackerTest, RestoredOwnEchoPreservesPublishedGenerationForRetireFileClipboard) {
+  sds::clipboard::wl::own_selection_tracker_t tracker;
+  std::uint64_t generation = 1;
+  std::uint64_t max_generation = 1;
+
+  // Publish file clipboard offer at generation G = 2.
+  generation = ++max_generation;
+  const std::uint64_t published_gen = generation;
+  auto owned = std::make_shared<sds::clipboard::wl::owned_t>();
+  owned->generation = published_gen;
+  owned->marker_mime = "application/x-sds-own-2";
+  owned->item.file_offer = "copy\nfile:///tmp/secret.txt";
+  tracker.record_own_write(owned->marker_mime, owned);
+
+  bool owning = true;
+  std::shared_ptr<const sds::clipboard::wl::owned_t> current_owned = owned;
+  const std::string active_source_marker = owned->marker_mime;
+
+  // Before our compositor echo arrives, an in-flight external selection bumps generation_ to G + 1 = 3.
+  EXPECT_FALSE(tracker.consume_own_offer({"text/plain;charset=utf-8"}).has_value());
+  generation = ++max_generation;
+  EXPECT_EQ(generation, 3u);
+  owning = false;
+  current_owned.reset();
+
+  // Even during the transient !owning_ window, retire_file_clipboard(G) recognizes the in-flight offer.
+  EXPECT_TRUE(sds::clipboard::wl::should_retire_owned_clipboard(published_gen, owning, current_owned, true, active_source_marker, tracker));
+  EXPECT_FALSE(sds::clipboard::wl::should_retire_owned_clipboard(99u, owning, current_owned, true, active_source_marker, tracker));
+
+  // Compositor echoes our live offer: ownership and generation_ are restored to G = 2.
+  const auto matched = tracker.consume_own_offer({"x-special/gnome-copied-files", owned->marker_mime});
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_EQ(
+    sds::clipboard::wl::classify_own_selection_echo(owning, true, active_source_marker, *matched),
+    sds::clipboard::wl::own_echo_action_e::restore_owned
+  );
+  owning = true;
+  current_owned = *matched;
+  generation = current_owned->generation;
+  EXPECT_EQ(generation, published_gen);
+
+  // retire_file_clipboard(G) succeeds after restoration, while stale generations and text-only items do not retire.
+  EXPECT_TRUE(sds::clipboard::wl::should_retire_owned_clipboard(published_gen, owning, current_owned, true, active_source_marker, tracker));
+  EXPECT_FALSE(sds::clipboard::wl::should_retire_owned_clipboard(published_gen + 1, owning, current_owned, true, active_source_marker, tracker));
+
+  // If a newer offer G' takes ownership, max_generation ensures a strictly fresh generation (4 > 3),
+  // and retiring old generation G = 2 is rejected.
+  generation = ++max_generation;
+  EXPECT_EQ(generation, 4u);
+  auto newer = std::make_shared<sds::clipboard::wl::owned_t>();
+  newer->generation = generation;
+  newer->marker_mime = "application/x-sds-own-4";
+  newer->item.file_offer = "copy\nfile:///tmp/newer.txt";
+  current_owned = newer;
+  EXPECT_FALSE(sds::clipboard::wl::should_retire_owned_clipboard(published_gen, owning, current_owned, true, newer->marker_mime, tracker));
+  EXPECT_TRUE(sds::clipboard::wl::should_retire_owned_clipboard(newer->generation, owning, current_owned, true, newer->marker_mime, tracker));
+}
+
+TEST(ClipboardWaylandTrackerTest, CompleteAndFailLazyOfferApplyDuringTransientPreEchoWindow) {
+  sds::clipboard::wl::own_selection_tracker_t tracker;
+
+  auto initial = std::make_shared<sds::clipboard::wl::owned_t>();
+  initial->generation = 7;
+  initial->marker_mime = "application/x-sds-own-7";
+  initial->lazy = std::make_shared<sds::clipboard::wl::lazy_state_t>();
+  initial->lazy->offer_id = "lazy-7";
+  initial->lazy->kind = "files";
+  tracker.record_own_write(initial->marker_mime, initial);
+
+  // Transient external selection clears owning_ and owned_ while source_ remains in flight.
+  bool owning = false;
+  std::shared_ptr<const sds::clipboard::wl::owned_t> current_owned;
+  const std::string active_marker = initial->marker_mime;
+
+  // Unknown offer_id does not resolve.
+  EXPECT_EQ(
+    sds::clipboard::wl::resolve_active_lazy_offer("wrong-id", owning, current_owned, true, active_marker, tracker),
+    nullptr
+  );
+  EXPECT_EQ(tracker.find_own_offer(""), nullptr);
+  EXPECT_EQ(tracker.find_own_offer("application/x-sds-own-missing"), nullptr);
+
+  // Matching offer_id resolves from own_tracker_ while !owning_ and source_ is active.
+  const auto target = sds::clipboard::wl::resolve_active_lazy_offer(
+    "lazy-7",
+    owning,
+    current_owned,
+    true,
+    active_marker,
+    tracker
+  );
+  ASSERT_EQ(target, initial);
+
+  // Completing during !owning_ updates own_tracker_ so the later compositor echo restores ready == true.
+  auto completed = std::make_shared<sds::clipboard::wl::owned_t>();
+  completed->generation = target->generation;
+  completed->marker_mime = target->marker_mime;
+  completed->lazy = target->lazy;
+  completed->lazy->ready = true;
+  completed->item.file_offer = "copy\nfile:///tmp/lazy-staged.txt";
+  tracker.update_own_offer(completed->marker_mime, completed);
+
+  const auto echoed = tracker.consume_own_offer({"x-special/gnome-copied-files", active_marker});
+  ASSERT_TRUE(echoed.has_value());
+  EXPECT_EQ(
+    sds::clipboard::wl::classify_own_selection_echo(owning, true, active_marker, *echoed),
+    sds::clipboard::wl::own_echo_action_e::restore_owned
+  );
+  ASSERT_NE(*echoed, nullptr);
+  EXPECT_EQ((*echoed)->generation, 7u);
+  ASSERT_NE((*echoed)->lazy, nullptr);
+  EXPECT_TRUE((*echoed)->lazy->ready);
+  EXPECT_EQ((*echoed)->item.file_offer, "copy\nfile:///tmp/lazy-staged.txt");
+
+  // Failing a lazy offer during !owning_ marks lazy->failed and clears the tracked snapshot so echo cannot restore it.
+  auto doomed = std::make_shared<sds::clipboard::wl::owned_t>();
+  doomed->generation = 8;
+  doomed->marker_mime = "application/x-sds-own-8";
+  doomed->lazy = std::make_shared<sds::clipboard::wl::lazy_state_t>();
+  doomed->lazy->offer_id = "lazy-8";
+  doomed->lazy->kind = "image";
+  tracker.record_own_write(doomed->marker_mime, doomed);
+
+  const auto doomed_target = sds::clipboard::wl::resolve_active_lazy_offer(
+    "lazy-8",
+    false,
+    nullptr,
+    true,
+    doomed->marker_mime,
+    tracker
+  );
+  ASSERT_EQ(doomed_target, doomed);
+  doomed_target->lazy->failed = true;
+  tracker.update_own_offer(doomed_target->marker_mime, nullptr);
+
+  const auto doomed_echo = tracker.consume_own_offer({"image/png", doomed->marker_mime});
+  ASSERT_TRUE(doomed_echo.has_value());
+  EXPECT_EQ(*doomed_echo, nullptr);
+  EXPECT_EQ(
+    sds::clipboard::wl::classify_own_selection_echo(false, true, doomed->marker_mime, *doomed_echo),
+    sds::clipboard::wl::own_echo_action_e::discard_superseded
+  );
+}
+
+TEST(ClipboardWaylandTrackerTest, ClassifyOwnSelectionEchoPreservesExternalOfferOnSupersededEcho) {
+  using sds::clipboard::wl::classify_own_selection_echo;
+  using sds::clipboard::wl::own_echo_action_e;
+
+  auto stale = std::make_shared<sds::clipboard::wl::owned_t>();
+  stale->generation = 2;
+  stale->marker_mime = "application/x-sds-own-2";
+  stale->item.text = "stale";
+
+  auto active = std::make_shared<sds::clipboard::wl::owned_t>();
+  active->generation = 3;
+  active->marker_mime = "application/x-sds-own-3";
+  active->item.text = "active";
+
+  // External offer currently active (!owning), no live source or mismatched active_source_marker -> discard_superseded
+  // so on_selection destroys the stale incoming offer instead of clobbering current_offer_.
+  EXPECT_EQ(classify_own_selection_echo(false, false, "", stale), own_echo_action_e::discard_superseded);
+  EXPECT_EQ(classify_own_selection_echo(false, true, "", stale), own_echo_action_e::discard_superseded);
+  EXPECT_EQ(
+    classify_own_selection_echo(false, true, active->marker_mime, stale),
+    own_echo_action_e::discard_superseded
+  );
+
+  // Even while owning `active`, a delayed echo for `stale` is discarded rather than replacing `current_offer_`.
+  EXPECT_EQ(
+    classify_own_selection_echo(true, true, active->marker_mime, stale),
+    own_echo_action_e::discard_superseded
+  );
+
+  // Normal echo of the currently owned active source keeps active ownership (both primary and active_marker fallback).
+  EXPECT_EQ(
+    classify_own_selection_echo(true, true, active->marker_mime, active),
+    own_echo_action_e::keep_active
+  );
+  EXPECT_EQ(
+    classify_own_selection_echo(true, true, active->marker_mime, nullptr),
+    own_echo_action_e::keep_active
+  );
+
+  // A failed lazy offer never restores ownership even if its marker still matches active_source_marker.
+  auto failed_lazy = std::make_shared<sds::clipboard::wl::owned_t>();
+  failed_lazy->generation = 4;
+  failed_lazy->marker_mime = "application/x-sds-own-4";
+  failed_lazy->lazy = std::make_shared<sds::clipboard::wl::lazy_state_t>();
+  failed_lazy->lazy->failed = true;
+  EXPECT_EQ(
+    classify_own_selection_echo(false, true, failed_lazy->marker_mime, failed_lazy),
+    own_echo_action_e::discard_superseded
+  );
+}
+
 TEST(ClipboardWaylandBackendTest, FailsToStartWithoutWaylandDisplay) {
   const scoped_env_t guard {"WAYLAND_DISPLAY", nullptr};
   auto backend = sds::clipboard::wl::make_backend();
