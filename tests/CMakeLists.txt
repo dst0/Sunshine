@@ -254,6 +254,10 @@ foreach(dep ${SUNSHINE_TARGET_DEPENDENCIES})
     add_dependencies(${PROJECT_NAME} ${dep})  # compile these before sunshine
 endforeach()
 
+if(TARGET sds_build_info_header AND NOT sds_build_info_header IN_LIST SUNSHINE_TARGET_DEPENDENCIES)
+    add_dependencies(${PROJECT_NAME} sds_build_info_header)
+endif()
+
 # Ensure locale files are synchronized before building the test executable
 add_dependencies(${PROJECT_NAME} sync_locale_files)
 

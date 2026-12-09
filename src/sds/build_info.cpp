@@ -32,13 +32,19 @@
 #ifdef __APPLE__
   #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__)
+  // sys/types.h must come before sys/sysctl.h on FreeBSD
+  // clang-format off
+  #include <sys/types.h>
   #include <sys/sysctl.h>
+// clang-format on
 #endif
 
 // local includes
 #include "build_info.h"
 
-#if defined(__has_include)
+#ifdef SDS_GENERATED_BUILD_INFO_HEADER
+  #include "sds_build_info.h"
+#elif defined(__has_include)
   #if __has_include("sds_build_info.h")
     #include "sds_build_info.h"
   #endif
@@ -78,7 +84,11 @@ namespace sds {
         }
         if (n < buf.size()) {
           buf.resize(n);
-          return fs::path(buf).parent_path();
+          const auto parent = fs::path(buf).parent_path();
+          if (parent.empty()) {
+            return std::nullopt;
+          }
+          return parent;
         }
         if (buf.size() >= 32768) {
           return std::nullopt;
@@ -100,36 +110,50 @@ namespace sds {
       if (ec) {
         return std::nullopt;
       }
-      return canonical.parent_path();
+      const auto parent = canonical.parent_path();
+      if (parent.empty()) {
+        return std::nullopt;
+      }
+      return parent;
 #elif defined(__FreeBSD__)
       int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
       std::array<char, 4096> buf {};
       std::size_t size = buf.size();
-      if (::sysctl(mib, 4, buf.data(), &size, nullptr, 0) != 0 || size == 0 || size >= buf.size()) {
+      if (::sysctl(mib, 4, buf.data(), &size, nullptr, 0) != 0 || size == 0 || size > buf.size() || buf[0] != '/') {
         return std::nullopt;
       }
-      buf[size] = '\0';
-      return fs::path(buf.data()).parent_path();
+      buf[size - 1] = '\0';
+      const auto parent = fs::path(buf.data()).parent_path();
+      if (parent.empty()) {
+        return std::nullopt;
+      }
+      return parent;
 #else
       std::array<char, 4096> buf {};
       const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
-      if (n <= 0 || static_cast<std::size_t>(n) >= buf.size()) {
+      if (n <= 0 || static_cast<std::size_t>(n) >= buf.size() - 1) {
         return std::nullopt;
       }
       buf[static_cast<std::size_t>(n)] = '\0';
-      return fs::path(buf.data()).parent_path();
+      const auto parent = fs::path(buf.data()).parent_path();
+      if (parent.empty()) {
+        return std::nullopt;
+      }
+      return parent;
 #endif
     }
 
     std::string read_small_regular_file_no_symlinks(const fs::path &path) {
 #ifndef _WIN32
-      const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      int fd = -1;
+      do {
+        fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      } while (fd < 0 && errno == EINTR);
       if (fd < 0) {
         return {};
       }
       struct stat st {};
-      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-          static_cast<std::size_t>(st.st_size) > MAX_BUILD_INFO_FILE_BYTES) {
+      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || static_cast<std::uintmax_t>(st.st_size) > MAX_BUILD_INFO_FILE_BYTES) {
         ::close(fd);
         return {};
       }
@@ -141,7 +165,8 @@ namespace sds {
           if (errno == EINTR) {
             continue;
           }
-          break;
+          ::close(fd);
+          return {};
         }
         if (got == 0) {
           break;
@@ -155,7 +180,7 @@ namespace sds {
       const HANDLE h = CreateFileW(
         path.c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -165,12 +190,7 @@ namespace sds {
         return {};
       }
       BY_HANDLE_FILE_INFORMATION info {};
-      if (!GetFileInformationByHandle(h, &info) ||
-          (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-          (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-          info.nFileSizeHigh != 0 ||
-          info.nFileSizeLow == 0 ||
-          info.nFileSizeLow > MAX_BUILD_INFO_FILE_BYTES) {
+      if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || info.nFileSizeHigh != 0 || info.nFileSizeLow == 0 || info.nFileSizeLow > MAX_BUILD_INFO_FILE_BYTES) {
         CloseHandle(h);
         return {};
       }
@@ -184,6 +204,30 @@ namespace sds {
       out.resize(read_bytes);
       return out;
 #endif
+    }
+
+    build_info_t resolve_runtime_build_info() {
+      build_info_t info {
+        sanitize_build_commit(SDS_BUILD_COMMIT),
+        sanitize_build_version(SDS_BUILD_VERSION),
+      };
+      if (!info.commit.empty() && !info.version.empty()) {
+        return info;
+      }
+
+      if (const auto dir = current_executable_dir()) {
+        const auto parsed = read_build_info_from_dir(*dir);
+        const bool can_adopt_version = info.version.empty() &&
+                                       !parsed.version.empty() &&
+                                       (info.commit.empty() || parsed.commit.empty() || parsed.commit == info.commit);
+        if (info.commit.empty() && !parsed.commit.empty()) {
+          info.commit = parsed.commit;
+        }
+        if (can_adopt_version) {
+          info.version = parsed.version;
+        }
+      }
+      return info;
     }
 
 #ifdef SUNSHINE_TESTS
@@ -222,7 +266,7 @@ namespace sds {
 
   std::string sanitize_build_version(const std::string_view raw) {
     const auto trimmed = trim_ascii(raw);
-    if (trimmed.empty() || trimmed.size() > 64) {
+    if (trimmed.empty() || trimmed.size() > 64 || trimmed.front() == '-') {
       return {};
     }
     for (const unsigned char ch : trimmed) {
@@ -282,24 +326,8 @@ namespace sds {
     }
 #endif
 
-    build_info_t info {
-      sanitize_build_commit(SDS_BUILD_COMMIT),
-      sanitize_build_version(SDS_BUILD_VERSION),
-    };
-    if (!info.commit.empty()) {
-      return info;
-    }
-
-    if (const auto dir = current_executable_dir()) {
-      const auto parsed = read_build_info_from_dir(*dir);
-      if (!parsed.commit.empty()) {
-        info.commit = parsed.commit;
-      }
-      if (info.version.empty() && !parsed.version.empty()) {
-        info.version = parsed.version;
-      }
-    }
-    return info;
+    static const build_info_t cached = resolve_runtime_build_info();
+    return cached;
   }
 
 #ifdef SUNSHINE_TESTS
