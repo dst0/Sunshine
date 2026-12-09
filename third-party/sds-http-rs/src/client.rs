@@ -330,9 +330,7 @@ fn build_request_wire(
     out.extend_from_slice(path.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
-    let has_host = headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
     if !has_host {
         out.extend_from_slice(b"Host: ");
         if let Ok(ip) = settings.host.parse::<IpAddr>() {
@@ -367,7 +365,8 @@ fn build_request_wire(
             .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
         let is_chunked = headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("transfer-encoding")
-                && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+                && v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
         });
         if !has_len && !is_chunked {
             out.extend_from_slice(b"Content-Length: ");
@@ -590,7 +589,9 @@ async fn read_client_response(
 }
 
 fn find_response_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|pos| pos + 4)
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
 }
 
 fn extract_status_line_code(raw_head: &[u8], code: u16, reason: &str) -> String {
@@ -707,7 +708,11 @@ async fn read_chunked_body(
                 )
             })?;
             if n == 0 {
-                return Err((ErrorKind::Eof, "unexpected EOF in chunked body".into(), false));
+                return Err((
+                    ErrorKind::Eof,
+                    "unexpected EOF in chunked body".into(),
+                    false,
+                ));
             }
             conn.take_buf().extend_from_slice(&tmp[..n]);
         };
@@ -786,7 +791,11 @@ async fn read_chunked_body(
             conn.take_buf().extend_from_slice(&tmp[..n]);
         }
         if &conn.take_buf()[..2] != b"\r\n" {
-            return Err((ErrorKind::Protocol, "missing CRLF after chunk".into(), false));
+            return Err((
+                ErrorKind::Protocol,
+                "missing CRLF after chunk".into(),
+                false,
+            ));
         }
         conn.take_buf().drain(..2);
     }

@@ -8,7 +8,10 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 // lib includes
 #include <display_device/display_power_interface.h>
@@ -151,6 +154,30 @@ namespace display_device {
   [[nodiscard]] EnumeratedDeviceList enumerate_devices();
 
   /**
+   * @brief Query the active resolution of `output_name` (or the primary/first active display) from enumerated devices.
+   *
+   * @param output_name Configured output ID, display name, or friendly name, or empty for primary/first active display.
+   * @return `{width, height}` in physical pixels when determinable, or `std::nullopt`.
+   */
+  [[nodiscard]] std::optional<std::pair<int, int>> query_active_resolution(std::string_view output_name = {});
+
+  /**
+   * @brief Decide whether display configuration should be reverted when the last streaming session disconnects.
+   *
+   * @param config_revert_on_disconnect Host `config::video.dd.config_revert_on_disconnect` setting.
+   * @param app_running Whether a launched application is still running on the host.
+   * @param sds_match_resolution Per-session `sdsMatchRes` override, if specified.
+   * @param sds_revert_resolution Per-session `sdsRevertRes` override, if specified.
+   * @return `true` when `revert_configuration()` should run on disconnect.
+   */
+  [[nodiscard]] bool should_revert_on_disconnect(
+    bool config_revert_on_disconnect,
+    bool app_running,
+    std::optional<bool> sds_match_resolution,
+    std::optional<bool> sds_revert_resolution
+  );
+
+  /**
    * @brief A tag structure indicating that configuration parsing has failed.
    */
   struct failed_to_parse_tag_t {};
@@ -160,10 +187,17 @@ namespace display_device {
    */
   struct configuration_disabled_tag_t {};
 
+#ifdef _WIN32
+  inline constexpr bool DEFAULT_PROMOTE_DISABLED_FOR_SESSION_MATCH = true;  ///< Promote `dd.configuration_option == disabled` to `VerifyOnly` when `sdsMatchRes=1` on Windows.
+#else
+  inline constexpr bool DEFAULT_PROMOTE_DISABLED_FOR_SESSION_MATCH = false;  ///< Leave `dd.configuration_option == disabled` untouched on non-Windows platforms.
+#endif
+
   /**
    * @brief Parse the user configuration and the session information.
    * @param video_config User's video related configuration.
    * @param session Session information.
+   * @param promote_disabled_for_session_match Promote `dd.configuration_option == disabled` to `VerifyOnly` + automatic mode matching when `session.sds_match_resolution == true`.
    * @return Parsed single display configuration or
    *         a tag indicating that the parsing has failed or
    *         a tag indicating that the user does not want to perform any configuration.
@@ -178,7 +212,11 @@ namespace display_device {
    * }
    * @examples_end
    */
-  [[nodiscard]] std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(const config::video_t &video_config, const rtsp_stream::launch_session_t &session);
+  [[nodiscard]] std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(
+    const config::video_t &video_config,
+    const rtsp_stream::launch_session_t &session,
+    bool promote_disabled_for_session_match = DEFAULT_PROMOTE_DISABLED_FOR_SESSION_MATCH
+  );
 
 #ifdef SUNSHINE_TESTS
   class SettingsManagerInterface;

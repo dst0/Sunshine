@@ -242,7 +242,9 @@ pub fn build_client_config(
         let verifier = Arc::new(NoVerifyServerCertVerifier {
             algs: provider.signature_verification_algorithms,
         });
-        builder.dangerous().with_custom_certificate_verifier(verifier)
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
     };
 
     let mut config = match (cert_file, key_file) {

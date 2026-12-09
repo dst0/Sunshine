@@ -407,23 +407,23 @@ namespace display_device {
      * @param video_config User's video related configuration.
      * @param session Session information.
      * @param config A reference to a display config object that will be modified on success.
+     * @param effective_option Effective resolution policy after session overrides.
+     * @param effective_sops Effective SOPS authorization after session overrides.
      * @returns True on successful parsing, false otherwise.
-     *
-     * @examples
-     * const std::shared_ptr<rtsp_stream::launch_session_t> launch_session;
-     * const config::video_t &video_config { config::video };
-     *
-     * SingleDisplayConfiguration config;
-     * const bool success = parse_resolution_option(video_config, *launch_session, config);
-     * @examples_end
      */
-    bool parse_resolution_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
+    bool parse_resolution_option(
+      const config::video_t &video_config,
+      const rtsp_stream::launch_session_t &session,
+      SingleDisplayConfiguration &config,
+      config::video_t::dd_t::resolution_option_e effective_option,
+      bool effective_sops
+    ) {
       using resolution_option_e = config::video_t::dd_t::resolution_option_e;
 
-      switch (video_config.dd.resolution_option) {
+      switch (effective_option) {
         case resolution_option_e::automatic:
           {
-            if (!session.enable_sops) {
+            if (!effective_sops) {
               BOOST_LOG(warning) << R"(Sunshine is configured to change resolution automatically, but the "Optimize game settings" is not set in the client! Resolution will not be changed.)";
             } else if (session.width >= 0 && session.height >= 0) {
               config.m_resolution = Resolution {
@@ -438,7 +438,7 @@ namespace display_device {
           }
         case resolution_option_e::manual:
           {
-            if (!session.enable_sops) {
+            if (!effective_sops) {
               BOOST_LOG(warning) << R"(Sunshine is configured to change resolution manually, but the "Optimize game settings" is not set in the client! Resolution will not be changed.)";
             } else {
               if (!parse_resolution_string(video_config.dd.manual_resolution, config.m_resolution)) {
@@ -465,20 +465,18 @@ namespace display_device {
      * @param video_config User's video related configuration.
      * @param session Session information.
      * @param config A reference to a config object that will be modified on success.
+     * @param effective_option Effective refresh-rate policy after session overrides.
      * @returns True on successful parsing, false otherwise.
-     *
-     * @examples
-     * const std::shared_ptr<rtsp_stream::launch_session_t> launch_session;
-     * const config::video_t &video_config { config::video };
-     *
-     * SingleDisplayConfiguration config;
-     * const bool success = parse_refresh_rate_option(video_config, *launch_session, config);
-     * @examples_end
      */
-    bool parse_refresh_rate_option(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
+    bool parse_refresh_rate_option(
+      const config::video_t &video_config,
+      const rtsp_stream::launch_session_t &session,
+      SingleDisplayConfiguration &config,
+      config::video_t::dd_t::refresh_rate_option_e effective_option
+    ) {
       using refresh_rate_option_e = config::video_t::dd_t::refresh_rate_option_e;
 
-      switch (video_config.dd.refresh_rate_option) {
+      switch (effective_option) {
         case refresh_rate_option_e::automatic:
           {
             if (session.fps >= 0) {
@@ -545,14 +543,18 @@ namespace display_device {
     };
 
     /**
-     * @brief Determine the ramapping type from the user config.
-     * @param video_config User's video related configuration.
+     * @brief Determine the remapping type from the effective resolution and refresh-rate policies.
+     * @param effective_res_opt Effective resolution selection option.
+     * @param effective_fps_opt Effective refresh-rate selection option.
      * @returns Enum value if remapping can be performed, null optional if remapping shall be skipped.
      */
-    std::optional<remapping_type_e> determine_remapping_type(const config::video_t &video_config) {
+    std::optional<remapping_type_e> determine_remapping_type(
+      config::video_t::dd_t::resolution_option_e effective_res_opt,
+      config::video_t::dd_t::refresh_rate_option_e effective_fps_opt
+    ) {
       using dd_t = config::video_t::dd_t;
-      const bool auto_resolution {video_config.dd.resolution_option == dd_t::resolution_option_e::automatic};
-      const bool auto_refresh_rate {video_config.dd.refresh_rate_option == dd_t::refresh_rate_option_e::automatic};
+      const bool auto_resolution {effective_res_opt == dd_t::resolution_option_e::automatic};
+      const bool auto_refresh_rate {effective_fps_opt == dd_t::refresh_rate_option_e::automatic};
 
       if (auto_resolution && auto_refresh_rate) {
         return remapping_type_e::mixed;
@@ -618,22 +620,22 @@ namespace display_device {
     }
 
     /**
-     * @brief Remap the the requested display mode based on the config.
+     * @brief Remap the requested display mode based on the config.
      * @param video_config User's video related configuration.
-     * @param session Session information.
      * @param config A reference to a config object that will be modified on success.
+     * @param effective_res_opt Effective resolution selection option.
+     * @param effective_fps_opt Effective refresh-rate selection option.
+     * @param effective_sops Effective SOPS authorization after session overrides.
      * @returns True if the remapping was performed or skipped, false if remapping has failed due to invalid config.
-     *
-     * @examples
-     * const std::shared_ptr<rtsp_stream::launch_session_t> launch_session;
-     * const config::video_t &video_config { config::video };
-     *
-     * SingleDisplayConfiguration config;
-     * const bool success = remap_display_mode_if_needed(video_config, *launch_session, config);
-     * @examples_end
      */
-    bool remap_display_mode_if_needed(const config::video_t &video_config, const rtsp_stream::launch_session_t &session, SingleDisplayConfiguration &config) {
-      const auto remapping_type {determine_remapping_type(video_config)};
+    bool remap_display_mode_if_needed(
+      const config::video_t &video_config,
+      SingleDisplayConfiguration &config,
+      config::video_t::dd_t::resolution_option_e effective_res_opt,
+      config::video_t::dd_t::refresh_rate_option_e effective_fps_opt,
+      bool effective_sops
+    ) {
+      const auto remapping_type {determine_remapping_type(effective_res_opt, effective_fps_opt)};
       if (!remapping_type) {
         return true;
       }
@@ -684,7 +686,7 @@ namespace display_device {
           return false;
         }
 
-        if (!session.enable_sops && (parsed_entry->requested_resolution || parsed_entry->final_resolution)) {
+        if (!effective_sops && (parsed_entry->requested_resolution || parsed_entry->final_resolution)) {
           BOOST_LOG(warning) << R"(Skipping remapping entry, because the "Optimize game settings" is not set in the client! Entry:\n)"
                              << entry_to_string(entry);
           continue;
@@ -1030,8 +1032,67 @@ namespace display_device {
     });
   }
 
-  std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
-    const auto device_prep {parse_device_prep_option(video_config)};
+  std::optional<std::pair<int, int>> query_active_resolution(std::string_view output_name) {
+    const auto devices {enumerate_devices()};
+    const auto has_valid_res = [](const EnumeratedDevice &dev) {
+      return dev.m_info.has_value() &&
+             dev.m_info->m_resolution.m_width > 0 &&
+             dev.m_info->m_resolution.m_height > 0;
+    };
+    const auto to_pair = [](const EnumeratedDevice &dev) {
+      return std::pair {
+        static_cast<int>(dev.m_info->m_resolution.m_width),
+        static_cast<int>(dev.m_info->m_resolution.m_height)
+      };
+    };
+
+    if (!output_name.empty()) {
+      for (const auto &dev : devices) {
+        if (has_valid_res(dev) && (dev.m_device_id == output_name || dev.m_display_name == output_name || dev.m_friendly_name == output_name)) {
+          return to_pair(dev);
+        }
+      }
+    }
+    for (const auto &dev : devices) {
+      if (has_valid_res(dev) && dev.m_info->m_primary) {
+        return to_pair(dev);
+      }
+    }
+    for (const auto &dev : devices) {
+      if (has_valid_res(dev)) {
+        return to_pair(dev);
+      }
+    }
+    return std::nullopt;
+  }
+
+  bool should_revert_on_disconnect(
+    bool config_revert_on_disconnect,
+    bool app_running,
+    std::optional<bool> sds_match_resolution,
+    std::optional<bool> sds_revert_resolution
+  ) {
+    bool revert = app_running ? config_revert_on_disconnect : true;
+    if (sds_match_resolution.value_or(false)) {
+      revert = sds_revert_resolution.value_or(true);
+    }
+    return revert;
+  }
+
+  std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(
+    const config::video_t &video_config,
+    const rtsp_stream::launch_session_t &session,
+    bool promote_disabled_for_session_match
+  ) {
+    const bool match_requested = session.sds_match_resolution.has_value() && *session.sds_match_resolution;
+    const bool keep_host_resolution = session.sds_match_resolution.has_value() && !*session.sds_match_resolution;
+
+    bool promoted_from_disabled = false;
+    auto device_prep {parse_device_prep_option(video_config)};
+    if (!device_prep && match_requested && promote_disabled_for_session_match) {
+      device_prep = SingleDisplayConfiguration::DevicePreparation::VerifyOnly;
+      promoted_from_disabled = true;
+    }
     if (!device_prep) {
       return configuration_disabled_tag_t {};
     }
@@ -1040,14 +1101,16 @@ namespace display_device {
     config.m_device_id = video_config.output_name;
     config.m_device_prep = *device_prep;
 
-    const auto hdr_state {parse_hdr_option(video_config, session)};
+    if (!promoted_from_disabled) {
+      const auto hdr_state {parse_hdr_option(video_config, session)};
 #ifdef __APPLE__
-    if (hdr_state) {
-      BOOST_LOG(info) << "Ignoring HDR display device request on macOS because macOS HDR changes are not supported by libdisplaydevice.";
-    }
+      if (hdr_state) {
+        BOOST_LOG(info) << "Ignoring HDR display device request on macOS because macOS HDR changes are not supported by libdisplaydevice.";
+      }
 #else
-    config.m_hdr_state = hdr_state;
+      config.m_hdr_state = hdr_state;
 #endif
+    }
 
 #ifdef __APPLE__
     if (config.m_device_prep != SingleDisplayConfiguration::DevicePreparation::VerifyOnly) {
@@ -1055,17 +1118,36 @@ namespace display_device {
     }
 #endif
 
-    if (!parse_resolution_option(video_config, session, config)) {
+    if (keep_host_resolution) {
+      return config;
+    }
+
+    using resolution_option_e = config::video_t::dd_t::resolution_option_e;
+    using refresh_rate_option_e = config::video_t::dd_t::refresh_rate_option_e;
+
+    const bool effective_sops = session.enable_sops || match_requested;
+    auto effective_res_opt = video_config.dd.resolution_option;
+    auto effective_fps_opt = video_config.dd.refresh_rate_option;
+    if (match_requested) {
+      if (promoted_from_disabled || effective_res_opt == resolution_option_e::disabled) {
+        effective_res_opt = resolution_option_e::automatic;
+      }
+      if (promoted_from_disabled || effective_fps_opt == refresh_rate_option_e::disabled) {
+        effective_fps_opt = refresh_rate_option_e::automatic;
+      }
+    }
+
+    if (!parse_resolution_option(video_config, session, config, effective_res_opt, effective_sops)) {
       // Error already logged
       return failed_to_parse_tag_t {};
     }
 
-    if (!parse_refresh_rate_option(video_config, session, config)) {
+    if (!parse_refresh_rate_option(video_config, session, config, effective_fps_opt)) {
       // Error already logged
       return failed_to_parse_tag_t {};
     }
 
-    if (!remap_display_mode_if_needed(video_config, session, config)) {
+    if (!promoted_from_disabled && !remap_display_mode_if_needed(video_config, config, effective_res_opt, effective_fps_opt, effective_sops)) {
       // Error already logged
       return failed_to_parse_tag_t {};
     }

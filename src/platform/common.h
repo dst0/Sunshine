@@ -550,6 +550,8 @@ namespace platf {
     std::int32_t pixel_pitch {};  ///< Bytes per pixel in the image buffer.
     std::int32_t row_pitch {};  ///< Bytes between consecutive image rows.
     bool is_vram_only {false};  ///< True when the underlying pixel buffer lives in GPU VRAM only (never read on CPU).
+    const std::uint8_t *cpu_bgra_data {};  ///< Optional CPU-readable BGRA8 snapshot of a VRAM frame (`is_vram_only == true`).
+    std::int32_t cpu_bgra_row_pitch {};  ///< Bytes between consecutive rows in `cpu_bgra_data` when non-null.
     bool has_cursor_rect {false};  ///< True when a software cursor was blended into `data`.
     std::int32_t cursor_x {};  ///< Blended cursor bounding-box left pixel.
     std::int32_t cursor_y {};  ///< Blended cursor bounding-box top pixel.

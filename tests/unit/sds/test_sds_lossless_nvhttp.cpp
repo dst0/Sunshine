@@ -26,15 +26,19 @@
 // lib includes
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
+#include <display_device/settings_manager_interface.h>
+#include <display_device/settings_persistence_interface.h>
 #include <Simple-Web-Server/client_https.hpp>
 
 // local includes
 #include <src/config.h>
 #include <src/crypto.h>
+#include <src/display_device.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/rtsp.h>
 #include <src/stream.h>
+#include <src/video.h>
 #include <src/video_packed444.h>
 
 namespace fs = std::filesystem;
@@ -64,6 +68,53 @@ namespace {
   };
 
   /**
+   * @brief Stub settings manager reporting a configurable active display resolution for lossless `/launch` and `/resume` tests.
+   */
+  class stub_display_settings_manager_t: public display_device::SettingsManagerInterface {
+  public:
+    /**
+     * @brief Construct a stub settings manager reporting one active primary display of `width x height`.
+     *
+     * @param width Active display width in pixels.
+     * @param height Active display height in pixels.
+     */
+    stub_display_settings_manager_t(unsigned int width, unsigned int height) {
+      devices_.push_back(display_device::EnumeratedDevice {
+        .m_device_id = "test-display",
+        .m_display_name = "TEST-1",
+        .m_friendly_name = "Test Display",
+        .m_info = display_device::EnumeratedDevice::Info {
+          .m_resolution = {width, height},
+          .m_primary = true,
+        },
+      });
+    }
+
+    [[nodiscard]] display_device::EnumeratedDeviceList enumAvailableDevices() const override {
+      return devices_;
+    }
+
+    [[nodiscard]] std::string getDisplayName(const std::string &device_id) const override {
+      return device_id;
+    }
+
+    [[nodiscard]] ApplyResult applySettings(const display_device::SingleDisplayConfiguration &) override {
+      return ApplyResult::Ok;
+    }
+
+    [[nodiscard]] RevertResult revertSettings() override {
+      return RevertResult::Ok;
+    }
+
+    [[nodiscard]] bool resetPersistence() override {
+      return true;
+    }
+
+  private:
+    display_device::EnumeratedDeviceList devices_;  ///< Reported active displays.
+  };
+
+  /**
    * @brief Fixture mounting production `/launch`, `/resume`, and `/serverinfo` over verifying mTLS.
    */
   class SdsLosslessNvhttpTest: public BaseTest {
@@ -76,6 +127,9 @@ namespace {
       saved_fresh_state_ = config::sunshine.flags[config::flag::FRESH_STATE];
       saved_lossless_video_ = config::sds.lossless_video;
       saved_lossless_encoder_ = config::sds.lossless_encoder;
+      saved_max_stream_width_ = config::video.max_stream_width;
+      saved_max_stream_height_ = config::video.max_stream_height;
+      saved_chosen_encoder_ = video::test_support::get_chosen_encoder_for_test();
       saved_proc_ = std::move(proc::proc);
 
       config::nvhttp.file_state = (base_ / "state.json").string();
@@ -140,6 +194,9 @@ namespace {
         rtsp_stream::test_support::remove_session(dummy_session_);
         dummy_session_.reset();
       }
+      display_device::test_reset_display_device();
+      video::test_support::set_probe_encoders_override_for_test(nullptr);
+      video::test_support::set_chosen_encoder_for_test(saved_chosen_encoder_);
       rtsp_stream::test_support::pop_launch_session();
       proc::proc.terminate();
       proc::proc = std::move(saved_proc_);
@@ -157,6 +214,8 @@ namespace {
       config::sunshine.flags[config::flag::FRESH_STATE] = saved_fresh_state_;
       config::sds.lossless_video = saved_lossless_video_;
       config::sds.lossless_encoder = saved_lossless_encoder_;
+      config::video.max_stream_width = saved_max_stream_width_;
+      config::video.max_stream_height = saved_max_stream_height_;
 
       std::error_code ec;
       fs::remove_all(base_, ec);
@@ -201,7 +260,7 @@ namespace {
     }
 
     /**
-     * @brief Insert a synthetic RUNNING session so non-lossless paths skip hardware encoder probing.
+     * @brief Insert a synthetic RUNNING compressed session and seed `chosen_encoder` so non-lossless paths skip hardware encoder probing.
      */
     void insert_dummy_active_session() {
       if (!dummy_session_) {
@@ -210,16 +269,18 @@ namespace {
           stream::session::state_e::RUNNING
         );
         rtsp_stream::test_support::insert_session(dummy_session_);
+        video::test_support::set_chosen_encoder_for_test(&video::software);
       }
     }
 
     /**
-     * @brief Remove the synthetic RUNNING session.
+     * @brief Remove the synthetic RUNNING session and restore `saved_chosen_encoder_`.
      */
     void remove_dummy_active_session() {
       if (dummy_session_) {
         rtsp_stream::test_support::remove_session(dummy_session_);
         dummy_session_.reset();
+        video::test_support::set_chosen_encoder_for_test(saved_chosen_encoder_);
       }
     }
 
@@ -254,6 +315,9 @@ namespace {
     bool saved_fresh_state_ = false;  ///< Restored after test.
     bool saved_lossless_video_ = true;  ///< Restored after test.
     std::string saved_lossless_encoder_;  ///< Restored after test.
+    int saved_max_stream_width_ = 0;  ///< Restored after test.
+    int saved_max_stream_height_ = 0;  ///< Restored after test.
+    video::encoder_t *saved_chosen_encoder_ = nullptr;  ///< Restored after test.
     proc::proc_t saved_proc_;  ///< Restored after test.
     credential_files_t server_creds_;  ///< Server mTLS identity.
     credential_files_t client_creds_;  ///< Paired client mTLS identity.
@@ -507,4 +571,140 @@ TEST_F(SdsLosslessNvhttpTest, ParallelLaunchResumeAndCancelLeaveConsistentState)
   }
   EXPECT_EQ(proc::proc.running(), 0);
   rtsp_stream::test_support::pop_launch_session();
+}
+
+TEST_F(SdsLosslessNvhttpTest, LaunchAndResumeReportStreamDimensionsAndSessionResolutionFlags) {
+  auto placebo_launch = std::make_shared<rtsp_stream::launch_session_t>();
+  placebo_launch->width = 1920;
+  placebo_launch->height = 1080;
+  placebo_launch->fps = 60;
+  placebo_launch->surround_info = 2;
+
+  // Clamped compressed launch reports post-cap dimensions and tri-state sdsMatchRes/sdsRevertRes.
+  config::video.max_stream_width = 1280;
+  config::video.max_stream_height = 720;
+  insert_dummy_active_session();
+  {
+    const auto r = get_xml(launch_path("&sdsMatchRes=0"));
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    EXPECT_EQ(r.tree.get<int>("root.sdsStreamWidth", 0), 1280);
+    EXPECT_EQ(r.tree.get<int>("root.sdsStreamHeight", 0), 720);
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    ASSERT_TRUE(sess->sds_match_resolution.has_value());
+    EXPECT_FALSE(*sess->sds_match_resolution);
+    EXPECT_FALSE(sess->sds_revert_resolution.has_value());
+  }
+  {
+    const auto r = get_xml(launch_path("&sdsMatchRes=1&sdsRevertRes=1"));
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_EQ(sess->sds_match_resolution, std::optional<bool> {true});
+    EXPECT_EQ(sess->sds_revert_resolution, std::optional<bool> {true});
+  }
+  {
+    const auto r = get_xml(launch_path());
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_FALSE(sess->sds_match_resolution.has_value());
+    EXPECT_FALSE(sess->sds_revert_resolution.has_value());
+  }
+  remove_dummy_active_session();
+
+  config::video.max_stream_width = 0;
+  config::video.max_stream_height = 0;
+
+  // Lossless launch and resume report actual active display resolution when determinable.
+  const auto persistence = display_device::test_make_watched_persistence();
+  display_device::test_install_settings_manager(
+    std::make_unique<stub_display_settings_manager_t>(2560, 1440),
+    persistence
+  );
+  {
+    const auto r = get_xml(launch_path("&sdsLosslessMode=1&sdsMatchRes=0"));
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    const int reported_w = r.tree.get<int>("root.sdsStreamWidth", 0);
+    const int reported_h = r.tree.get<int>("root.sdsStreamHeight", 0);
+    // If no live X11/Wayland output overrides the stub settings manager, expect 2560x1440; otherwise positive live display dimensions.
+    EXPECT_GT(reported_w, 0);
+    EXPECT_GT(reported_h, 0);
+    if (platf::active_display_backend() != "wayland" && platf::active_display_backend() != "x11") {
+      EXPECT_EQ(reported_w, 2560);
+      EXPECT_EQ(reported_h, 1440);
+    }
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_TRUE(sess->lossless_mode);
+  }
+
+  ASSERT_EQ(proc::proc.execute(42, placebo_launch), 0);
+  {
+    const auto r = get_xml(resume_path("&sdsLosslessMode=1&sdsMatchRes=0"));
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    EXPECT_GT(r.tree.get<int>("root.sdsStreamWidth", 0), 0);
+    EXPECT_GT(r.tree.get<int>("root.sdsStreamHeight", 0), 0);
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_EQ(sess->sds_match_resolution, std::optional<bool> {false});
+  }
+
+  // Keep a dummy active session inserted while verifying sdsMatchRes=1&sdsRevertRes=0 on `/resume`
+  // so unit tests never mutate a live Xvfb/Wayland/developer display mode.
+  insert_dummy_active_session();
+  {
+    const auto r = get_xml(resume_path("&sdsLosslessMode=1&sdsMatchRes=1&sdsRevertRes=0"));
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    EXPECT_GT(r.tree.get<int>("root.sdsStreamWidth", 0), 0);
+    EXPECT_GT(r.tree.get<int>("root.sdsStreamHeight", 0), 0);
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_EQ(sess->sds_match_resolution, std::optional<bool> {true});
+    EXPECT_EQ(sess->sds_revert_resolution, std::optional<bool> {false});
+  }
+  remove_dummy_active_session();
+  display_device::test_reset_display_device();
+
+  // Concurrent compressed resume while an unprobed lossless session is active must invoke probe_encoders()
+  // (returning 503 on probe failure, or 200 OK with a non-null chosen_encoder on probe success).
+  auto active_lossless = stream::session::test_support::make_session(
+    client_creds_.cert_pem,
+    stream::session::state_e::RUNNING
+  );
+  rtsp_stream::test_support::insert_session(active_lossless);
+  video::test_support::set_chosen_encoder_for_test(nullptr);
+  EXPECT_FALSE(video::has_chosen_encoder());
+
+  int probe_calls = 0;
+  video::test_support::set_probe_encoders_override_for_test([&probe_calls]() {
+    ++probe_calls;
+    return -1;
+  });
+  {
+    const auto r = get_xml(resume_path("&sdsLosslessMode=0"));
+    EXPECT_EQ(probe_calls, 1);
+    EXPECT_EQ(r.status_code, 503);
+    EXPECT_FALSE(video::has_chosen_encoder());
+    EXPECT_EQ(rtsp_stream::test_support::pop_launch_session(), nullptr);
+  }
+
+  video::test_support::set_probe_encoders_override_for_test([&probe_calls]() {
+    ++probe_calls;
+    video::test_support::set_chosen_encoder_for_test(video::test_support::get_software_encoder_for_test());
+    return 0;
+  });
+  {
+    const auto r = get_xml(resume_path("&sdsLosslessMode=0"));
+    EXPECT_EQ(probe_calls, 2);
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    EXPECT_TRUE(video::has_chosen_encoder());
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_FALSE(sess->lossless_mode);
+  }
+
+  video::test_support::set_probe_encoders_override_for_test(nullptr);
+  video::test_support::set_chosen_encoder_for_test(saved_chosen_encoder_);
+  rtsp_stream::test_support::remove_session(active_lossless);
 }
