@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #ifndef _WIN32
   #include <sys/stat.h>
 #endif
@@ -34,6 +35,14 @@
 #include <src/nvhttp.h>
 #include <src/sds/build_info.h>
 
+#ifdef SDS_GENERATED_BUILD_INFO_HEADER
+  #include "sds_build_info.h"
+#elif defined(__has_include)
+  #if __has_include("sds_build_info.h")
+    #include "sds_build_info.h"
+  #endif
+#endif
+
 namespace fs = std::filesystem;
 namespace pt = boost::property_tree;
 using namespace std::literals;
@@ -41,6 +50,33 @@ using namespace std::literals;
 namespace {
   using https_client_t = SimpleWeb::Client<SimpleWeb::HTTPS>;
   using http_client_t = SimpleWeb::Client<SimpleWeb::HTTP>;
+
+  /**
+   * @brief RAII guard removing a temporary scratch directory on scope exit.
+   */
+  struct TempDirGuard {
+    fs::path path;  ///< Managed directory path.
+
+    /**
+     * @brief Construct a guard owning `dir`.
+     *
+     * @param dir Directory path to delete on destruction.
+     */
+    explicit TempDirGuard(fs::path dir):
+        path(std::move(dir)) {}
+
+    TempDirGuard(const TempDirGuard &) = delete;
+    TempDirGuard &operator=(const TempDirGuard &) = delete;
+    TempDirGuard(TempDirGuard &&) = delete;
+    TempDirGuard &operator=(TempDirGuard &&) = delete;
+
+    ~TempDirGuard() {
+      if (!path.empty()) {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+      }
+    }
+  };
 
   /**
    * @brief Credentials written to disk for verifying HTTPS server and client tests.
@@ -67,7 +103,9 @@ namespace {
 
       server_creds_ = write_creds("server", crypto::gen_creds("Sunshine BuildInfo Test Server", 2048));
       client_creds_ = write_creds("client", crypto::gen_creds("Sunshine BuildInfo Test Client", 2048));
-      ASSERT_FALSE(nvhttp::test_support::add_client("test-client", client_creds_.cert_pem, true).empty());
+      unpaired_creds_ = write_creds("unpaired", crypto::gen_creds("Sunshine BuildInfo Unpaired Client", 2048));
+      client_uuid_ = nvhttp::test_support::add_client("test-client", client_creds_.cert_pem, true);
+      ASSERT_FALSE(client_uuid_.empty());
 
       https_server_ = nvhttp::test_support::make_verifying_https_server(
         server_creds_.cert.string(),
@@ -146,6 +184,8 @@ namespace {
     bool saved_fresh_state_ = false;  ///< Restored fresh-state flag.
     credential_files_t server_creds_;  ///< Server TLS credentials.
     credential_files_t client_creds_;  ///< Client mTLS credentials.
+    credential_files_t unpaired_creds_;  ///< Unpaired client TLS credentials.
+    std::string client_uuid_;  ///< Paired client UUID.
     std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope_;  ///< Handler lifetime scope.
     std::unique_ptr<SimpleWeb::ServerBase<nvhttp::SunshineHTTPS>> https_server_;  ///< Paired HTTPS server.
     std::jthread https_thread_;  ///< HTTPS server thread.
@@ -172,7 +212,10 @@ TEST(SdsBuildInfoTest, SanitizesCommitsAndVersions) {
   EXPECT_TRUE(sds::sanitize_build_commit(std::string(65, 'a')).empty());
 
   EXPECT_EQ(sds::sanitize_build_version(" 2026.1207.113000+sds "), "2026.1207.113000+sds");
+  EXPECT_EQ(sds::sanitize_build_version("1.2.3-rc1"), "1.2.3-rc1");
   EXPECT_TRUE(sds::sanitize_build_version("").empty());
+  EXPECT_TRUE(sds::sanitize_build_version("-1.2.3").empty());
+  EXPECT_TRUE(sds::sanitize_build_version("-").empty());
   EXPECT_TRUE(sds::sanitize_build_version("2026.1207 bad").empty());
   EXPECT_TRUE(sds::sanitize_build_version("2026\n1207").empty());
   EXPECT_TRUE(sds::sanitize_build_version(std::string(65, '1')).empty());
@@ -189,17 +232,26 @@ TEST(SdsBuildInfoTest, ParsesBuildInfoFileContent) {
   EXPECT_EQ(parsed.commit, "49339115aecd34bd7be802ef7eb6cd69d0d75a64");
   EXPECT_EQ(parsed.version, "2026.1206.49339115");
 
+  const auto crlf_no_nl = sds::parse_build_info_text(
+    "commit=ABCDEF0123456789\r\n"
+    "build_version=2026.1208.120000-rc1"
+  );
+  EXPECT_EQ(crlf_no_nl.commit, "abcdef0123456789");
+  EXPECT_EQ(crlf_no_nl.version, "2026.1208.120000-rc1");
+
   const auto invalid = sds::parse_build_info_text(
     "commit=49339115aecd34bd7be802ef7eb6cd69d0d75a64\n"
     "commit=not-hex\n"
     "build_version=bad version\n"
+    "build_version=-1.2.3\n"
   );
   EXPECT_EQ(invalid.commit, "49339115aecd34bd7be802ef7eb6cd69d0d75a64");
   EXPECT_TRUE(invalid.version.empty());
 }
 
 TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
-  const auto tmp = test_utils::sds::scratch_dir("sds_build_info_fs");
+  const TempDirGuard tmp_guard(test_utils::sds::scratch_dir("sds_build_info_fs"));
+  const auto &tmp = tmp_guard.path;
   const auto info_path = tmp / "BUILD-INFO.txt";
 
   // 1. Valid regular BUILD-INFO.txt
@@ -211,6 +263,29 @@ TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
   const auto ok = sds::read_build_info_from_dir(tmp);
   EXPECT_EQ(ok.commit, "abcdef0123456789abcdef0123456789abcdef01");
   EXPECT_EQ(ok.version, "2026.1207.234500");
+
+  // 1b. Exact 4096-byte BUILD-INFO.txt must be accepted; 4097 bytes must be rejected
+  {
+    const std::string header = "commit=abcdef0123456789abcdef0123456789abcdef01\nbuild_version=2026.1207.234500\n# ";
+    const std::size_t pad = 4096 - header.size() - 1;
+    {
+      std::ofstream out(info_path, std::ios::binary | std::ios::trunc);
+      out << header << std::string(pad, 'x') << '\n';
+    }
+    ASSERT_EQ(fs::file_size(info_path), 4096u);
+    const auto exact = sds::read_build_info_from_dir(tmp);
+    EXPECT_EQ(exact.commit, "abcdef0123456789abcdef0123456789abcdef01");
+    EXPECT_EQ(exact.version, "2026.1207.234500");
+
+    {
+      std::ofstream out(info_path, std::ios::binary | std::ios::trunc);
+      out << header << std::string(pad + 1, 'x') << '\n';
+    }
+    ASSERT_EQ(fs::file_size(info_path), 4097u);
+    const auto too_long = sds::read_build_info_from_dir(tmp);
+    EXPECT_TRUE(too_long.commit.empty());
+    EXPECT_TRUE(too_long.version.empty());
+  }
 
   // 2. Oversized BUILD-INFO.txt (>4096 bytes) must be rejected
   {
@@ -230,32 +305,63 @@ TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
   }
   std::error_code ec;
   fs::create_symlink(real_target, info_path, ec);
+#ifndef _WIN32
+  ASSERT_FALSE(ec);
+  {
+    const auto sym = sds::read_build_info_from_dir(tmp);
+    EXPECT_TRUE(sym.commit.empty());
+    EXPECT_TRUE(sym.version.empty());
+  }
+#else
   if (!ec) {
     const auto sym = sds::read_build_info_from_dir(tmp);
     EXPECT_TRUE(sym.commit.empty());
+    EXPECT_TRUE(sym.version.empty());
   }
+#endif
   fs::remove(info_path, ec);
 
 #ifndef _WIN32
   // 3b. FIFO / special file must not block and must be refused
-  if (::mkfifo(info_path.c_str(), 0600) == 0) {
+  ASSERT_EQ(::mkfifo(info_path.c_str(), 0600), 0);
+  {
     const auto fifo_res = sds::read_build_info_from_dir(tmp);
     EXPECT_TRUE(fifo_res.commit.empty());
-    fs::remove(info_path, ec);
+    EXPECT_TRUE(fifo_res.version.empty());
   }
+  fs::remove(info_path, ec);
+  ASSERT_FALSE(ec);
 #endif
+
+  // 3c. Directory named BUILD-INFO.txt must return empty
+  ASSERT_TRUE(fs::create_directory(info_path, ec));
+  ASSERT_FALSE(ec);
+  {
+    const auto dir_res = sds::read_build_info_from_dir(tmp);
+    EXPECT_TRUE(dir_res.commit.empty());
+    EXPECT_TRUE(dir_res.version.empty());
+  }
+  fs::remove(info_path, ec);
+  ASSERT_FALSE(ec);
 
   // 4. Non-override build_info() path returns valid sanitized commit & version
   sds::set_build_info_override_for_test(std::nullopt);
   const auto compiled = sds::build_info();
-  if (!compiled.commit.empty()) {
-    EXPECT_EQ(sds::sanitize_build_commit(compiled.commit), compiled.commit);
+#ifdef SDS_GENERATED_BUILD_INFO_HEADER
+  const auto expected_commit = sds::sanitize_build_commit(SDS_BUILD_COMMIT);
+  const auto expected_version = sds::sanitize_build_version(SDS_BUILD_VERSION);
+  EXPECT_EQ(compiled.commit, expected_commit);
+  if (!expected_commit.empty()) {
+    EXPECT_FALSE(compiled.commit.empty());
   }
+  if (!expected_version.empty()) {
+    EXPECT_EQ(compiled.version, expected_version);
+  }
+#endif
+  EXPECT_EQ(sds::sanitize_build_commit(compiled.commit), compiled.commit);
   if (!compiled.version.empty()) {
     EXPECT_EQ(sds::sanitize_build_version(compiled.version), compiled.version);
   }
-
-  fs::remove_all(tmp, ec);
 }
 
 TEST_F(SdsBuildInfoServerTest, EmitsBuildInfoOnlyOverPairedHttps) {
@@ -288,4 +394,82 @@ TEST_F(SdsBuildInfoServerTest, EmitsBuildInfoOnlyOverPairedHttps) {
   EXPECT_TRUE(http_tree.get<std::string>("root.sdsBuildVersion", "").empty());
   EXPECT_EQ(http_body.find("sdsBuildCommit"), std::string::npos);
   EXPECT_EQ(http_body.find("sdsBuildVersion"), std::string::npos);
+
+  // Unpaired HTTPS client must receive 401 and no build info tags.
+  https_client_t unpaired_client(
+    std::format("127.0.0.1:{}", https_port_),
+    false,
+    unpaired_creds_.cert.string(),
+    unpaired_creds_.key.string()
+  );
+  auto unpaired_res = unpaired_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+  ASSERT_NE(unpaired_res, nullptr);
+  EXPECT_EQ(unpaired_res->status_code, "401 Unauthorized");
+  const auto unpaired_body = unpaired_res->content.string();
+  EXPECT_EQ(unpaired_body.find("sdsBuildCommit"), std::string::npos);
+  EXPECT_EQ(unpaired_body.find("sdsBuildVersion"), std::string::npos);
+
+  // Disabled/revoked paired HTTPS client must receive 401 and no build info tags.
+  ASSERT_TRUE(nvhttp::set_client_enabled(client_uuid_, false));
+  auto disabled_res = https_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+  ASSERT_NE(disabled_res, nullptr);
+  EXPECT_EQ(disabled_res->status_code, "401 Unauthorized");
+  const auto disabled_body = disabled_res->content.string();
+  EXPECT_EQ(disabled_body.find("sdsBuildCommit"), std::string::npos);
+  EXPECT_EQ(disabled_body.find("sdsBuildVersion"), std::string::npos);
+}
+
+TEST_F(SdsBuildInfoServerTest, OmitsEmptyOrInvalidBuildInfoFieldsOverPairedHttps) {
+  https_client_t https_client(
+    std::format("127.0.0.1:{}", https_port_),
+    false,
+    client_creds_.cert.string(),
+    client_creds_.key.string()
+  );
+
+  // Empty commit & version -> both omitted
+  sds::set_build_info_override_for_test(sds::build_info_t {"", ""});
+  {
+    auto res = https_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(res->status_code, "200 OK");
+    const auto body = res->content.string();
+    EXPECT_EQ(body.find("sdsBuildCommit"), std::string::npos);
+    EXPECT_EQ(body.find("sdsBuildVersion"), std::string::npos);
+  }
+
+  // Commit-only -> version omitted
+  sds::set_build_info_override_for_test(sds::build_info_t {"0123456", ""});
+  {
+    auto res = https_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(res->status_code, "200 OK");
+    const auto body = res->content.string();
+    const auto tree = parse_xml(body);
+    EXPECT_EQ(tree.get<std::string>("root.sdsBuildCommit", ""), "0123456");
+    EXPECT_EQ(body.find("sdsBuildVersion"), std::string::npos);
+  }
+
+  // Version-only -> commit omitted
+  sds::set_build_info_override_for_test(sds::build_info_t {"", "1.0"});
+  {
+    auto res = https_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(res->status_code, "200 OK");
+    const auto body = res->content.string();
+    const auto tree = parse_xml(body);
+    EXPECT_EQ(body.find("sdsBuildCommit"), std::string::npos);
+    EXPECT_EQ(tree.get<std::string>("root.sdsBuildVersion", ""), "1.0");
+  }
+
+  // Invalid commit & version -> sanitized away and both omitted
+  sds::set_build_info_override_for_test(sds::build_info_t {"<bad>", "a&b"});
+  {
+    auto res = https_client.request("GET", "/serverinfo?uniqueid=0123456789ABCDEF");
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(res->status_code, "200 OK");
+    const auto body = res->content.string();
+    EXPECT_EQ(body.find("sdsBuildCommit"), std::string::npos);
+    EXPECT_EQ(body.find("sdsBuildVersion"), std::string::npos);
+  }
 }
