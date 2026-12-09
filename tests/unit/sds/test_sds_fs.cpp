@@ -108,6 +108,13 @@ TEST_F(SdsPosixFsTest, UserDownloadDirFollowsXdgConfiguration) {
   EXPECT_EQ(sds::fs::user_download_dir(), home / "Downloads");
 
   test_utils::sds::write_file(home / ".config" / "user-dirs.dirs", "XDG_DOWNLOAD_DIR=\"$HOME/Загрузки\"\n");
+  #ifdef __APPLE__
+  EXPECT_EQ(sds::fs::user_download_dir(), home / "Downloads");
+  {
+    scoped_env_t direct {"XDG_DOWNLOAD_DIR", "/direct/dl"};
+    EXPECT_EQ(sds::fs::user_download_dir(), home / "Downloads");
+  }
+  #else
   EXPECT_EQ(sds::fs::user_download_dir(), home / "Загрузки");
 
   const auto config = base / "config";
@@ -121,6 +128,7 @@ TEST_F(SdsPosixFsTest, UserDownloadDirFollowsXdgConfiguration) {
     scoped_env_t direct {"XDG_DOWNLOAD_DIR", "/direct/dl"};
     EXPECT_EQ(sds::fs::user_download_dir(), fs::path {"/direct/dl"});
   }
+  #endif
 }
 
 TEST_F(SdsPosixFsTest, OpenDirectoryCreatesAndVerifies) {

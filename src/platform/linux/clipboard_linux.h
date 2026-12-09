@@ -116,24 +116,26 @@ namespace sds::clipboard {
      * @brief Lazy-pull state shared between an advertised Wayland offer and its completion callback.
      */
     struct lazy_state_t {
-      std::string offer_id;
-      std::string kind;
-      bool ready = false;
-      bool pull_requested = false;
-      backend_t::lazy_pull_callback_t on_pull;
-      std::function<bool()> allowed;
+      std::string offer_id;  ///< Unique lazy offer identifier.
+      std::string kind;  ///< Lazy offer kind (`"files"` or `"image"`).
+      bool ready = false;  ///< Whether staged payload bytes are ready to serve.
+      bool failed = false;  ///< Whether the lazy offer failed or was cancelled.
+      bool pull_requested = false;  ///< Whether `on_pull` has already been invoked.
+      backend_t::lazy_pull_callback_t on_pull;  ///< Callback triggered on first local paste.
+      std::function<bool()> allowed;  ///< Authorization check re-evaluated before serving bytes.
     };
 
     /**
      * @brief Selection payload owned by the Wayland backend.
      */
     struct owned_t {
-      item_t item;
-      std::string uri_list;
-      int image_fd = -1;
-      std::size_t image_size = 0;
-      std::shared_ptr<lazy_state_t> lazy;
-      std::string marker_mime;
+      std::uint64_t generation = 0;  ///< Clipboard generation assigned when taking ownership.
+      item_t item;  ///< Immediate or completed clipboard item payload.
+      std::string uri_list;  ///< Derived CRLF `text/uri-list` payload for file offers.
+      int image_fd = -1;  ///< Verified open descriptor for staged lazy PNG images.
+      std::size_t image_size = 0;  ///< Byte size of `image_fd`.
+      std::shared_ptr<lazy_state_t> lazy;  ///< Shared lazy-pull state when advertising a lazy offer.
+      std::string marker_mime;  ///< Unique own-selection marker MIME offered on the data source.
 
       ~owned_t();
     };
@@ -167,6 +169,14 @@ namespace sds::clipboard {
        * @param owned Payload associated with the outgoing data source.
        */
       void record_own_write(std::string marker_mime, std::shared_ptr<owned_t> owned = {});
+
+      /**
+       * @brief Look up the tracked owned payload for a pending own-selection marker without consuming it.
+       *
+       * @param marker_mime Unique marker MIME identifying the pending entry.
+       * @return Tracked payload when present, or `nullptr`.
+       */
+      [[nodiscard]] std::shared_ptr<owned_t> find_own_offer(std::string_view marker_mime) const;
 
       /**
        * @brief Update the owned payload stored for a pending own-selection marker.
@@ -203,6 +213,31 @@ namespace sds::clipboard {
     };
 
     /**
+     * @brief Disposition of a compositor selection event that matched an own-selection marker.
+     */
+    enum class own_echo_action_e {
+      keep_active,  ///< Matches the currently owned active data source; adopt offer without changing ownership.
+      restore_owned,  ///< Matches the live in-flight data source after a transient external/null event; restore ownership and generation.
+      discard_superseded,  ///< Stale echo from a superseded or failed data source; destroy incoming offer and keep `current_offer_` intact.
+    };
+
+    /**
+     * @brief Classify how `on_selection` should handle a matched own-selection compositor echo.
+     *
+     * @param owning Current backend ownership state.
+     * @param has_source Whether the backend currently holds a live data source.
+     * @param active_source_marker Marker MIME of the live data source, or empty when none.
+     * @param matched_owned Payload matched in `own_selection_tracker_t`.
+     * @return Echo disposition (`keep_active`, `restore_owned`, or `discard_superseded`).
+     */
+    own_echo_action_e classify_own_selection_echo(
+      bool owning,
+      bool has_source,
+      std::string_view active_source_marker,
+      const std::shared_ptr<owned_t> &matched_owned
+    );
+
+    /**
      * @brief Return whether a matched compositor echo may restore backend ownership.
      *
      * Rejects echoes belonging to superseded data sources whose marker MIME does not match
@@ -219,6 +254,46 @@ namespace sds::clipboard {
       bool has_source,
       std::string_view active_source_marker,
       const std::shared_ptr<owned_t> &matched_owned
+    );
+
+    /**
+     * @brief Resolve the owned lazy offer matching `offer_id` across active ownership or a pre-echo in-flight source.
+     *
+     * @param offer_id Lazy offer identifier to match.
+     * @param owning Current backend ownership state.
+     * @param owned Currently owned payload when `owning` is true.
+     * @param has_source Whether the backend currently holds a live data source.
+     * @param active_source_marker Marker MIME of the live data source, or empty when none.
+     * @param tracker Pending own-selection tracker holding pre-echo snapshots.
+     * @return Matching owned snapshot, or `nullptr` if `offer_id` is not active.
+     */
+    std::shared_ptr<const owned_t> resolve_active_lazy_offer(
+      std::string_view offer_id,
+      bool owning,
+      const std::shared_ptr<const owned_t> &owned,
+      bool has_source,
+      std::string_view active_source_marker,
+      const own_selection_tracker_t &tracker
+    );
+
+    /**
+     * @brief Check whether `retire_file_clipboard(target_generation)` matches the active or in-flight file/lazy offer.
+     *
+     * @param target_generation Generation returned when the file/lazy offer was published.
+     * @param owning Current backend ownership state.
+     * @param owned Currently owned payload when `owning` is true.
+     * @param has_source Whether the backend currently holds a live data source.
+     * @param active_source_marker Marker MIME of the live data source, or empty when none.
+     * @param tracker Pending own-selection tracker holding pre-echo snapshots.
+     * @return True when the backend still owns or has in-flight the file/lazy offer for `target_generation`.
+     */
+    bool should_retire_owned_clipboard(
+      std::uint64_t target_generation,
+      bool owning,
+      const std::shared_ptr<const owned_t> &owned,
+      bool has_source,
+      std::string_view active_source_marker,
+      const own_selection_tracker_t &tracker
     );
 
     /**

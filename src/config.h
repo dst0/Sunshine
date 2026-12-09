@@ -513,6 +513,44 @@ namespace config {
   bool cap_stream_resolution(int &width, int &height);
 
   /**
+   * @brief Strip redundant trailing directory separators while preserving filesystem roots.
+   *
+   * When `windows_paths` is true, preserves drive roots (`C:\`), extended-length drive roots
+   * (`\\?\C:\`, `//?/C:/`), and UNC share roots (`\\server\share\`, `\\?\UNC\server\share\`).
+   * When `windows_paths` is false, preserves POSIX `/` and treats `\` as an ordinary character.
+   *
+   * @param raw Path string to normalize.
+   * @param windows_paths Whether to apply Windows separator and root semantics.
+   * @return Normalized path string.
+   */
+  std::string trim_assets_dir_separators(
+    std::string_view raw,
+#ifdef _WIN32
+    bool windows_paths = true
+#else
+    bool windows_paths = false
+#endif
+  );
+
+  /**
+   * @brief Join a relative asset path onto an assets root directory without duplicate separators.
+   *
+   * @param base Resolved assets directory (may be a root ending with `/` or `\`).
+   * @param relative Relative subpath or filename under `base`.
+   * @param windows_paths Whether to treat `\` as a directory separator.
+   * @return Joined asset path.
+   */
+  std::string join_assets_path(
+    std::string_view base,
+    std::string_view relative,
+#ifdef _WIN32
+    bool windows_paths = true
+#else
+    bool windows_paths = false
+#endif
+  );
+
+  /**
    * @brief Resolve the runtime assets directory from an optional `SUNSHINE_ASSETS_DIR` value.
    *
    * Accepts only an existing absolute directory without `..` traversal components, stripping
@@ -531,7 +569,7 @@ namespace config {
   const std::string &assets_dir();
 
   /**
-   * @brief Return the runtime Web UI assets directory path (`assets_dir() + "/web/"`).
+   * @brief Return the runtime Web UI assets directory path (`join_assets_path(assets_dir(), "web/")`).
    *
    * @return Web UI directory path ending with `'/'`.
    */

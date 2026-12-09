@@ -28,13 +28,16 @@
 #include <src/config.h>
 #include <src/sds/file_clipboard.h>
 #include <src/sds/sds.h>
+#include <src/utility.h>
 
 #ifdef __linux__
+  // standard includes
   #include <cstdlib>
+
+  // platform includes
   #include <sys/stat.h>
   #include <unistd.h>
 #endif
-#include <src/utility.h>
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -496,8 +499,17 @@ TEST_F(SdsModuleTest, NativeFileClipboardReadsCompleteLocalCopyAndRejectsNonFile
 
 TEST_F(SdsModuleTest, NativeFileClipboardStagesPrivateFilesAndRejectsUnsafeBundles) {
   const auto *runtime = std::getenv("XDG_RUNTIME_DIR");
-  if (!geteuid() || !runtime || runtime != "/run/user/" + std::to_string(geteuid())) {
-    GTEST_SKIP() << "Needs the non-root user's actual private Linux runtime directory";
+  struct stat runtime_st {};
+  if (
+    !geteuid() ||
+    !runtime ||
+    runtime != "/run/user/" + std::to_string(geteuid()) ||
+    ::lstat(runtime, &runtime_st) != 0 ||
+    !S_ISDIR(runtime_st.st_mode) ||
+    runtime_st.st_uid != ::geteuid() ||
+    (runtime_st.st_mode & 0077) != 0
+  ) {
+    GTEST_SKIP() << "Needs the non-root user's actual private (0700) Linux runtime directory";
   }
   constexpr auto bundle = R"({"files":[{"name":"synthetic.bin","data":"QQBC"},{"name":"empty.txt","data":""}]})";
   const auto allowed = [] {
