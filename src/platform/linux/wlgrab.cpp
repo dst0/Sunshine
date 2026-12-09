@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +25,7 @@
 #include "display_geometry.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/sds/sds.h"
 #include "src/video.h"
 #include "vaapi.h"
 #include "vulkan_encode.h"
@@ -752,10 +754,46 @@ namespace wl {
   };
 
   /**
+   * @brief Wayland VRAM capture image descriptor with optional CPU BGRA8 readback storage for SDTR.
+   */
+  struct vram_img_t: public egl::img_descriptor_t {
+    std::vector<std::uint8_t> cpu_bgra;  ///< Optional detiled BGRA8 readback buffer when tile refinement is active.
+  };
+
+  /**
    * @brief Wayland screencopy backend that exports frames as GPU resources.
    */
   class wlr_vram_t: public wlr_t {
   public:
+    /**
+     * @brief Initialize Wayland VRAM capture and optional EGL CPU readback for SDTR tile refinement.
+     *
+     * @param hwdevice_type Hardware device type requested for capture or encode.
+     * @param display_name Display name.
+     * @param config Configuration values to apply.
+     * @return 0 on success; nonzero or negative platform status on failure.
+     */
+    int init(platf::mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
+      if (wlr_t::init(hwdevice_type, display_name, config)) {
+        return -1;
+      }
+
+      enable_cpu_readback = config.tile_refinement;
+      if (enable_cpu_readback) {
+        egl_display = egl::make_display(display.get());
+        if (!egl_display) {
+          BOOST_LOG(warning) << "[wlgrab] EGL display init failed; SDTR readback on VRAM capture unavailable"sv;
+        } else if (auto ctx_opt = egl::make_ctx(egl_display.get())) {
+          egl_ctx = std::move(*ctx_opt);
+        } else {
+          BOOST_LOG(warning) << "[wlgrab] EGL context creation failed; SDTR readback on VRAM capture unavailable"sv;
+          egl_display.reset();
+        }
+      }
+
+      return 0;
+    }
+
     /**
      * @brief Capture a display frame into the provided image object.
      *
@@ -789,8 +827,10 @@ namespace wl {
       if (!pull_free_image_cb(img_out)) {
         return platf::capture_e::interrupted;
       }
-      auto img = (egl::img_descriptor_t *) img_out.get();
+      auto *img = static_cast<vram_img_t *>(img_out.get());
       img->reset();
+      img->cpu_bgra_data = nullptr;
+      img->cpu_bgra_row_pitch = 0;
 
       ++sequence;
       img->sequence = sequence;
@@ -801,6 +841,73 @@ namespace wl {
       // Prevent dmabuf from closing the file descriptors.
       current_frame->sd.fds.fill(-1);
 
+      if (enable_cpu_readback && egl_display && sds::tile_refinement_wanted() && width > 0 && height > 0 && img->sd.width == width && img->sd.height == height) {
+        const std::size_t row_bytes = static_cast<std::size_t>(width) * 4u;
+        const std::size_t total_bytes = row_bytes * static_cast<std::size_t>(height);
+        if (total_bytes <= static_cast<std::size_t>(std::numeric_limits<GLsizei>::max())) {
+          if (auto rgb_opt = egl::import_source(egl_display.get(), img->sd)) {
+            img->cpu_bgra.resize(total_bytes);
+
+            while (gl::ctx.GetError() != GL_NO_ERROR) {
+            }
+
+            if (gl::ctx.PixelStorei != nullptr) {
+              gl::ctx.PixelStorei(GL_PACK_ALIGNMENT, 4);
+            }
+
+            gl::ctx.BindTexture(GL_TEXTURE_2D, (*rgb_opt)->tex[0]);
+            // Bind and query level-0 dimensions first so Mesa validates EGLImage-backed texture state (Sunshine issue #453).
+            int tex_w = 0;
+            int tex_h = 0;
+            if (gl::ctx.GetTexLevelParameteriv != nullptr) {
+              gl::ctx.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tex_w);
+              gl::ctx.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &tex_h);
+            }
+
+            bool readback_attempted = false;
+            if (gl::ctx.GetTextureSubImage != nullptr) {
+              gl::ctx.GetTextureSubImage(
+                (*rgb_opt)->tex[0],
+                0,
+                0,
+                0,
+                0,
+                width,
+                height,
+                1,
+                GL_BGRA,
+                GL_UNSIGNED_BYTE,
+                static_cast<GLsizei>(total_bytes),
+                img->cpu_bgra.data()
+              );
+              readback_attempted = true;
+            } else if (gl::ctx.GetTexImage != nullptr && tex_w == width && tex_h == height) {
+              gl::ctx.GetTexImage(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, img->cpu_bgra.data());
+              readback_attempted = true;
+            } else if (gl::ctx.ReadPixels != nullptr) {
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
+              auto fbo = gl::frame_buf_t::make(1);
+              fbo.bind(&(*rgb_opt)->tex[0], &(*rgb_opt)->tex[0] + 1);
+              gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+              gl::ctx.ReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, img->cpu_bgra.data());
+              gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, 0);
+              readback_attempted = true;
+            }
+            gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
+
+            const GLenum readback_err = gl::ctx.GetError();
+            if (readback_err != GL_NO_ERROR) {
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
+            } else if (readback_attempted) {
+              img->cpu_bgra_data = img->cpu_bgra.data();
+              img->cpu_bgra_row_pitch = width * 4;
+            }
+          }
+        }
+      }
+
       return platf::capture_e::ok;
     }
 
@@ -810,7 +917,7 @@ namespace wl {
      * @return Allocated img object, or null when unavailable.
      */
     std::shared_ptr<platf::img_t> alloc_img() override {
-      auto img = std::make_shared<egl::img_descriptor_t>();
+      auto img = std::make_shared<vram_img_t>();
 
       img->width = width;
       img->height = height;
@@ -892,6 +999,9 @@ namespace wl {
     std::uint64_t sequence {};  ///< Monotonic capture sequence assigned to Wayland frames.
     std::map<std::uint32_t, std::vector<std::uint64_t>> encoder_modifiers;  ///< Modifiers supported by the vulkan encoder.
     std::map<std::uint32_t, std::vector<std::uint64_t>> intersected_modifiers;  ///< Common modifiers between compositor and encoder.
+    bool enable_cpu_readback {false};  ///< True when SDTR tile refinement requested CPU BGRA8 readback alongside VRAM DMA-BUFs.
+    egl::display_t egl_display;  ///< Optional EGL display used for SDTR BGRA8 readback.
+    egl::ctx_t egl_ctx;  ///< Optional EGL context used for SDTR BGRA8 readback (destroyed before `egl_display`).
   };
 
 }  // namespace wl

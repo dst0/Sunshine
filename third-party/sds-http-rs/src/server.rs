@@ -264,7 +264,10 @@ impl ResponseSenderHandle {
     }
 
     /// `wait_limit_ms` is read by the connection after the handler returns.
-    pub fn with_wait_limit(tx: oneshot::Sender<ResponseAction>, wait_limit_ms: Arc<AtomicU64>) -> Self {
+    pub fn with_wait_limit(
+        tx: oneshot::Sender<ResponseAction>,
+        wait_limit_ms: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             tx: Some(tx),
             wait_limit_ms,
@@ -349,7 +352,8 @@ pub struct ServerCallbacks {
     pub drop_connection: extern "C" fn(*mut c_void, *mut c_void),
     pub on_connection_accepted: Option<extern "C" fn(*mut c_void, *mut c_void) -> bool>,
     pub on_verify_client: Option<extern "C" fn(*mut c_void, u64, *const u8, usize) -> bool>,
-    pub on_verify_failed: Option<extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle)>,
+    pub on_verify_failed:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle)>,
     pub on_connection_authenticated: Option<extern "C" fn(*mut c_void, *mut c_void) -> bool>,
     pub create_request:
         extern "C" fn(*mut c_void, *mut c_void, *const ServerRequestHeadFfi) -> *mut c_void,
@@ -357,7 +361,8 @@ pub struct ServerCallbacks {
     pub on_request_header: Option<extern "C" fn(*mut c_void, *mut c_void) -> bool>,
     pub attach_request_body: extern "C" fn(*mut c_void, *mut c_void, *const u8, usize),
     pub dispatch_request: extern "C" fn(*mut c_void, *mut c_void, *mut ResponseSenderHandle),
-    pub on_error: Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize)>,
+    pub on_error:
+        Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ErrorKind, *const u8, usize)>,
     /// Hands the embedder its own reference to the connection's control (released through the
     /// FFI), before `on_connection_accepted`.
     pub attach_connection_control:
@@ -476,17 +481,18 @@ pub struct HttpServerInstance {
 }
 
 fn bind_std_listener(address: &str, port: u16, reuse_address: bool) -> io::Result<StdTcpListener> {
-    let make_bound = |domain: Domain, addr: SocketAddr, dual_stack: bool| -> io::Result<StdTcpListener> {
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        if dual_stack {
-            let _ = sock.set_only_v6(false);
-        }
-        sock.set_reuse_address(reuse_address)?;
-        sock.bind(&addr.into())?;
-        sock.listen(1024)?;
-        sock.set_nonblocking(true)?;
-        Ok(sock.into())
-    };
+    let make_bound =
+        |domain: Domain, addr: SocketAddr, dual_stack: bool| -> io::Result<StdTcpListener> {
+            let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+            if dual_stack {
+                let _ = sock.set_only_v6(false);
+            }
+            sock.set_reuse_address(reuse_address)?;
+            sock.bind(&addr.into())?;
+            sock.listen(1024)?;
+            sock.set_nonblocking(true)?;
+            Ok(sock.into())
+        };
 
     if address.is_empty() {
         let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
@@ -557,8 +563,9 @@ impl HttpServerInstance {
             None
         };
 
-        let std_listener = bind_std_listener(&settings.address, settings.port, settings.reuse_address)
-            .map_err(|e| format!("failed to bind server socket: {e}"))?;
+        let std_listener =
+            bind_std_listener(&settings.address, settings.port, settings.reuse_address)
+                .map_err(|e| format!("failed to bind server socket: {e}"))?;
         let local_port = std_listener
             .local_addr()
             .map_err(|e| format!("failed to query bound port: {e}"))?
@@ -696,12 +703,8 @@ async fn emit_error(
     let req_clone = req.cloned();
     let msg_owned = msg.as_bytes().to_vec();
     let _ = tokio::task::spawn_blocking(move || {
-        let conn_ptr = conn_clone
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |c| c.ptr);
-        let req_ptr = req_clone
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |r| r.ptr);
+        let conn_ptr = conn_clone.as_ref().map_or(std::ptr::null_mut(), |c| c.ptr);
+        let req_ptr = req_clone.as_ref().map_or(std::ptr::null_mut(), |r| r.ptr);
         on_error(
             ud as *mut c_void,
             conn_ptr,
@@ -753,10 +756,7 @@ where
     }
 }
 
-async fn run_until_deadline<F, T>(
-    deadline: Option<tokio::time::Instant>,
-    fut: F,
-) -> Result<T, ()>
+async fn run_until_deadline<F, T>(deadline: Option<tokio::time::Instant>, fut: F) -> Result<T, ()>
 where
     F: std::future::Future<Output = T>,
 {
@@ -847,9 +847,15 @@ async fn serve_connection(
     if let Some(attach) = callbacks.attach_connection_control {
         let ud = callbacks.user_data;
         let g = conn_guard.clone();
-        let handle = Box::into_raw(Box::new(crate::ffi::SdsHttpConnectionControl(control.clone()))) as usize;
+        let handle = Box::into_raw(Box::new(crate::ffi::SdsHttpConnectionControl(
+            control.clone(),
+        ))) as usize;
         let _ = tokio::task::spawn_blocking(move || {
-            attach(ud as *mut c_void, g.ptr, handle as *mut crate::ffi::SdsHttpConnectionControl)
+            attach(
+                ud as *mut c_void,
+                g.ptr,
+                handle as *mut crate::ffi::SdsHttpConnectionControl,
+            )
         })
         .await;
     }
@@ -1287,8 +1293,10 @@ async fn run_http_loop<S>(
         control.set_busy(true);
         let (tx, mut rx) = oneshot::channel();
         let wait_limit_ms = Arc::new(AtomicU64::new(0));
-        let sender_addr =
-            Box::into_raw(Box::new(ResponseSenderHandle::with_wait_limit(tx, wait_limit_ms.clone()))) as usize;
+        let sender_addr = Box::into_raw(Box::new(ResponseSenderHandle::with_wait_limit(
+            tx,
+            wait_limit_ms.clone(),
+        ))) as usize;
         {
             let cb = callbacks.clone();
             let rg = req_guard.clone();
@@ -1393,7 +1401,8 @@ async fn run_http_loop<S>(
                     raw_handle.mark_closed();
                     closed_guard.disarm();
                     if let Some(cb) = on_closed {
-                        let _ = tokio::task::spawn_blocking(move || cb(user_data as *mut c_void)).await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || cb(user_data as *mut c_void)).await;
                     }
                     return;
                 }
@@ -1623,7 +1632,10 @@ mod tests {
         assert!(handle.is_closed());
         let mut late = handle.subscribe_close();
         let seen = tokio::time::timeout(Duration::from_secs(1), wait_close(&mut late)).await;
-        assert!(seen.is_ok(), "a watcher that subscribes after the close must still see it");
+        assert!(
+            seen.is_ok(),
+            "a watcher that subscribes after the close must still see it"
+        );
         assert!(handle.try_send(vec![1]).is_err());
     }
 
@@ -1637,6 +1649,8 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         closer.close();
-        assert!(tokio::time::timeout(Duration::from_secs(1), waiter).await.is_ok());
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .is_ok());
     }
 }

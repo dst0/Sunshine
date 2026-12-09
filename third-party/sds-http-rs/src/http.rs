@@ -167,10 +167,7 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
     bytes.windows(2).position(|w| w == b"\r\n")
 }
 
-fn validate_headers_framing<'a, I>(
-    headers: I,
-    max_body_size: usize,
-) -> Result<usize, FramingError>
+fn validate_headers_framing<'a, I>(headers: I, max_body_size: usize) -> Result<usize, FramingError>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
@@ -620,8 +617,14 @@ mod tests {
                 (b"empty".to_vec(), b"".to_vec()),
             ]
         );
-        assert_eq!(base64_encode(b"testuser:testpass"), b"dGVzdHVzZXI6dGVzdHBhc3M=");
-        assert_eq!(base64_decode(b"dGVzdHVzZXI6dGVzdHBhc3M="), b"testuser:testpass");
+        assert_eq!(
+            base64_encode(b"testuser:testpass"),
+            b"dGVzdHVzZXI6dGVzdHBhc3M="
+        );
+        assert_eq!(
+            base64_decode(b"dGVzdHVzZXI6dGVzdHBhc3M="),
+            b"testuser:testpass"
+        );
         assert_eq!(base64_decode(b"%%%"), Vec::<u8>::new());
     }
 

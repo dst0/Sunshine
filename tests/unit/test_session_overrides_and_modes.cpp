@@ -8,14 +8,26 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <future>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 // local includes
 #include <src/config.h>
+#include <src/globals.h>
 #include <src/platform/common.h>
 #include <src/process.h>
+#include <src/sds/sds.h>
+#include <src/thread_safe.h>
 #include <src/video.h>
 #include <src/video_packed444.h>
 
@@ -140,6 +152,208 @@ TEST(SessionOverrideTest, SoftwareEncoderFlagsAndSessionOverrideState) {
   EXPECT_EQ(video::get_session_packed_ycocgr_mode(), 0);
 }
 
+TEST(SessionOverrideTest, NullChosenEncoderSafetyInHasChosenEncoderAndCapture) {
+  auto *saved_encoder = video::test_support::get_chosen_encoder_for_test();
+  auto restore = util::fail_guard([saved_encoder]() {
+    video::test_support::set_chosen_encoder_for_test(saved_encoder);
+  });
+
+  video::test_support::set_chosen_encoder_for_test(nullptr);
+  EXPECT_FALSE(video::has_chosen_encoder());
+
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto shutdown_event = mail->event<bool>(mail::shutdown);
+  video::config_t cfg {};
+  cfg.width = 1920;
+  cfg.height = 1080;
+  cfg.framerate = 60;
+  cfg.lossless_mode = false;
+  video::capture(mail, cfg, nullptr);
+  EXPECT_TRUE(shutdown_event->peek());
+
+  video::test_support::set_chosen_encoder_for_test(&video::software);
+  EXPECT_TRUE(video::has_chosen_encoder());
+}
+
+TEST(TileRefinementScaleTest, ScalesPreservingAspectRatioLetterboxesAndTransformsCursorRect) {
+  std::vector<std::uint8_t> scratch;
+  EXPECT_FALSE(video::scale_bgra_for_tile_refinement(nullptr, 16, 4, 4, 8, 8, scratch));
+
+  std::vector<std::uint8_t> src_same_aspect(static_cast<std::size_t>(128) * 72u * 4u, 0);
+  for (int y = 0; y < 72; ++y) {
+    for (int x = 0; x < 128; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 128u + static_cast<std::size_t>(x)) * 4u;
+      src_same_aspect[off + 0] = 40;
+      src_same_aspect[off + 1] = 120;
+      src_same_aspect[off + 2] = 200;
+      src_same_aspect[off + 3] = 255;
+    }
+  }
+
+  EXPECT_FALSE(video::scale_bgra_for_tile_refinement(src_same_aspect.data(), 128 * 4, 0, 72, 64, 36, scratch));
+  EXPECT_FALSE(video::scale_bgra_for_tile_refinement(src_same_aspect.data(), 128 * 4, 128, 72, 64, 0, scratch));
+  EXPECT_FALSE(video::scale_bgra_for_tile_refinement(src_same_aspect.data(), 128 * 3, 128, 72, 64, 36, scratch));
+
+  std::optional<std::array<int, 4>> cursor = std::array<int, 4> {20, 10, 16, 16};
+  ASSERT_TRUE(video::scale_bgra_for_tile_refinement(src_same_aspect.data(), 128 * 4, 128, 72, 64, 36, scratch, &cursor));
+  ASSERT_EQ(scratch.size(), static_cast<std::size_t>(64) * 36u * 4u);
+  EXPECT_EQ(scratch[0], 40u);
+  EXPECT_EQ(scratch[1], 120u);
+  EXPECT_EQ(scratch[2], 200u);
+  EXPECT_EQ(scratch[3], 255u);
+  ASSERT_TRUE(cursor.has_value());
+  EXPECT_EQ(*cursor, (std::array<int, 4> {10, 5, 8, 8}));
+
+  const auto *reused_ptr = scratch.data();
+  ASSERT_TRUE(video::scale_bgra_for_tile_refinement(src_same_aspect.data(), 128 * 4, 128, 72, 64, 36, scratch));
+  EXPECT_EQ(scratch.data(), reused_ptr);
+
+  // 16:10 source (160x100) into 16:9 stream (160x90) -> 144x90 centered with 8px black pillarbox bars on left & right.
+  std::vector<std::uint8_t> src_16_10(static_cast<std::size_t>(160) * 100u * 4u, 0);
+  for (std::size_t i = 0; i < 160u * 100u; ++i) {
+    src_16_10[i * 4u + 0] = 50;
+    src_16_10[i * 4u + 1] = 150;
+    src_16_10[i * 4u + 2] = 250;
+    src_16_10[i * 4u + 3] = 255;
+  }
+  std::optional<std::array<int, 4>> letterbox_cursor = std::array<int, 4> {0, 0, 20, 10};
+  ASSERT_TRUE(video::scale_bgra_for_tile_refinement(src_16_10.data(), 160 * 4, 160, 100, 160, 90, scratch, &letterbox_cursor));
+  ASSERT_EQ(scratch.size(), static_cast<std::size_t>(160) * 90u * 4u);
+  // Left pillarbox pixel (x=2, y=45) must be opaque black.
+  const std::size_t left_bar = (45u * 160u + 2u) * 4u;
+  EXPECT_EQ(scratch[left_bar + 0], 0u);
+  EXPECT_EQ(scratch[left_bar + 1], 0u);
+  EXPECT_EQ(scratch[left_bar + 2], 0u);
+  EXPECT_EQ(scratch[left_bar + 3], 255u);
+  // Right pillarbox pixel (x=156, y=45) must be opaque black.
+  const std::size_t right_bar = (45u * 160u + 156u) * 4u;
+  EXPECT_EQ(scratch[right_bar + 0], 0u);
+  EXPECT_EQ(scratch[right_bar + 1], 0u);
+  EXPECT_EQ(scratch[right_bar + 2], 0u);
+  EXPECT_EQ(scratch[right_bar + 3], 255u);
+  // Active content pixel (x=80, y=45) preserves solid color.
+  const std::size_t center_px = (45u * 160u + 80u) * 4u;
+  EXPECT_EQ(scratch[center_px + 0], 50u);
+  EXPECT_EQ(scratch[center_px + 1], 150u);
+  EXPECT_EQ(scratch[center_px + 2], 250u);
+  EXPECT_EQ(scratch[center_px + 3], 255u);
+  ASSERT_TRUE(letterbox_cursor.has_value());
+  EXPECT_EQ((*letterbox_cursor)[0], 8);
+  EXPECT_EQ((*letterbox_cursor)[1], 0);
+  EXPECT_EQ((*letterbox_cursor)[2], 18);
+  EXPECT_EQ((*letterbox_cursor)[3], 9);
+
+  // 16:9 source (160x90) upscaled into 4:3 target (320x240) -> 320x180 centered with 30px top/bottom letterbox bars.
+  ASSERT_TRUE(video::scale_bgra_for_tile_refinement(src_16_10.data(), 160 * 4, 160, 90, 320, 240, scratch));
+  const std::size_t top_bar = (10u * 320u + 160u) * 4u;
+  EXPECT_EQ(scratch[top_bar + 0], 0u);
+  EXPECT_EQ(scratch[top_bar + 1], 0u);
+  EXPECT_EQ(scratch[top_bar + 2], 0u);
+  EXPECT_EQ(scratch[top_bar + 3], 255u);
+  const std::size_t mid_px = (120u * 320u + 160u) * 4u;
+  EXPECT_EQ(scratch[mid_px + 0], 50u);
+  EXPECT_EQ(scratch[mid_px + 1], 150u);
+  EXPECT_EQ(scratch[mid_px + 2], 250u);
+
+  // Oversized (> 16384) dimensions are rejected cleanly without allocating unbounded scratch buffers.
+  EXPECT_FALSE(video::scale_bgra_for_tile_refinement(src_16_10.data(), 16385 * 4, 16385, 1, 64, 36, scratch));
+  EXPECT_FALSE(video::scale_bgra_for_tile_refinement(src_16_10.data(), 160 * 4, 160, 100, 16385, 64, scratch));
+
+  // Extreme cursor bounds near INT_MAX do not trigger signed integer or float-to-int overflow and clamp/reset safely.
+  std::optional<std::array<int, 4>> huge_cursor = std::array<int, 4> {std::numeric_limits<int>::max() - 4, 10, 100, 20};
+  ASSERT_TRUE(video::scale_bgra_for_tile_refinement(src_16_10.data(), 160 * 4, 160, 90, 160, 90, scratch, &huge_cursor));
+  EXPECT_FALSE(huge_cursor.has_value());
+
+  std::optional<std::array<int, 4>> wide_cursor = std::array<int, 4> {0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+  ASSERT_TRUE(video::scale_bgra_for_tile_refinement(src_16_10.data(), 160 * 4, 160, 90, 320, 240, scratch, &wide_cursor));
+  ASSERT_TRUE(wide_cursor.has_value());
+  EXPECT_EQ(*wide_cursor, (std::array<int, 4> {0, 30, 320, 210}));
+}
+
+TEST(TileRefinementScaleTest, TapTileRefinementFrameAcceptsVramReadbackAndRescalesToStreamDimensions) {
+  sds::options_t opts;
+  opts.clipboard = false;
+  opts.file_transfer = false;
+  opts.mic_passthrough = false;
+  opts.tile_refinement = true;
+  opts.lossless_video = false;
+
+  sds::dependencies_t deps;
+  deps.observe_sessions = false;
+  deps.stream_active = [](std::string_view cert) {
+    return cert == "cert-tr";
+  };
+  deps.tile_refinement_active = [](std::string_view cert) {
+    return cert == "cert-tr";
+  };
+  deps.any_tile_refinement_active = []() {
+    return true;
+  };
+  deps.find_client = [](std::string_view cert) -> std::optional<sds::client_t> {
+    if (cert != "cert-tr") {
+      return std::nullopt;
+    }
+    return sds::client_t {.cert = "cert-tr", .uuid = "u1", .name = "tr-client"};
+  };
+
+  ASSERT_EQ(sds::start(opts, deps), 0);
+  auto stop_guard = util::fail_guard([]() {
+    sds::stop();
+  });
+  sds::on_tile_refinement_sessions_changed();
+  // Drain worker queue by polling once with timeout=0 after frame submission.
+  for (int i = 0; i < 50 && !sds::tile_refinement_wanted(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(sds::tile_refinement_wanted());
+
+  std::vector<std::uint8_t> vram_bgra(static_cast<std::size_t>(256) * 144u * 4u, 0);
+  for (std::size_t i = 0; i < 256u * 144u; ++i) {
+    vram_bgra[i * 4u + 0] = 30;
+    vram_bgra[i * 4u + 1] = 40;
+    vram_bgra[i * 4u + 2] = 50;
+    vram_bgra[i * 4u + 3] = 255;
+  }
+
+  platf::img_t vram_img;
+  vram_img.width = 256;
+  vram_img.height = 144;
+  vram_img.is_vram_only = true;
+  vram_img.data = nullptr;
+  vram_img.cpu_bgra_data = vram_bgra.data();
+  vram_img.cpu_bgra_row_pitch = 256 * 4;
+
+  std::vector<std::uint8_t> scratch;
+  video::tap_tile_refinement_frame(vram_img, nullptr, 128, 72, scratch);
+  ASSERT_EQ(scratch.size(), static_cast<std::size_t>(128) * 72u * 4u);
+
+  // Wait briefly for the tile refiner worker to ingest the 128x72 frame and emit its initial RESET_ALL batch.
+  sds::reply_t got;
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    std::promise<sds::reply_t> p;
+    auto fut = p.get_future();
+    sds::request_t req;
+    req.cert_pem = "cert-tr";
+    req.query["timeout"] = "0";
+    sds::handle(sds::op_e::tile_refinement, std::move(req), [&p](sds::reply_t r) {
+      p.set_value(std::move(r));
+    });
+    got = fut.get();
+    if (got.status == 200) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(got.status, 200);
+  ASSERT_GE(got.body.size(), sds::tile_wire::HEADER_SIZE);
+  const auto *hdr = reinterpret_cast<const std::uint8_t *>(got.body.data());
+  EXPECT_EQ(std::memcmp(hdr, sds::tile_wire::MAGIC.data(), 4), 0);
+  const std::uint16_t frame_w = static_cast<std::uint16_t>(hdr[8] | (hdr[9] << 8));
+  const std::uint16_t frame_h = static_cast<std::uint16_t>(hdr[10] | (hdr[11] << 8));
+  EXPECT_EQ(frame_w, 128u);
+  EXPECT_EQ(frame_h, 72u);
+}
+
 #ifdef SUNSHINE_BUILD_X11
 TEST(X11DisplayModeTest, ValidatesBoundsStrictly) {
   using platf::x11_mode::validate_mode_params;
@@ -186,6 +400,42 @@ TEST(X11DisplayModeTest, ComputesExactVesaCvtReducedBlankingTimings) {
   EXPECT_FALSE(compute_cvt_rb_mode(1921, 1080, 60));
   platf::x11_mode::revert_if_saved();
   EXPECT_FALSE(platf::x11_mode::has_saved_mode());
+}
+
+TEST(X11DisplayModeTest, SelectsPreferredOutputCapturePciAndPrimaryFallbacks) {
+  using platf::x11_mode::output_candidate_t;
+  using platf::x11_mode::select_target_output_index;
+
+  const std::vector<output_candidate_t> outputs {
+    {.name = "DP-1", .connected = true, .has_active_mode = true, .is_primary = true, .pci_slot = "0000:01:00.0"},
+    {.name = "HDMI-0", .connected = false, .has_active_mode = false, .is_primary = false, .pci_slot = "0000:01:00.0"},
+    {.name = "HDMI-A-1", .connected = true, .has_active_mode = true, .is_primary = false, .pci_slot = "0000:02:00.0"},
+  };
+
+  // Explicit output name matches that exact output instead of primary.
+  EXPECT_EQ(select_target_output_index(outputs, "HDMI-A-1"), 2u);
+  // Explicit numeric monitor index matches x11grab's RandR output ordering.
+  EXPECT_EQ(select_target_output_index(outputs, "2"), 2u);
+  // Disconnected numeric index or unknown name falls back to primary.
+  EXPECT_EQ(select_target_output_index(outputs, "1"), 0u);
+  EXPECT_EQ(select_target_output_index(outputs, "DP-99"), 0u);
+  // Capture GPU PCI slot selects the active output attached to that GPU when preferred_output is empty.
+  EXPECT_EQ(select_target_output_index(outputs, {}, "0000:02:00.0"), 2u);
+  // Explicit preferred_output takes precedence over capture_pci_slot.
+  EXPECT_EQ(select_target_output_index(outputs, "DP-1", "0000:02:00.0"), 0u);
+  // Unknown capture PCI slot falls back to primary, then first active output.
+  EXPECT_EQ(select_target_output_index(outputs, {}, "0000:99:00.0"), 0u);
+
+  const std::vector<output_candidate_t> non_primary_only {
+    {.name = "DP-1", .connected = false, .has_active_mode = false, .is_primary = false, .pci_slot = {}},
+    {.name = "DP-2", .connected = true, .has_active_mode = true, .is_primary = false, .pci_slot = {}},
+  };
+  EXPECT_EQ(select_target_output_index(non_primary_only), 1u);
+
+  const std::vector<output_candidate_t> none_active {
+    {.name = "DP-1", .connected = true, .has_active_mode = false, .is_primary = true, .pci_slot = {}},
+  };
+  EXPECT_FALSE(select_target_output_index(none_active).has_value());
 }
 
 TEST(XdndHelperTest, ClampsCoordinatesAndFormatsUriPayloads) {
@@ -276,5 +526,30 @@ TEST(WaylandDisplayModeAndClipboardTest, ValidatesModesAndUriHelpers) {
     sds::clipboard::helpers::normalize_uri_list_offer("# comment\r\nfile:///tmp/a.txt\r\n"),
     "copy\nfile:///tmp/a.txt"
   );
+
+  using platf::wayland_mode::head_candidate_t;
+  using platf::wayland_mode::select_target_head_index;
+  const std::vector<head_candidate_t> heads {
+    {.name = "HEADLESS-1", .enabled = true, .finished = true},
+    {.name = "DP-1", .enabled = true, .finished = false},
+    {.name = "HDMI-A-1", .enabled = true, .finished = false},
+  };
+  EXPECT_EQ(select_target_head_index(heads, "HDMI-A-1"), 2u);
+  // Numeric monitor index skips finished heads to align with active monitor indexing.
+  EXPECT_EQ(select_target_head_index(heads, "0"), 1u);
+  EXPECT_EQ(select_target_head_index(heads, "1"), 2u);
+  // Unknown preferred output falls back to first enabled non-finished head.
+  EXPECT_EQ(select_target_head_index(heads, "DP-99"), 1u);
+  EXPECT_EQ(select_target_head_index(heads), 1u);
+
+  const std::vector<head_candidate_t> disabled_only {
+    {.name = "DP-1", .enabled = false, .finished = false},
+  };
+  EXPECT_EQ(select_target_head_index(disabled_only), 0u);
+
+  const std::vector<head_candidate_t> finished_only {
+    {.name = "DP-1", .enabled = true, .finished = true},
+  };
+  EXPECT_FALSE(select_target_head_index(finished_only).has_value());
 }
 #endif
