@@ -153,7 +153,7 @@ namespace sds::focus_context::wl {
         signal_ready(false);
       }
 
-      template <typename SignalFn>
+      template<typename SignalFn>
       bool run_session(SignalFn &signal_ready) {
         wl_display *display = wl_display_connect(nullptr);
         if (!display) {

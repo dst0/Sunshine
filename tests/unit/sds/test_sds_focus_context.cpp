@@ -183,25 +183,32 @@ TEST(SdsFocusContextTest, AuthPermitsCapabilitiesAndEventsWithFocusContextOnly) 
 
 TEST(SdsFocusContextTest, RuntimePublishesInitialAndCoalescedTransitionEvents) {
   auto fake = std::make_shared<fake_focus_backend_t>();
+
   // Wrapper delegating lifetime to shared_ptr for test inspection.
   struct proxy_t final: public sds::focus_context::backend_t {
     explicit proxy_t(std::shared_ptr<fake_focus_backend_t> inner):
         inner_(std::move(inner)) {}
+
     int start(std::function<void(sds::focus_context::kind_e)> cb) override {
       return inner_->start(std::move(cb));
     }
+
     void stop() override {
       inner_->stop();
     }
+
     [[nodiscard]] sds::focus_context::kind_e current() const override {
       return inner_->current();
     }
+
     [[nodiscard]] bool available() const override {
       return inner_->available();
     }
+
     [[nodiscard]] std::string_view name() const override {
       return inner_->name();
     }
+
     std::shared_ptr<fake_focus_backend_t> inner_;
   };
 

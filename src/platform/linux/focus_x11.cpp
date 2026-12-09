@@ -192,21 +192,7 @@ namespace sds::focus_context::x11 {
         unsigned long nitems = 0;
         unsigned long bytes_after = 0;
         unsigned char *prop = nullptr;
-        if (XGetWindowProperty(
-              dpy,
-              root,
-              net_active_window,
-              0,
-              1,
-              False,
-              XA_WINDOW,
-              &actual_type,
-              &actual_format,
-              &nitems,
-              &bytes_after,
-              &prop
-            ) != Success ||
-            !prop) {
+        if (XGetWindowProperty(dpy, root, net_active_window, 0, 1, False, XA_WINDOW, &actual_type, &actual_format, &nitems, &bytes_after, &prop) != Success || !prop) {
           update_kind(kind_e::normal);
           return;
         }
@@ -227,21 +213,7 @@ namespace sds::focus_context::x11 {
         unsigned char *class_prop = nullptr;
         kind_e next = kind_e::normal;
         // Privacy invariant: read ONLY XA_WM_CLASS, never _NET_WM_NAME or WM_NAME.
-        if (XGetWindowProperty(
-              dpy,
-              active,
-              XA_WM_CLASS,
-              0,
-              64,
-              False,
-              XA_STRING,
-              &class_type,
-              &class_format,
-              &class_items,
-              &class_after,
-              &class_prop
-            ) == Success &&
-            class_prop) {
+        if (XGetWindowProperty(dpy, active, XA_WM_CLASS, 0, 64, False, XA_STRING, &class_type, &class_format, &class_items, &class_after, &class_prop) == Success && class_prop) {
           if (class_type == XA_STRING && class_format == 8 && class_items > 0) {
             next = is_linux_wm_class_terminal(std::string_view {reinterpret_cast<const char *>(class_prop), class_items}) ?
                      kind_e::terminal :
