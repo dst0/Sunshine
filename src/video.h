@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -58,6 +59,7 @@ namespace video {
     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
     int packed_ycocgr_mode = 0;  ///< Packed YCoCg-R 4:4:4 mode: 0 = disabled, 1 = Layout A1.
     bool lossless_mode = false;  ///< Dedicated bit-exact SDLL v1 lossless video mode.
+    bool tile_refinement = false;  ///< Adaptive dirty-tile lossless refinement enabled for this session.
   };
 
   /**
@@ -885,6 +887,89 @@ namespace video {
    * @return 0 when a usable encoder is selected; nonzero when probing fails.
    */
   int probe_encoders();
+
+  /**
+   * @brief Check whether a validated compressed-video encoder is currently selected.
+   *
+   * @return `true` when `chosen_encoder != nullptr`.
+   */
+  bool has_chosen_encoder();
+
+  /**
+   * @brief Aspect-preserving BGRA8 scaler with centered letterbox/pillarbox bars for SDTR tile refinement.
+   *
+   * @param src_bgra Source BGRA8 top-left pixel buffer.
+   * @param src_stride Source row stride in bytes (`>= src_w * 4`).
+   * @param src_w Source width in pixels (`> 0`).
+   * @param src_h Source height in pixels (`> 0`).
+   * @param dst_w Target stream width in pixels (`> 0`).
+   * @param dst_h Target stream height in pixels (`> 0`).
+   * @param scratch Reusable destination BGRA8 buffer resized to `dst_w * dst_h * 4`.
+   * @param cursor_xywh Optional in/out `[x, y, w, h]` cursor exclusion rectangle transformed into target coordinates.
+   * @return `true` when `scratch` contains the scaled `dst_w x dst_h` BGRA8 frame.
+   */
+  bool scale_bgra_for_tile_refinement(
+    const std::uint8_t *src_bgra,
+    int src_stride,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
+    std::vector<std::uint8_t> &scratch,
+    std::optional<std::array<int, 4>> *cursor_xywh = nullptr
+  );
+
+  /**
+   * @brief Safely tap a CPU-mapped or readback BGRA capture image into the SDS tile refiner.
+   *
+   * Skips frames with no CPU BGRA buffer (`!data` and `!cpu_bgra_data`) without blocking, and scales
+   * into `scratch` whenever the captured frame dimensions differ from the negotiated stream size.
+   *
+   * @param img Captured frame from the platform display backend.
+   * @param disp Active capture display (checked to skip torn mid-resize frames).
+   * @param stream_width Negotiated client stream width (`config.width`).
+   * @param stream_height Negotiated client stream height (`config.height`).
+   * @param scratch Reusable BGRA8 scratch buffer for resolution mismatch scaling.
+   */
+  void tap_tile_refinement_frame(
+    const platf::img_t &img,
+    const platf::display_t *disp,
+    int stream_width,
+    int stream_height,
+    std::vector<std::uint8_t> &scratch
+  );
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    /**
+     * @brief Return the currently selected encoder pointer for unit tests.
+     *
+     * @return Current `chosen_encoder`, or `nullptr` when unprobed.
+     */
+    encoder_t *get_chosen_encoder_for_test();
+
+    /**
+     * @brief Return a non-null pointer to the static software encoder descriptor for unit tests.
+     *
+     * @return Address of Sunshine's software `encoder_t` descriptor.
+     */
+    encoder_t *get_software_encoder_for_test();
+
+    /**
+     * @brief Override `chosen_encoder` in unit tests to simulate probed or unprobed state.
+     *
+     * @param encoder Encoder pointer to install, or `nullptr`.
+     */
+    void set_chosen_encoder_for_test(encoder_t *encoder);
+
+    /**
+     * @brief Install or clear a deterministic `video::probe_encoders()` override hook for unit tests.
+     *
+     * @param fn Callback invoked instead of hardware probing when non-empty, or `{}`/`nullptr` to restore normal probing.
+     */
+    void set_probe_encoders_override_for_test(std::function<int()> fn);
+  }  // namespace test_support
+#endif
 
   /**
    * @brief List compiled-in encoder backend names available on this host.

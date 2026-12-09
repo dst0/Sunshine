@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 // local includes
@@ -122,6 +123,10 @@ namespace rtsp_stream {
     bool lossless_mode = false;  ///< True bit-exact SDLL v1 lossless video mode enabled for this launch session.
     std::uint8_t lossless_hash_algo = 1;  ///< Negotiated hash algorithm (0=none, 1=crc32c, 2=blake3).
     std::string lossless_encoder_pref = "auto";  ///< Negotiated host lossless encoder ("auto", "gpu", "cpu").
+
+    // Per-session host resolution matching overrides negotiated on /launch or /resume
+    std::optional<bool> sds_match_resolution;  ///< Explicit per-session host resolution match request (`sdsMatchRes=0|1`), or empty when unspecified.
+    std::optional<bool> sds_revert_resolution;  ///< Explicit per-session host resolution revert request (`sdsRevertRes=0|1`), or empty when unspecified.
   };
 
   /**

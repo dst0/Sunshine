@@ -605,6 +605,8 @@ namespace stream {
     bool lossless_mode = false;  ///< Dedicated bit-exact SDLL v1 lossless video mode.
     std::uint8_t lossless_hash_algo = 1;  ///< Lossless hash algorithm (0=none, 1=crc32c, 2=blake3).
     std::string lossless_encoder_pref = "auto";  ///< Lossless host encoder preference.
+    std::optional<bool> sds_match_resolution;  ///< Explicit per-session host resolution match override (`sdsMatchRes`), if requested.
+    std::optional<bool> sds_revert_resolution;  ///< Explicit per-session host resolution revert override (`sdsRevertRes`), if requested.
 
     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
@@ -2416,19 +2418,26 @@ namespace stream {
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
-        bool revert_display_config {config::video.dd.config_revert_on_disconnect};
-        if (proc::proc.running()) {
+        const bool app_running = proc::proc.running() > 0;
+        if (app_running) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
           system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
 #endif
         } else {
           // We have no app running and also no clients anymore.
-          revert_display_config = true;
           input::terminate_gamepads();
         }
 
+        const bool revert_display_config = display_device::should_revert_on_disconnect(
+          config::video.dd.config_revert_on_disconnect,
+          app_running,
+          session.sds_match_resolution,
+          session.sds_revert_resolution
+        );
         if (revert_display_config) {
           display_device::revert_configuration();
+        } else if (session.sds_match_resolution.value_or(false) && !session.sds_revert_resolution.value_or(true)) {
+          (void) display_device::reset_persistence();
         }
 
 #ifdef SUNSHINE_BUILD_WAYLAND
@@ -2540,9 +2549,12 @@ namespace stream {
       session->lossless_mode = launch_session.lossless_mode;
       session->lossless_hash_algo = launch_session.lossless_hash_algo;
       session->lossless_encoder_pref = launch_session.lossless_encoder_pref;
+      session->sds_match_resolution = launch_session.sds_match_resolution;
+      session->sds_revert_resolution = launch_session.sds_revert_resolution;
 
       session->config = config;
       session->config.monitor.lossless_mode = launch_session.lossless_mode;
+      session->config.monitor.tile_refinement = launch_session.tile_refinement;
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fcntl.h>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -73,9 +74,9 @@ namespace {
 }  // namespace
 
 namespace gl {
-  GladGLContext ctx;  ///< Loaded OpenGL function table for the active context.
+  thread_local GladGLContext ctx {};  ///< Thread-local OpenGL function table matching the active thread's EGL context.
 
-  static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d_fn = nullptr;
+  static thread_local PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d_fn = nullptr;
 
   /**
    * @brief Bind an EGL image to the current OpenGL texture target.
@@ -555,9 +556,17 @@ namespace egl {
       return nullptr;
     }
 
-    if (!gladLoaderLoadEGL(display.get())) {
-      BOOST_LOG(error) << "Failed to reload EGL for initialized display"sv;
-      return nullptr;
+    {
+      static std::mutex glad_egl_mutex;
+      static bool glad_egl_loaded = false;
+      std::lock_guard lock(glad_egl_mutex);
+      if (!glad_egl_loaded) {
+        if (!gladLoaderLoadEGL(display.get())) {
+          BOOST_LOG(error) << "Failed to reload EGL for initialized display"sv;
+          return nullptr;
+        }
+        glad_egl_loaded = true;
+      }
     }
 
     const char *extension_st = eglQueryString(display.get(), EGL_EXTENSIONS);

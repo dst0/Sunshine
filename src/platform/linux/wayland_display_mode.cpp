@@ -9,6 +9,8 @@
 #include "wlr-output-management-unstable-v1.h"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -259,24 +261,21 @@ namespace platf::wayland_mode {
     }
 
     head_info_t *pick_head(manager_state_t &st, std::string_view preferred_name = {}) {
-      if (!preferred_name.empty()) {
-        for (auto &h : st.heads) {
-          if (!h->finished && h->name == preferred_name) {
-            return h.get();
-          }
+      std::vector<head_candidate_t> candidates;
+      candidates.reserve(st.heads.size());
+      for (const auto &h : st.heads) {
+        if (!h) {
+          candidates.push_back(head_candidate_t {.finished = true});
+          continue;
         }
+        candidates.push_back(head_candidate_t {
+          .name = h->name,
+          .enabled = h->enabled,
+          .finished = h->finished,
+        });
       }
-      for (auto &h : st.heads) {
-        if (!h->finished && h->enabled) {
-          return h.get();
-        }
-      }
-      for (auto &h : st.heads) {
-        if (!h->finished) {
-          return h.get();
-        }
-      }
-      return nullptr;
+      const auto idx = select_target_head_index(candidates, preferred_name);
+      return idx ? st.heads[*idx].get() : nullptr;
     }
 
     zwlr_output_mode_v1 *find_matching_mode(const head_info_t &head, int width, int height, int refresh_mhz) {
@@ -364,13 +363,57 @@ namespace platf::wayland_mode {
     }
   }  // namespace
 
+  std::optional<std::size_t> select_target_head_index(
+    const std::vector<head_candidate_t> &heads,
+    std::string_view preferred_output
+  ) {
+    if (!preferred_output.empty()) {
+      for (std::size_t i = 0; i < heads.size(); ++i) {
+        if (!heads[i].finished && heads[i].name == preferred_output) {
+          return i;
+        }
+      }
+      const bool all_digits = std::ranges::all_of(preferred_output, [](unsigned char ch) {
+        return std::isdigit(ch) != 0;
+      });
+      if (all_digits) {
+        std::size_t target_idx = 0;
+        const auto *begin = preferred_output.data();
+        const auto *end = preferred_output.data() + preferred_output.size();
+        if (const auto [ptr, ec] = std::from_chars(begin, end, target_idx); ec == std::errc {} && ptr == end) {
+          std::size_t active_idx = 0;
+          for (std::size_t i = 0; i < heads.size(); ++i) {
+            if (heads[i].finished) {
+              continue;
+            }
+            if (active_idx == target_idx) {
+              return i;
+            }
+            ++active_idx;
+          }
+        }
+      }
+    }
+    for (std::size_t i = 0; i < heads.size(); ++i) {
+      if (!heads[i].finished && heads[i].enabled) {
+        return i;
+      }
+    }
+    for (std::size_t i = 0; i < heads.size(); ++i) {
+      if (!heads[i].finished) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
   bool validate_mode_params(int width, int height, int fps) {
     return width >= 640 && width <= 7680 && (width % 2) == 0 &&
            height >= 480 && height <= 4320 && (height % 2) == 0 &&
            fps >= 24 && fps <= 240;
   }
 
-  bool apply_and_maybe_save(int width, int height, int fps, bool revert) {
+  bool apply_and_maybe_save(int width, int height, int fps, bool revert, std::string_view preferred_output) {
     if (!validate_mode_params(width, height, fps)) {
       BOOST_LOG(warning) << "Rejected invalid Wayland mode parameters: " << width << 'x' << height << '@' << fps;
       return false;
@@ -383,7 +426,7 @@ namespace platf::wayland_mode {
       return false;
     }
 
-    auto *head = pick_head(ctx.state);
+    auto *head = pick_head(ctx.state, preferred_output);
     if (!head) {
       return false;
     }
@@ -421,6 +464,19 @@ namespace platf::wayland_mode {
     }
     BOOST_LOG(info) << "Switched Wayland output [" << head->name << "] to " << width << 'x' << height << '@' << fps;
     return true;
+  }
+
+  std::optional<std::pair<int, int>> query_output_resolution(std::string_view preferred_output) {
+    std::lock_guard lock(state_mutex);
+    wl_ctx_t ctx;
+    if (!connect_output_manager(ctx)) {
+      return std::nullopt;
+    }
+    const auto *head = pick_head(ctx.state, preferred_output);
+    if (!head || head->width <= 0 || head->height <= 0) {
+      return std::nullopt;
+    }
+    return std::pair {head->width, head->height};
   }
 
   void revert_if_saved() {

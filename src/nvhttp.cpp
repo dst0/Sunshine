@@ -767,6 +767,12 @@ namespace nvhttp {
     launch_session->continuous_audio = util::from_view(get_arg(args, "continuousAudio", "0"));
     launch_session->gcmap = (int) util::from_view(get_arg(args, "gcmap", "0"));
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
+    if (const auto match_it = args.find("sdsMatchRes"); match_it != args.end() && (match_it->second == "0" || match_it->second == "1")) {
+      launch_session->sds_match_resolution = (match_it->second == "1");
+    }
+    if (const auto revert_it = args.find("sdsRevertRes"); revert_it != args.end() && (revert_it->second == "0" || revert_it->second == "1")) {
+      launch_session->sds_revert_resolution = (revert_it->second == "1");
+    }
 
     // Encrypted RTSP is enabled with client reported corever >= 1
     auto corever = util::from_view(get_arg(args, "corever", "0"));
@@ -1625,8 +1631,8 @@ namespace nvhttp {
       std::optional<std::string> capture_adapter;
       std::optional<std::string> display_backend;
       bool hevc_requested = false;
-      bool match_resolution = false;
-      bool revert_resolution = false;
+      std::optional<bool> match_resolution;
+      std::optional<bool> revert_resolution;
     };
 
     bool is_allowed_session_encoder(std::string_view encoder) {
@@ -1877,14 +1883,30 @@ namespace nvhttp {
         return true;
       };
 
-      if (!parse_bool_arg("sdsHevc", parsed.hevc_requested) || !parse_bool_arg("sdsMatchRes", parsed.match_resolution) || !parse_bool_arg("sdsRevertRes", parsed.revert_resolution)) {
+      const auto parse_opt_bool_arg = [&](const char *key, std::optional<bool> &out) -> bool {
+        const auto it = args.find(key);
+        if (it == args.end() || it->second.empty()) {
+          out.reset();
+          return true;
+        }
+        if (!is_binary_flag_or_empty(it->second)) {
+          return false;
+        }
+        out = (it->second == "1");
+        return true;
+      };
+
+      if (!parse_bool_arg("sdsHevc", parsed.hevc_requested) || !parse_opt_bool_arg("sdsMatchRes", parsed.match_resolution) || !parse_opt_bool_arg("sdsRevertRes", parsed.revert_resolution)) {
         return set_bad_request("Invalid sds session flag");
       }
 
       return parsed;
     }
 
-    bool apply_session_overrides(const parsed_session_overrides_t &overrides, const rtsp_stream::launch_session_t &launch_session) {
+    bool apply_session_overrides(
+      const parsed_session_overrides_t &overrides,
+      [[maybe_unused]] const rtsp_stream::launch_session_t &launch_session
+    ) {
       platf::set_session_display_backend_override(overrides.display_backend);
       if (!platf::ensure_active_display_backend()) {
         return false;
@@ -1892,26 +1914,82 @@ namespace nvhttp {
       platf::set_session_render_device_override(overrides.adapter);
       platf::set_session_capture_adapter_override(overrides.capture_adapter);
       video::set_session_encoder_override(overrides.encoder, overrides.hevc_requested, overrides.adapter.has_value());
-      if (overrides.match_resolution && launch_session.width > 0 && launch_session.height > 0 && launch_session.fps > 0) {
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(SUNSHINE_BUILD_X11)
+      if (overrides.match_resolution.value_or(false) && launch_session.width > 0 && launch_session.height > 0 && launch_session.fps > 0) {
         const auto active_backend = platf::active_display_backend();
+        const bool revert_mode = overrides.revert_resolution.value_or(false);
         bool matched = true;
-#ifdef SUNSHINE_BUILD_WAYLAND
+  #ifdef SUNSHINE_BUILD_WAYLAND
         if (active_backend == "wayland") {
-          matched = platf::wayland_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
+          matched = platf::wayland_mode::apply_and_maybe_save(
+            launch_session.width,
+            launch_session.height,
+            launch_session.fps,
+            revert_mode,
+            config::video.output_name
+          );
         }
-#endif
-#ifdef SUNSHINE_BUILD_X11
+  #endif
+  #ifdef SUNSHINE_BUILD_X11
         if (active_backend == "x11") {
-          matched = platf::x11_mode::apply_and_maybe_save(launch_session.width, launch_session.height, launch_session.fps, overrides.revert_resolution);
+          matched = platf::x11_mode::apply_and_maybe_save(
+            launch_session.width,
+            launch_session.height,
+            launch_session.fps,
+            revert_mode,
+            config::video.output_name
+          );
         }
-#endif
+  #endif
         if (!matched) {
           BOOST_LOG(warning) << "Host resolution match skipped or refused for "
                              << launch_session.width << 'x' << launch_session.height << '@' << launch_session.fps
                              << " (" << active_backend << ')';
         }
       }
+#endif
       return true;
+    }
+
+    /**
+     * @brief Resolve the effective stream dimensions reported via `<sdsStreamWidth>` / `<sdsStreamHeight>`.
+     *
+     * For compressed/SDTR streams, returns the post-clamp `launch_session.width x launch_session.height`.
+     * For bit-exact SDLL lossless streams, queries the active post-override display resolution when available.
+     *
+     * @param launch_session Negotiated launch session parameters.
+     * @return Effective `{width, height}` when positive, or `std::nullopt`.
+     */
+    std::optional<std::pair<int, int>> resolve_negotiated_stream_dimensions(const rtsp_stream::launch_session_t &launch_session) {
+      int w = launch_session.width;
+      int h = launch_session.height;
+      if (launch_session.lossless_mode) {
+        std::optional<std::pair<int, int>> active_res;
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(SUNSHINE_BUILD_X11)
+        const auto active_backend = platf::active_display_backend();
+  #ifdef SUNSHINE_BUILD_WAYLAND
+        if (!active_res && active_backend == "wayland") {
+          active_res = platf::wayland_mode::query_output_resolution(config::video.output_name);
+        }
+  #endif
+  #ifdef SUNSHINE_BUILD_X11
+        if (!active_res && active_backend == "x11") {
+          active_res = platf::x11_mode::query_output_resolution(config::video.output_name);
+        }
+  #endif
+#endif
+        if (!active_res) {
+          active_res = display_device::query_active_resolution(config::video.output_name);
+        }
+        if (active_res && active_res->first > 0 && active_res->second > 0) {
+          w = active_res->first;
+          h = active_res->second;
+        }
+      }
+      if (w > 0 && h > 0) {
+        return std::pair {w, h};
+      }
+      return std::nullopt;
     }
 
     void revert_session_overrides_and_display() {
@@ -2311,20 +2389,16 @@ namespace nvhttp {
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
       display_device::configure_display(config::video, *launch_session);
+    }
 
-      // Probe encoders again before streaming to ensure our chosen
-      // encoder matches the active GPU (which could have changed
-      // due to hotplugging, driver crash, primary monitor change,
-      // or any number of other factors). Skip in lossless mode, which
-      // uses its own dedicated capture/encoder pipeline and does not need
-      // hardware YUV encoders to succeed.
-      if (!launch_session->lossless_mode && video::probe_encoders()) {
-        tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
-        tree.put("root.gamesession", 0);
+    // Probe encoders before compressed streaming whenever no session is active
+    // or an earlier lossless-only session skipped encoder probing (`chosen_encoder == nullptr`).
+    if (!launch_session->lossless_mode && (no_active_sessions || !video::has_chosen_encoder()) && video::probe_encoders()) {
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
+      tree.put("root.gamesession", 0);
 
-        return;
-      }
+      return;
     }
 
     if (!activate_packed_chroma_after_probe(sds_chroma_mode, *launch_session, no_active_sessions, packed_activated, chroma_error)) {
@@ -2367,6 +2441,10 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
+    if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
+      tree.put("root.sdsStreamWidth", dims->first);
+      tree.put("root.sdsStreamHeight", dims->second);
+    }
 
     rtsp_stream::launch_session_raise(launch_session);
     packed_activated = false;
@@ -2526,20 +2604,16 @@ namespace nvhttp {
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
       display_device::configure_display(config::video, *launch_session);
+    }
 
-      // Probe encoders again before streaming to ensure our chosen
-      // encoder matches the active GPU (which could have changed
-      // due to hotplugging, driver crash, primary monitor change,
-      // or any number of other factors). Skip in lossless mode, which
-      // uses its own dedicated capture/encoder pipeline and does not need
-      // hardware YUV encoders to succeed.
-      if (!launch_session->lossless_mode && video::probe_encoders()) {
-        tree.put("root.resume", 0);
-        tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
+    // Probe encoders before compressed streaming whenever no session is active
+    // or an earlier lossless-only session skipped encoder probing (`chosen_encoder == nullptr`).
+    if (!launch_session->lossless_mode && (no_active_sessions || !video::has_chosen_encoder()) && video::probe_encoders()) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
 
-        return;
-      }
+      return;
     }
 
     if (!activate_packed_chroma_after_probe(sds_chroma_mode, *launch_session, no_active_sessions, packed_activated, chroma_error)) {
@@ -2571,6 +2645,10 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
+    if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
+      tree.put("root.sdsStreamWidth", dims->first);
+      tree.put("root.sdsStreamHeight", dims->second);
+    }
 
     rtsp_stream::launch_session_raise(launch_session);
     revert_display_configuration = false;
