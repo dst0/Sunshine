@@ -77,6 +77,7 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/clipboard.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/focus.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend.h"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend_util.h"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend_util.cpp"

@@ -19,6 +19,7 @@
 #include "auth.h"
 #include "clipboard_backend.h"
 #include "files.h"
+#include "focus_context.h"
 #include "lossless_stream.h"
 #include "reply.h"
 #include "tile_refiner.h"
@@ -43,6 +44,7 @@ namespace sds {
     bool mic_passthrough = true;  ///< `mic_passthrough` switch.
     bool tile_refinement = true;  ///< Adaptive dirty-tile lossless refinement switch.
     bool lossless_video = true;  ///< Bit-exact SDLL v1 lossless video mode switch.
+    bool focus_context = false;  ///< Coarse foreground focus-context (`normal` vs `terminal`) event switch.
     std::string lossless_encoder = "auto";  ///< Default host lossless encoder ("auto", "gpu", "cpu").
     int lossless_hybrid_max_cpu_tiles = -1;  ///< Hybrid dirty-tile cutoff (-1=adaptive auto, 0=always GPU, >0=CPU cap).
     std::size_t clipboard_text_max = 1024 * 1024;  ///< `clipboard_text_max`.
@@ -81,6 +83,7 @@ namespace sds {
     std::function<bool(std::string_view cert, std::uint8_t &hash_algo, std::string &encoder_pref)> lossless_config;  ///< Default: rtsp_stream::get_lossless_session_config.
     std::function<std::optional<client_t>(std::string_view cert)> find_client;  ///< Default: nvhttp paired-client store.
     std::function<std::unique_ptr<clipboard::backend_t>()> make_clipboard_backend;  ///< Default: clipboard::make_backend.
+    std::function<std::unique_ptr<focus_context::backend_t>()> make_focus_context_backend;  ///< Default: focus_context::make_backend.
     std::function<std::shared_ptr<const file_clipboard::stage_t>(std::string_view body, const std::function<bool()> &allowed)> stage_file_clipboard;  ///< Default: file_clipboard::stage.
     bool observe_sessions = true;  ///< Register with rtsp_stream for session start/stop notifications.
   };

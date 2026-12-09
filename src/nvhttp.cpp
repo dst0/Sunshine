@@ -2135,6 +2135,7 @@ namespace nvhttp {
         );
       }
       tree.put("root.sdsVersion", sds::PROTOCOL_VERSION);
+      tree.put("root.sdsHostOs", platf::host_os_name());
       if (const auto build = sds::build_info(); !build.commit.empty() || !build.version.empty()) {
         if (!build.commit.empty()) {
           tree.put("root.sdsBuildCommit", build.commit);

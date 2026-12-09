@@ -29,6 +29,7 @@ namespace sds {
     mic,  ///< Microphone passthrough (`mic_passthrough`).
     tile_refinement,  ///< Adaptive dirty-tile lossless refinement.
     lossless_video,  ///< Bit-exact SDLL v1 lossless video mode.
+    focus_context,  ///< Coarse foreground-app focus context (`normal` vs `terminal`).
   };
 
   /**
