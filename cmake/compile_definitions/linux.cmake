@@ -268,6 +268,7 @@ if(WAYLAND_FOUND)
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-screencopy-unstable-v1)
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-virtual-pointer-unstable-v1)
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-data-control-unstable-v1)
+    GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-foreign-toplevel-management-unstable-v1)
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/wlr-protocols" "unstable" wlr-output-management-unstable-v1)
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/src/platform/linux" "protocols" virtual-keyboard-unstable-v1)
 
@@ -289,7 +290,8 @@ if(WAYLAND_FOUND)
             "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland_cursor.cpp"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland_display_mode.h"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/wayland_display_mode.cpp"
-            "${CMAKE_SOURCE_DIR}/src/platform/linux/clipboard_wayland.cpp")
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/clipboard_wayland.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/focus_wayland.cpp")
 endif()
 
 # x11
@@ -311,6 +313,7 @@ if(X11_FOUND)
         list(APPEND PLATFORM_LIBRARIES ${X11_Xtst_LIB})
     endif()
     list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/focus_x11.cpp"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/x11grab.h"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/x11grab.cpp"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/x11_display_mode.h"
@@ -414,7 +417,9 @@ list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend_util.h"
         "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend_util.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/clipboard_linux.h"
-        "${CMAKE_SOURCE_DIR}/src/platform/linux/clipboard.cpp")
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/clipboard.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/focus_linux.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/focus_linux.cpp")
 
 list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/linux/publish.cpp"

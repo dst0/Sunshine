@@ -149,9 +149,9 @@ namespace sds {
         case feature_rule_e::always:
           return true;
         case feature_rule_e::any_feature:
-          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::mic);
+          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::mic) || available(feature_e::focus_context);
         case feature_rule_e::any_data_feature:
-          return available(feature_e::clipboard) || available(feature_e::files);
+          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::focus_context);
         case feature_rule_e::clipboard:
           return available(feature_e::clipboard);
         case feature_rule_e::files:

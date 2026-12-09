@@ -43,6 +43,7 @@
 #include <src/crypto.h>
 #include <src/httpcommon.h>
 #include <src/nvhttp.h>
+#include <src/platform/common.h>
 #include <src/sds/http.h>
 #include <src/sds/lossless_codec.h>
 #include <src/sds/lossless_hash.h>
@@ -496,6 +497,7 @@ namespace {
       http_server = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTP>>();
       http_server->config.address = "127.0.0.1";
       http_server->config.port = 0;
+      http_server->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_http;
       sds::http::register_plain_http_guard(*http_server);
       std::promise<unsigned short> http_port_promise;
       auto http_port_future = http_port_promise.get_future();
@@ -1459,7 +1461,15 @@ TEST_F(SdsHttpTest, ServerInfoIsAnsweredWhileAnUploadChunkIsBeingWritten) {
   EXPECT_LT(std::chrono::steady_clock::now() - started, 3s);
   ASSERT_EQ(info.status, 200);
   EXPECT_NE(info.body.find("<sdsVersion>1</sdsVersion>"), std::string::npos) << info.body;
+  EXPECT_NE(info.body.find(std::string {"<sdsHostOs>"} + platf::host_os_name() + "</sdsHostOs>"), std::string::npos) << info.body;
   EXPECT_NE(info.body.find("<sdsFeatures>clipboard,files,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,adaptive_tile_refinement,lossless_video</sdsFeatures>"), std::string::npos) << info.body;
+
+  http_client_t plain(std::format("127.0.0.1:{}", http_port));
+  const auto plain_info = plain.request("GET", "/serverinfo?uniqueid=test");
+  ASSERT_EQ(plain_info->status_code, "200 OK");
+  const std::string plain_body = plain_info->content.string();
+  EXPECT_EQ(plain_body.find("<sdsHostOs>"), std::string::npos) << plain_body;
+  EXPECT_EQ(plain_body.find("<sdsFeatures>"), std::string::npos) << plain_body;
   EXPECT_EQ(chunk.wait_for(0ms), std::future_status::timeout) << "the chunk is still being processed";
 
   release.set_value();

@@ -594,6 +594,9 @@ namespace sds {
         if (!deps_.make_clipboard_backend) {
           deps_.make_clipboard_backend = take_or_make_backend;
         }
+        if (!deps_.make_focus_context_backend) {
+          deps_.make_focus_context_backend = focus_context::make_backend;
+        }
         if (!deps_.stage_file_clipboard) {
           deps_.stage_file_clipboard = file_clipboard::stage;
         }
@@ -601,6 +604,9 @@ namespace sds {
         std::unique_ptr<clipboard::backend_t> backend;
         if (options_.clipboard) {
           backend = deps_.make_clipboard_backend();
+        }
+        if (options_.focus_context && deps_.make_focus_context_backend) {
+          focus_context_ = deps_.make_focus_context_backend();
         }
         BOOST_LOG(info) << "sds: clipboard "sv << (!options_.clipboard ? "disabled"sv : backend ? backend->name() :
                                                                                                   "unavailable (no backend)"sv)
@@ -703,6 +709,10 @@ namespace sds {
         if (lossless_stream_) {
           lossless_stream_->shutdown();
         }
+        if (focus_context_) {
+          focus_context_->stop();
+        }
+        focus_context_watching_ = false;
         events_.shutdown();
         control_->post([this]() {
           reset_file_clipboard();
@@ -760,6 +770,8 @@ namespace sds {
             return options_.tile_refinement && tile_refiner_ != nullptr;
           case feature_e::lossless_video:
             return options_.lossless_video && lossless_stream_ != nullptr;
+          case feature_e::focus_context:
+            return options_.focus_context && focus_context_ != nullptr && focus_context_->available();
         }
         return false;
       }
@@ -788,6 +800,9 @@ namespace sds {
         }
         if (feature_available(feature_e::mic)) {
           add("mic"sv);
+        }
+        if (feature_available(feature_e::focus_context)) {
+          add("focus_context"sv);
         }
         return out;
       }
@@ -1156,7 +1171,7 @@ namespace sds {
        */
       reply_t capabilities(const client_t &client) const {
         nlohmann::json features = nlohmann::json::array();
-        for (const auto &[feature, name] : {std::pair {feature_e::clipboard, "clipboard"sv}, std::pair {feature_e::files, "files"sv}, std::pair {feature_e::file_clipboard, "file_clipboard"sv}, std::pair {feature_e::mic, "mic"sv}}) {
+        for (const auto &[feature, name] : {std::pair {feature_e::clipboard, "clipboard"sv}, std::pair {feature_e::files, "files"sv}, std::pair {feature_e::file_clipboard, "file_clipboard"sv}, std::pair {feature_e::mic, "mic"sv}, std::pair {feature_e::focus_context, "focus_context"sv}}) {
           if (feature_available(feature)) {
             features.push_back(name);
             if (feature == feature_e::file_clipboard) {
@@ -1185,6 +1200,7 @@ namespace sds {
         }
         nlohmann::json body {
           {"version", PROTOCOL_VERSION},
+          {"host_os", platf::host_os_name()},
           {"features", std::move(features)},
           {"permissions", std::move(permissions)},
           {"limits",
@@ -1739,6 +1755,58 @@ namespace sds {
       }
 
       /**
+       * @brief Start or stop focus-context watching (control worker).
+       */
+      void refresh_focus_context_watching() {
+        if (!focus_context_) {
+          focus_context_watching_ = false;
+          return;
+        }
+        bool has_active = false;
+        if (!shut_down_.load(std::memory_order_acquire) && feature_available(feature_e::focus_context)) {
+          std::lock_guard lock {active_mutex_};
+          has_active = !active_.empty();
+        }
+        if (has_active && !focus_context_watching_) {
+          if (focus_context_->start([this](focus_context::kind_e kind) {
+                if (!shut_down_.load(std::memory_order_acquire) && control_) {
+                  control_->post([this, kind]() {
+                    publish_focus_context_to_all(kind);
+                  });
+                }
+              }) == 0) {
+            focus_context_watching_ = true;
+          }
+        } else if (!has_active && focus_context_watching_) {
+          focus_context_->stop();
+          focus_context_watching_ = false;
+        }
+      }
+
+      /**
+       * @brief Publish a focus-context transition to all active clients (control worker).
+       *
+       * @param kind New coarse focus kind.
+       */
+      void publish_focus_context_to_all(focus_context::kind_e kind) {
+        if (shut_down_.load(std::memory_order_acquire) || !feature_available(feature_e::focus_context)) {
+          return;
+        }
+        std::vector<std::string> certs;
+        {
+          std::lock_guard lock {active_mutex_};
+          certs.assign(active_.begin(), active_.end());
+        }
+        for (const auto &cert : certs) {
+          publish_if_active(
+            cert,
+            nlohmann::json {{"type", "focus_context"}, {"kind", focus_context::kind_to_string(kind)}},
+            "focus_context"
+          );
+        }
+      }
+
+      /**
        * @brief Start or stop clipboard watching (control worker).
        */
       void refresh_clipboard_watching() {
@@ -1774,6 +1842,15 @@ namespace sds {
           refresh_lossless_active();
           reset_file_clipboard();
           refresh_clipboard_watching();
+          refresh_focus_context_watching();
+          if (feature_available(feature_e::focus_context)) {
+            const auto kind = focus_context_->current();
+            publish_if_active(
+              cert,
+              nlohmann::json {{"type", "focus_context"}, {"kind", focus_context::kind_to_string(kind)}},
+              "focus_context"
+            );
+          }
           const auto client = deps_.find_client(cert);
           if (client && client->permissions.test(static_cast<std::size_t>(permission_e::clipboard_read)) && feature_available(feature_e::clipboard)) {
             clipboard_->announce_to(cert);
@@ -1804,6 +1881,7 @@ namespace sds {
         metrics_rate_.forget(cert);
         clipboard_->forget_client(cert);
         refresh_clipboard_watching();
+        refresh_focus_context_watching();
         BOOST_LOG(debug) << "sds: cleared state of a client whose stream ended"sv;
       }
 
@@ -2890,6 +2968,8 @@ namespace sds {
       process_metrics_sampler_t metrics_sampler_;  ///< Cached Sunshine self-process sampler.
       event_hub_t events_;  ///< Event queues and parked polls.
       std::unique_ptr<clipboard::core_t> clipboard_;  ///< Clipboard core (control worker).
+      std::unique_ptr<focus_context::backend_t> focus_context_;  ///< Coarse foreground focus-context watcher.
+      bool focus_context_watching_ = false;  ///< Control worker only: focus_context_ watcher active.
       clipboard::backend_t *file_clipboard_backend_ = nullptr;  ///< Owned by clipboard_.
       std::optional<file_clipboard_session_t> file_clipboard_session_;  ///< Control worker only.
       std::optional<std::uint64_t> file_clipboard_owned_;  ///< Last published selection.
@@ -3090,6 +3170,7 @@ namespace sds {
     options.file_clipboard = file_clipboard::private_x11_enabled();
     options.mic_passthrough = config::sds.mic_passthrough;
     options.lossless_video = config::sds.lossless_video;
+    options.focus_context = true;
     options.lossless_encoder = config::sds.lossless_encoder;
     options.lossless_hybrid_max_cpu_tiles = config::sds.lossless_hybrid_max_cpu_tiles;
     options.clipboard_text_max = config::sds.clipboard_text_max;

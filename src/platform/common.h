@@ -1784,4 +1784,21 @@ namespace platf {
    */
   void drop_elevated_privileges(bool all_caps);
 
+  /**
+   * @brief Return the canonical lowercase OS identifier of this host.
+   *
+   * @return `"windows"`, `"macos"`, `"linux"`, or `"other"`.
+   */
+  inline const char *host_os_name() noexcept {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__linux__)
+    return "linux";
+#else
+    return "other";
+#endif
+  }
+
 }  // namespace platf

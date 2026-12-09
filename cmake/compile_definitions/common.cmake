@@ -145,6 +145,8 @@ set(SDS_SOURCES
         "${CMAKE_SOURCE_DIR}/src/sds/file_clipboard.h"
         "${CMAKE_SOURCE_DIR}/src/sds/files.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/files.h"
+        "${CMAKE_SOURCE_DIR}/src/sds/focus_context.h"
+        "${CMAKE_SOURCE_DIR}/src/sds/focus_context_classifier.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/fs.h"
         "${CMAKE_SOURCE_DIR}/src/sds/fs_common.cpp"
         "${CMAKE_SOURCE_DIR}/src/sds/http.cpp"
@@ -188,6 +190,17 @@ foreach(sds_platform_source IN LISTS PLATFORM_TARGET_FILES)
 endforeach()
 if(NOT SDS_HAS_PLATFORM_CLIPBOARD)
     list(APPEND SDS_SOURCES "${CMAKE_SOURCE_DIR}/src/sds/clipboard_backend_none.cpp")
+endif()
+# Platform focus-context backends (src/platform/<os>/focus*.{cpp,mm}) define sds::focus_context::make_backend();
+# without one, link the fallback that reports focus-context watching as unavailable.
+set(SDS_HAS_PLATFORM_FOCUS_CONTEXT OFF)
+foreach(sds_focus_source IN LISTS PLATFORM_TARGET_FILES)
+    if(sds_focus_source MATCHES "/src/platform/[^/]+/focus[^/]*\\.(cpp|mm)$")
+        set(SDS_HAS_PLATFORM_FOCUS_CONTEXT ON)
+    endif()
+endforeach()
+if(NOT SDS_HAS_PLATFORM_FOCUS_CONTEXT)
+    list(APPEND SDS_SOURCES "${CMAKE_SOURCE_DIR}/src/sds/focus_none.cpp")
 endif()
 list(APPEND PLATFORM_TARGET_FILES ${SDS_SOURCES})
 

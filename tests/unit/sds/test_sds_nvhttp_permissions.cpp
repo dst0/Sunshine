@@ -370,12 +370,12 @@ TEST_F(SdsNvhttpPermissionsTest, ZeroArgStartProbesMicSinkAvailability) {
   EXPECT_TRUE(sds::mic::sink_available());
   ASSERT_EQ(sds::start(), 0);
   const int calls_at_start = available_calls.load();
-  EXPECT_EQ(sds::server_features(), "mic");
+  EXPECT_NE(sds::server_features().find("mic"), std::string::npos);
   EXPECT_EQ(available_calls.load(), calls_at_start + 1);
 
   // Repeated queries within the 5-second TTL reuse the cached probe without calling sink_available().
   sink_ok = false;
-  EXPECT_EQ(sds::server_features(), "mic");
+  EXPECT_NE(sds::server_features().find("mic"), std::string::npos);
   EXPECT_EQ(available_calls.load(), calls_at_start + 1);
 
   // Once the cache is invalidated (or expires after 5s), availability changes are reflected dynamically.
@@ -384,7 +384,7 @@ TEST_F(SdsNvhttpPermissionsTest, ZeroArgStartProbesMicSinkAvailability) {
   EXPECT_EQ(available_calls.load(), calls_at_start + 2);
   sink_ok = true;
   sds::invalidate_mic_sink_cache_for_test();
-  EXPECT_EQ(sds::server_features(), "mic");
+  EXPECT_NE(sds::server_features().find("mic"), std::string::npos);
   EXPECT_EQ(available_calls.load(), calls_at_start + 3);
   sds::stop();
 
