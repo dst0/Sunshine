@@ -39,6 +39,15 @@
   #include <dirent.h>
   #include <dlfcn.h>
   #include <unistd.h>
+#elif defined(__FreeBSD__)
+  // sys/types.h must precede sys/sysctl.h and sys/user.h on FreeBSD
+  // clang-format off
+  #include <sys/types.h>
+  #include <sys/resource.h>
+  #include <sys/sysctl.h>
+  #include <sys/user.h>
+  #include <unistd.h>
+// clang-format on
 #endif
 
 // local includes
@@ -490,6 +499,14 @@ namespace sds {
       prev_cpu_ns_ = (k.QuadPart + u.QuadPart) * 100ULL;
       has_prev_cpu_ = true;
     }
+#elif defined(__FreeBSD__)
+    struct rusage ru {};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+      prev_cpu_ns_ =
+        (static_cast<std::uint64_t>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1'000'000'000ULL) +
+        (static_cast<std::uint64_t>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1'000ULL);
+      has_prev_cpu_ = true;
+    }
 #endif
   }
 
@@ -591,6 +608,27 @@ namespace sds {
         factory->Release();
         if (has_vram) {
           result.vram_bytes = total_vram;
+        }
+      }
+    }
+#elif defined(__FreeBSD__)
+    {
+      int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(::getpid())};
+      struct kinfo_proc kp {};
+      std::size_t len = sizeof(kp);
+      if (::sysctl(mib, 4, &kp, &len, nullptr, 0) == 0 && len >= sizeof(kp) && kp.ki_rssize > 0) {
+        const int page_size = ::getpagesize();
+        if (page_size > 0) {
+          result.ram_bytes = static_cast<std::uint64_t>(kp.ki_rssize) * static_cast<std::uint64_t>(page_size);
+        }
+      }
+      struct rusage ru {};
+      if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+        cpu_ns_now =
+          (static_cast<std::uint64_t>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1'000'000'000ULL) +
+          (static_cast<std::uint64_t>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1'000ULL);
+        if (!result.ram_bytes.has_value() && ru.ru_maxrss > 0) {
+          result.ram_bytes = static_cast<std::uint64_t>(ru.ru_maxrss) * 1024ULL;
         }
       }
     }

@@ -1335,9 +1335,7 @@ namespace platf {
     std::size_t pos = 0;
     while (pos <= content.size()) {
       const std::size_t nl = content.find('\n', pos);
-      std::string_view line = (nl == std::string_view::npos)
-        ? content.substr(pos)
-        : content.substr(pos, nl - pos);
+      std::string_view line = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
       pos = (nl == std::string_view::npos) ? (content.size() + 1) : (nl + 1);
 
       line = trim_ascii_sv(line);
@@ -1350,9 +1348,7 @@ namespace platf {
       }
       const std::string_view key = trim_ascii_sv(line.substr(0, eq));
       std::string_view val = trim_ascii_sv(line.substr(eq + 1));
-      if (val.size() >= 2u &&
-          ((val.front() == '"' && val.back() == '"') ||
-           (val.front() == '\'' && val.back() == '\''))) {
+      if (val.size() >= 2u && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
         val.remove_prefix(1);
         val.remove_suffix(1);
       }
@@ -1372,9 +1368,7 @@ namespace platf {
   bool load_x11_env_file(const std::filesystem::path &path, uid_t expected_uid, x11_env_vars_t &out) {
     out = {};
     const std::string path_str = path.string();
-    if (path_str.empty() || path_str.front() != '/' ||
-        path_str.find("..") != std::string::npos ||
-        has_control_or_nul(path_str)) {
+    if (path_str.empty() || path_str.front() != '/' || path_str.find("..") != std::string::npos || has_control_or_nul(path_str)) {
       return false;
     }
 
@@ -1485,15 +1479,14 @@ namespace platf {
     }
     // Avoid attaching to XWayland on ordinary Wayland sessions unless explicitly opted into
     // a dual private X11 + Wayland setup or capture = x11.
-    if (std::string wl; lizardbyte::common::get_env("WAYLAND_DISPLAY", wl) && !wl.empty() &&
-                        !std::getenv("SUNSHINE_PRIVATE_X11_INPUT") && config::video.capture != "x11") {
-#ifdef SUNSHINE_BUILD_WAYLAND
+    if (std::string wl; lizardbyte::common::get_env("WAYLAND_DISPLAY", wl) && !wl.empty() && !std::getenv("SUNSHINE_PRIVATE_X11_INPUT") && config::video.capture != "x11") {
+  #ifdef SUNSHINE_BUILD_WAYLAND
       if (!has_valid_display_switch_cmd() || verify_wl()) {
         return false;
       }
-#else
+  #else
       return false;
-#endif
+  #endif
     }
     return !x11_display_names().empty();
   }
@@ -1606,10 +1599,12 @@ namespace platf {
       return kms_display_names(hwdevice_type);
     }
 #endif
+#if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
     if (has_valid_display_switch_cmd()) {
       ensure_active_display_backend();
     }
     const auto backend = active_display_backend();
+#endif
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11] && backend == "x11") {
       return x11_display_names();
@@ -1679,10 +1674,12 @@ namespace platf {
     platf::kms::drop_drm_worker_privileges();
 #endif
 
+#if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
     if (has_valid_display_switch_cmd()) {
       ensure_active_display_backend();
     }
     const auto backend = active_display_backend();
+#endif
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11] && backend == "x11") {
       BOOST_LOG(info) << "Screencasting with X11"sv;
@@ -1718,7 +1715,9 @@ namespace platf {
   }
 
   std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
+#if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
     const auto backend = active_display_backend();
+#endif
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11] && backend == "x11") {
       return x11::make_cursor_shape_source();
@@ -1810,7 +1809,12 @@ namespace platf {
     // We enumerate this capture backend regardless of other suitable sources,
     // since it may be needed as a NvFBC fallback or dual Wayland/X11 session switching.
     if (auto_capture || selected_capture == "x11" || selected_capture == "nvfbc") {
-      if (has_valid_display_switch_cmd() && !sources[source::WAYLAND]) {
+  #ifdef SUNSHINE_BUILD_WAYLAND
+      const bool wayland_ready = sources[source::WAYLAND];
+  #else
+      const bool wayland_ready = false;
+  #endif
+      if (has_valid_display_switch_cmd() && !wayland_ready) {
         reload_x11_env_from_env_var();
       }
       if (verify_x11()) {
@@ -1863,8 +1867,7 @@ namespace platf {
     }
 #endif
 
-    if (sources.none() && has_valid_display_switch_cmd() &&
-        (auto_capture || selected_capture == "wlr" || selected_capture == "x11")) {
+    if (sources.none() && has_valid_display_switch_cmd() && (auto_capture || selected_capture == "wlr" || selected_capture == "x11")) {
       ensure_active_display_backend();
     }
 
@@ -2393,8 +2396,10 @@ namespace platf {
   }
 
   std::vector<std::string> available_display_backends() {
-    const bool switch_enabled = has_valid_display_switch_cmd();
     std::vector<std::string> backends;
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(SUNSHINE_BUILD_X11)
+    const bool switch_enabled = has_valid_display_switch_cmd();
+#endif
 #ifdef SUNSHINE_BUILD_WAYLAND
     if (switch_enabled || sources[source::WAYLAND]) {
       backends.emplace_back("wayland");
@@ -2425,12 +2430,16 @@ namespace platf {
       }
     }
     if (has_valid_display_switch_cmd()) {
+#ifdef SUNSHINE_BUILD_WAYLAND
       if (sources[source::WAYLAND]) {
         return "wayland";
       }
+#endif
+#ifdef SUNSHINE_BUILD_X11
       if (sources[source::X11]) {
         return "x11";
       }
+#endif
     }
     for (const auto &b : backends) {
       if (b == "wayland") {
@@ -2498,8 +2507,12 @@ namespace platf {
 #else
       const bool x11_ok = false;
 #endif
+#ifdef SUNSHINE_BUILD_WAYLAND
       sources[source::WAYLAND] = wl_ok;
+#endif
+#ifdef SUNSHINE_BUILD_X11
       sources[source::X11] = x11_ok;
+#endif
       return {wl_ok, x11_ok};
     };
 
@@ -2581,16 +2594,16 @@ namespace platf {
     }
 #ifdef SUNSHINE_BUILD_WAYLAND
     const bool wl_after = verify_wl();
+    sources[source::WAYLAND] = wl_after;
 #else
     const bool wl_after = false;
 #endif
 #ifdef SUNSHINE_BUILD_X11
     const bool x11_after = verify_x11();
+    sources[source::X11] = x11_after;
 #else
     const bool x11_after = false;
 #endif
-    sources[source::WAYLAND] = wl_after;
-    sources[source::X11] = x11_after;
     if (backend == "wayland" && !x11_after) {
       ::unsetenv("DISPLAY");
     }

@@ -2742,6 +2742,31 @@ TEST_F(ConfigHttpTest, EveryResponseCarriesTheContentSecurityPolicy) {
 
 namespace {
   /**
+   * @brief Check whether binding additional `127.0.0.2..max_last_octet` loopback aliases succeeds on this host.
+   *
+   * macOS and FreeBSD `lo0` only configure `127.0.0.1` by default (`EADDRNOTAVAIL` on `.2+`).
+   *
+   * @param max_last_octet Highest `127.0.0.x` last octet required by the caller.
+   * @return True when every tested loopback alias can be bound.
+   */
+  bool loopback_aliases_available(int max_last_octet = 9) {
+    boost::asio::io_context io;
+    for (int octet = 2; octet <= max_last_octet; ++octet) {
+      boost::asio::ip::tcp::socket probe {io};
+      boost::system::error_code ec;
+      probe.open(boost::asio::ip::tcp::v4(), ec);
+      if (ec) {
+        return false;
+      }
+      probe.bind({boost::asio::ip::make_address(std::format("127.0.0.{}", octet)), 0}, ec);
+      if (ec) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * @brief Open sockets from loopback aliases, each stalling its TLS handshake after a record header.
    *
    * @param io I/O context.
@@ -2753,6 +2778,7 @@ namespace {
    */
   std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> stall_handshakes(boost::asio::io_context &io, const unsigned short port, const std::vector<std::string> &aliases, const int count, const std::chrono::milliseconds pause) {
     std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> stalled;
+    auto next_tick = std::chrono::steady_clock::now();
     for (int i = 0; i < count; ++i) {
       auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
       boost::system::error_code ec;
@@ -2763,7 +2789,10 @@ namespace {
         boost::asio::write(*socket, boost::asio::buffer(std::string_view {"\x16\x03\x01", 3}), ec);
         stalled.push_back(std::move(socket));
       }
-      std::this_thread::sleep_for(pause);
+      next_tick += pause;
+      if (std::chrono::steady_clock::now() < next_tick) {
+        std::this_thread::sleep_until(next_tick);
+      }
     }
     return stalled;
   }
@@ -2791,6 +2820,9 @@ namespace {
 // Test: stalled TLS handshakes from every loopback alias (one source) never lock the admin out:
 // a handshake is not a request in flight, so it is displaced like a silent socket.
 TEST_F(ConfigHttpTest, StalledHandshakesFromLoopbackAliasesDoNotLockOutTheWebUi) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   boost::asio::io_context io;
   const auto stalled = stall_handshakes(io, port, {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}, 40, std::chrono::milliseconds {3});
   ASSERT_EQ(stalled.size(), 40u);
@@ -2810,6 +2842,9 @@ TEST_F(ConfigHttpTest, StalledHandshakesFromLoopbackAliasesDoNotLockOutTheWebUi)
 // Test: a continuous stalled-handshake flood from eight addresses (more than twice the pool)
 // never refuses the admin's connections.
 TEST_F(ConfigHttpMultiHostTest, StalledHandshakeFloodFromManyAliasesNeverRefusesTheAdmin) {
+  if (!loopback_aliases_available(9)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   std::atomic_size_t opened {0};
   std::jthread flood {[this, &opened](const std::stop_token &token) {
     boost::asio::io_context io;
@@ -2819,12 +2854,17 @@ TEST_F(ConfigHttpMultiHostTest, StalledHandshakeFloodFromManyAliasesNeverRefuses
     }
     std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
     while (!token.stop_requested()) {
-      auto batch = stall_handshakes(io, port, aliases, 8, std::chrono::milliseconds {2});
+      auto batch = stall_handshakes(io, port, aliases, 16, std::chrono::milliseconds {2});
       opened += batch.size();
       for (auto &socket : batch) {
         held.push_back(std::move(socket));
       }
       if (held.size() > 400) {
+        boost::system::error_code ignored;
+        for (std::size_t idx = 0; idx < 200; ++idx) {
+          held[idx]->set_option(boost::asio::socket_base::linger(true, 0), ignored);
+          held[idx]->close(ignored);
+        }
         held.erase(held.begin(), held.begin() + 200);
       }
     }
@@ -2895,6 +2935,9 @@ namespace {
 // fifth connects and closes in a loop; the admin still gets through every time.
 TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin) {
   SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
+  if (!loopback_aliases_available(6)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   std::vector<std::unique_ptr<unread_request_t>> held;
   for (int host = 0; host < 4; ++host) {
     const auto source = std::format("127.0.0.{}", host + 2);
@@ -2906,6 +2949,7 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
   std::atomic_size_t connects {0};
   std::jthread loop {[this, &connects](const std::stop_token &token) {
     boost::asio::io_context io;
+    auto next_tick = std::chrono::steady_clock::now();
     while (!token.stop_requested()) {
       boost::asio::ip::tcp::socket socket {io};
       boost::system::error_code ec;
@@ -2917,7 +2961,10 @@ TEST_F(ConfigHttpMultiHostTest, SlowReadAndSlowHandlerFloodNeverLocksOutTheAdmin
       // let the server drop the socket before the next one: the loop's own source stays empty.
       socket.set_option(boost::asio::socket_base::linger(true, 0), ec);
       socket.close(ec);
-      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+      next_tick += std::chrono::milliseconds {1};
+      if (std::chrono::steady_clock::now() < next_tick) {
+        std::this_thread::sleep_until(next_tick);
+      }
     }
   }};
   std::this_thread::sleep_for(std::chrono::milliseconds {200});
@@ -3086,6 +3133,9 @@ TEST_F(ConfigHttpTest, StateChangingHandlersRunUnderTheHostStateLockAfterAuthent
 // all of 127.0.0.0/8), so the admin still gets in at once, and a login moves the connection to the
 // authenticated budget.
 TEST_F(ConfigHttpTest, SilentSocketsFromOnePeerDoNotLockOutTheWebUi) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   boost::asio::io_context io;
   std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> silent;
   for (const auto *alias : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {

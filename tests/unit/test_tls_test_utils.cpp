@@ -12,8 +12,16 @@ TEST(TlsTestUtilsTest, PostQuantumGroupProbeMatchesTheOpenSslVersion) {
   EXPECT_EQ(test_utils::tls::client_supports_x25519mlkem768(), OpenSSL_version_num() >= 0x30500000UL);
 }
 
-TEST(TlsTestUtilsTest, PostQuantumGroupProbeLeavesNoOpenSslErrors) {
+TEST(TlsTestUtilsTest, PostQuantumGroupProbeLeavesNoOpenSslErrorsAndPreservesCallerErrors) {
   ERR_clear_error();
-  static_cast<void>(test_utils::tls::client_supports_x25519mlkem768());
+  EXPECT_EQ(test_utils::tls::probe_client_x25519mlkem768(), OpenSSL_version_num() >= 0x30500000UL);
   EXPECT_EQ(ERR_peek_error(), 0UL);
+
+  ERR_put_error(ERR_LIB_USER, 0, 1, __FILE__, __LINE__);
+  const auto caller_error = ERR_peek_error();
+  ASSERT_NE(caller_error, 0UL);
+  static_cast<void>(test_utils::tls::probe_client_x25519mlkem768());
+  static_cast<void>(test_utils::tls::client_supports_x25519mlkem768());
+  EXPECT_EQ(ERR_peek_error(), caller_error);
+  ERR_clear_error();
 }

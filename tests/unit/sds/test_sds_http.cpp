@@ -757,6 +757,31 @@ namespace {
     std::shared_ptr<sds::http::https_server_t::Request> retained;  ///< Independent Request owner.
   };
 
+  /**
+   * @brief Check whether binding additional `127.0.0.2..max_last_octet` loopback aliases succeeds on this host.
+   *
+   * macOS and FreeBSD `lo0` only configure `127.0.0.1` by default (`EADDRNOTAVAIL` on `.2+`).
+   *
+   * @param max_last_octet Highest `127.0.0.x` last octet required by the caller.
+   * @return True when every tested loopback alias can be bound.
+   */
+  bool loopback_aliases_available(int max_last_octet = 9) {
+    boost::asio::io_context io;
+    for (int octet = 2; octet <= max_last_octet; ++octet) {
+      boost::asio::ip::tcp::socket probe {io};
+      boost::system::error_code ec;
+      probe.open(boost::asio::ip::tcp::v4(), ec);
+      if (ec) {
+        return false;
+      }
+      probe.bind({boost::asio::ip::make_address(std::format("127.0.0.{}", octet)), 0}, ec);
+      if (ec) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** @brief Silent TCP peers that never start TLS, each bound to a chosen loopback source address. */
   struct silent_peers_t {
     /**
@@ -885,6 +910,7 @@ namespace {
         thread_([this, port, sources = std::move(sources), interval, payload = std::move(payload)](std::stop_token stop) {
           boost::asio::io_context io;
           std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> held;
+          auto next_tick = std::chrono::steady_clock::now();
           for (std::size_t i = 0; !stop.stop_requested(); ++i) {
             auto socket = std::make_unique<boost::asio::ip::tcp::socket>(io);
             boost::system::error_code ec;
@@ -899,9 +925,17 @@ namespace {
               ++opened;
             }
             if (held.size() > 400) {
+              boost::system::error_code ignored;
+              for (std::size_t idx = 0; idx < 200; ++idx) {
+                held[idx]->set_option(boost::asio::socket_base::linger(true, 0), ignored);
+                held[idx]->close(ignored);
+              }
               held.erase(held.begin(), held.begin() + 200);
             }
-            std::this_thread::sleep_for(interval);
+            next_tick += interval;
+            if (std::chrono::steady_clock::now() < next_tick) {
+              std::this_thread::sleep_until(next_tick);
+            }
           }
         }) {}
 
@@ -1029,6 +1063,9 @@ TEST_F(SdsBoundedBodyHttpTest, IdleTlsConnectionsRespectCertificateAndGlobalCaps
 }
 
 TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
+  if (!loopback_aliases_available(2)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // An unpaired LAN peer opens more silent sockets than the whole 64-connection budget.
   silent_peers_t attacker;
   attacker.open("127.0.0.2", https_port, 80);
@@ -1053,6 +1090,9 @@ TEST_F(SdsHttpTest, SilentSocketsFromOnePeerCannotLockOutPairedClients) {
 
 TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
   SDS_SKIP_WITHOUT_PQ_TLS_CLIENT();
+  if (!loopback_aliases_available(6)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   silent_peers_t peers;
   peers.open("127.0.0.2", https_port, 10);
   ASSERT_TRUE(wait_usage([](auto usage) {
@@ -1087,6 +1127,9 @@ TEST_F(SdsPreAuthHttpTest, UnverifiedSocketsGetASmallPerSourcePoolAndExpire) {
 }
 
 TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // A LAN peer with four addresses keeps its sockets filling the pool and opens new ones all the
   // time, so freed slots are contested; newcomers displace the heaviest sources' oldest sockets.
   silent_peers_t peers;
@@ -1110,6 +1153,9 @@ TEST_F(SdsPreAuthHttpTest, MultiAddressConnectFloodCannotLockOutPairedClients) {
 }
 
 TEST_F(SdsPreAuthHttpTest, StalledHandshakeFloodFromManyAliasesCannotLockOutPairedClients) {
+  if (!loopback_aliases_available(9)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // Eight addresses keep starting TLS handshakes and stalling them after a record header, more
   // than twice the pool. A stalled handshake must stay evictable, so paired clients get in.
   std::vector<std::string> aliases;
@@ -1131,6 +1177,9 @@ TEST_F(SdsPreAuthHttpTest, StalledHandshakeFloodFromManyAliasesCannotLockOutPair
 }
 
 TEST_F(SdsHttpTest, LoopbackAliasesCountAsOneSourceAndCannotFillThePool) {
+  if (!loopback_aliases_available(5)) {
+    GTEST_SKIP() << "127.0.0.2 loopback alias unavailable on this host";
+  }
   // Any local user can bind every 127.0.0.0/8 address: together they get one source's share.
   silent_peers_t peers;
   for (const auto *source : {"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"}) {

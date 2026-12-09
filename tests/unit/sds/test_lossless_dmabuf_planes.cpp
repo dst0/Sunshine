@@ -9,8 +9,8 @@
   #include "../../tests_common.h"
 
   // standard includes
-  #include <unistd.h>
   #include <array>
+  #include <unistd.h>
 
   // local includes
   #include "src/sds/lossless_gpu_encoder.h"
