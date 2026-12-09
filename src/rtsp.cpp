@@ -1336,6 +1336,14 @@ namespace rtsp_stream {
       // Optionally cap the encode resolution below what the client requested: encoder latency
       // scales with pixel count, and the capture backend already scales to the encode resolution.
       config::cap_stream_resolution(config.monitor.width, config.monitor.height);
+      if (!session.lossless_mode) {
+        if (config.monitor.width > 0 && (config.monitor.width % 2) != 0) {
+          config.monitor.width = std::max(2, config.monitor.width & ~1);
+        }
+        if (config.monitor.height > 0 && (config.monitor.height % 2) != 0) {
+          config.monitor.height = std::max(2, config.monitor.height & ~1);
+        }
+      }
       config.monitor.framerate = (int) util::from_view(args.at("x-nv-video[0].maxFPS"sv));
       config.monitor.framerateX100 = (int) util::from_view(args.at("x-nv-video[0].clientRefreshRateX100"sv));
       // Validate framerateX100 against framerate. Some clients (e.g. Moonlight Android) send the

@@ -616,6 +616,22 @@ TEST_F(SdsLosslessNvhttpTest, LaunchAndResumeReportStreamDimensionsAndSessionRes
   config::video.max_stream_width = 0;
   config::video.max_stream_height = 0;
 
+  // Uncapped odd compressed dimensions are rounded down to even before negotiation/reporting.
+  insert_dummy_active_session();
+  {
+    const auto r = get_xml(
+      "/launch?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=0&corever=1&mode=1921x1081x60"
+    );
+    ASSERT_EQ(r.status_code, 200) << r.status_message;
+    EXPECT_EQ(r.tree.get<int>("root.sdsStreamWidth", 0), 1920);
+    EXPECT_EQ(r.tree.get<int>("root.sdsStreamHeight", 0), 1080);
+    auto sess = rtsp_stream::test_support::pop_launch_session();
+    ASSERT_NE(sess, nullptr);
+    EXPECT_EQ(sess->width, 1920);
+    EXPECT_EQ(sess->height, 1080);
+  }
+  remove_dummy_active_session();
+
   // Lossless launch and resume report actual active display resolution when determinable.
   const auto persistence = display_device::test_make_watched_persistence();
   display_device::test_install_settings_manager(

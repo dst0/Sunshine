@@ -58,7 +58,7 @@ namespace platf::wayland_mode {
     };
 
     std::mutex state_mutex;
-    std::optional<saved_mode_t> saved_mode;
+    std::vector<saved_mode_t> saved_modes;
 
     struct manager_state_t {
       zwlr_output_manager_v1 *mgr = nullptr;
@@ -383,7 +383,7 @@ namespace platf::wayland_mode {
         if (const auto [ptr, ec] = std::from_chars(begin, end, target_idx); ec == std::errc {} && ptr == end) {
           std::size_t active_idx = 0;
           for (std::size_t i = 0; i < heads.size(); ++i) {
-            if (heads[i].finished) {
+            if (heads[i].finished || !heads[i].enabled) {
               continue;
             }
             if (active_idx == target_idx) {
@@ -432,7 +432,9 @@ namespace platf::wayland_mode {
     }
 
     if (!revert) {
-      saved_mode.reset();
+      std::erase_if(saved_modes, [&](const saved_mode_t &s) {
+        return s.head_name == head->name;
+      });
     }
 
     const int target_mhz = fps * 1000;
@@ -440,9 +442,12 @@ namespace platf::wayland_mode {
       return true;
     }
 
+    const auto already_saved = std::any_of(saved_modes.begin(), saved_modes.end(), [&](const saved_mode_t &s) {
+      return s.head_name == head->name;
+    });
     const wl_fixed_t scale = head->scale > 0 ? head->scale : wl_fixed_from_int(1);
     std::optional<saved_mode_t> pending_save;
-    if (revert && !saved_mode) {
+    if (revert && !already_saved) {
       pending_save = saved_mode_t {
         .head_name = head->name,
         .width = head->width > 0 ? head->width : 1920,
@@ -460,7 +465,7 @@ namespace platf::wayland_mode {
       return false;
     }
     if (pending_save) {
-      saved_mode = std::move(pending_save);
+      saved_modes.push_back(std::move(*pending_save));
     }
     BOOST_LOG(info) << "Switched Wayland output [" << head->name << "] to " << width << 'x' << height << '@' << fps;
     return true;
@@ -481,31 +486,43 @@ namespace platf::wayland_mode {
 
   void revert_if_saved() {
     std::lock_guard lock(state_mutex);
-    if (!saved_mode) {
+    if (saved_modes.empty()) {
       return;
     }
-    const auto target = *saved_mode;
 
     wl_ctx_t ctx;
     if (!connect_output_manager(ctx)) {
-      BOOST_LOG(warning) << "Failed to revert Wayland output [" << target.head_name << "]: wlr-output-management unavailable";
+      BOOST_LOG(warning) << "Failed to revert Wayland output(s): wlr-output-management unavailable";
       return;
     }
-    auto *head = pick_head(ctx.state, target.head_name);
-    if (!head) {
-      BOOST_LOG(warning) << "Failed to revert Wayland output [" << target.head_name << "]: output not found";
-      return;
+
+    std::vector<saved_mode_t> remaining;
+    for (auto it = saved_modes.rbegin(); it != saved_modes.rend(); ++it) {
+      const auto &target = *it;
+      head_info_t *head = nullptr;
+      for (auto &h : ctx.state.heads) {
+        if (h && !h->finished && h->name == target.head_name) {
+          head = h.get();
+          break;
+        }
+      }
+      if (!head) {
+        BOOST_LOG(warning) << "Failed to revert Wayland output [" << target.head_name << "]: output not found";
+        continue;
+      }
+      if (!apply_mode(ctx, *head, target.width, target.height, target.refresh_mhz, target.x, target.y, target.transform, target.scale)) {
+        BOOST_LOG(warning) << "Failed to revert Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
+        remaining.push_back(target);
+        continue;
+      }
+      BOOST_LOG(info) << "Reverted Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
     }
-    if (!apply_mode(ctx, *head, target.width, target.height, target.refresh_mhz, target.x, target.y, target.transform, target.scale)) {
-      BOOST_LOG(warning) << "Failed to revert Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
-      return;
-    }
-    saved_mode.reset();
-    BOOST_LOG(info) << "Reverted Wayland output [" << head->name << "] to " << target.width << 'x' << target.height;
+    std::reverse(remaining.begin(), remaining.end());
+    saved_modes = std::move(remaining);
   }
 
   bool has_saved_mode() {
     std::lock_guard lock(state_mutex);
-    return saved_mode.has_value();
+    return !saved_modes.empty();
   }
 }  // namespace platf::wayland_mode

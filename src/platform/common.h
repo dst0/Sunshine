@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // lib includes
@@ -1722,6 +1723,20 @@ namespace platf {
    * @return True when ready or switching is not applicable; false on switch or probe failure.
    */
   bool ensure_active_display_backend();
+
+#ifdef __linux__
+  /**
+   * @brief Disconnect active private X11/Wayland virtual input sessions prior to a display backend switch.
+   */
+  void disconnect_private_input_backends();
+
+  /**
+   * @brief Reconnect the private virtual input session for the target display backend after a switch.
+   *
+   * @param target_backend Target display backend name ("wayland" or "x11").
+   */
+  void reconnect_private_input_backend(std::string_view target_backend);
+#endif
 
   /**
    * @brief Gets the supported gamepads for this platform backend.

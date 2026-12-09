@@ -569,7 +569,33 @@ namespace config {
   const std::string &assets_dir();
 
   /**
-   * @brief Return the runtime Web UI assets directory path (`join_assets_path(assets_dir(), "web/")`).
+   * @brief Join a relative asset path onto the resolved runtime `assets_dir()`.
+   *
+   * @param relative Relative subpath or filename under `assets_dir()`.
+   * @return Joined asset path without duplicate separators.
+   */
+  std::string assets_path(std::string_view relative);
+
+  /**
+   * @brief Resolve a backend shader directory from an optional compile-time override or `assets_dir()`.
+   *
+   * @param subdir Subdirectory under `assets_dir()` when `override_dir` is unset or empty.
+   * @param override_dir Optional compile-time `SUNSHINE_SHADERS_DIR` override, or `nullptr`.
+   * @param windows_paths Whether to apply Windows separator and root semantics.
+   * @return Normalized shader directory path.
+   */
+  std::string resolve_shaders_dir(
+    std::string_view subdir,
+    const char *override_dir = nullptr,
+#ifdef _WIN32
+    bool windows_paths = true
+#else
+    bool windows_paths = false
+#endif
+  );
+
+  /**
+   * @brief Return the runtime Web UI assets directory path (`assets_path("web/")`).
    *
    * @return Web UI directory path ending with `'/'`.
    */

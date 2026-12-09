@@ -10,9 +10,18 @@
 #include <array>
 #include <cstdint>
 #include <vector>
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include <cstdlib>
+  #include <optional>
+  #include <string>
+#endif
 
 // local includes
 #include "src/platform/common.h"
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "src/logging.h"
+  #include "src/platform/linux/wayland_cursor.h"
+#endif
 
 TEST(WaylandCursorShapeTest, ConvertsPremultipliedAndOpaquePixelsToStraightBgra) {
   // Pixel 0: premultiplied 50% grey (0x80404040) -> straight alpha=128, rgb=128
@@ -114,3 +123,79 @@ TEST(WaylandCursorShapeTest, TrackerBumpsSerialOnlyWhenContentSizeOrHotspotChang
   EXPECT_TRUE(tracker.update(s1));
   EXPECT_NE(tracker.current_serial(), second_serial);
 }
+
+TEST(WaylandCursorShapeTest, TrackerResetClearsTrackedShapeSoReadReturnsFalse) {
+  platf::cursor_shape_tracker_t tracker;
+  const std::array<std::uint32_t, 1> px {0xFFFFFFFFu};
+  platf::cursor_shape_t shape;
+  platf::cursor_shape_from_argb32(reinterpret_cast<const std::uint8_t *>(px.data()), 4, 1, 1, 0, 0, false, 0u, shape);
+
+  ASSERT_TRUE(tracker.update(shape));
+  const std::uint32_t prev_serial = tracker.current_serial();
+  platf::cursor_shape_t polled;
+  ASSERT_TRUE(tracker.read(true, polled));
+
+  tracker.reset();
+  EXPECT_FALSE(tracker.has_shape());
+  EXPECT_FALSE(tracker.read(true, polled));
+  EXPECT_FALSE(tracker.read(false, polled));
+
+  ASSERT_TRUE(tracker.update(shape));
+  EXPECT_GT(tracker.current_serial(), prev_serial);
+  EXPECT_TRUE(tracker.read(true, polled));
+}
+
+#ifdef SUNSHINE_BUILD_WAYLAND
+namespace {
+  /**
+   * @brief Restore an environment variable at scope exit.
+   */
+  class scoped_env_t {
+  public:
+    /**
+     * @brief Save @p name and overwrite or unset it for the lifetime of this guard.
+     *
+     * @param name Environment variable name.
+     * @param value New value to set, or @c nullptr to unset.
+     */
+    scoped_env_t(const char *name, const char *value):
+        name_ {name} {
+      if (const char *previous = std::getenv(name)) {
+        previous_ = previous;
+      }
+      logging::log_flush();
+      if (value) {
+        setenv(name, value, 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+
+    scoped_env_t(const scoped_env_t &) = delete;
+    scoped_env_t &operator=(const scoped_env_t &) = delete;
+
+    ~scoped_env_t() {
+      logging::log_flush();
+      if (previous_) {
+        setenv(name_.c_str(), previous_->c_str(), 1);
+      } else {
+        unsetenv(name_.c_str());
+      }
+    }
+
+  private:
+    std::string name_;  ///< Environment variable name to restore.
+    std::optional<std::string> previous_;  ///< Original value before override, if set.
+  };
+}  // namespace
+
+TEST(WaylandCursorShapeTest, MakeCursorShapeSourceFailsClosedForNonexistentWaylandSocket) {
+  const scoped_env_t guard {"WAYLAND_DISPLAY", "sunshine-nonexistent-wayland-cursor-socket"};
+  EXPECT_EQ(wl::make_cursor_shape_source(), nullptr);
+}
+
+TEST(WaylandCursorShapeTest, MakeCursorShapeSourceFailsClosedWhenWaylandDisplayUnset) {
+  const scoped_env_t guard {"WAYLAND_DISPLAY", nullptr};
+  EXPECT_EQ(wl::make_cursor_shape_source(), nullptr);
+}
+#endif

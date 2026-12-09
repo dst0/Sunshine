@@ -865,7 +865,10 @@ namespace wl {
             }
 
             bool readback_attempted = false;
+            bool readback_ok = false;
             if (gl::ctx.GetTextureSubImage != nullptr) {
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
               gl::ctx.GetTextureSubImage(
                 (*rgb_opt)->tex[0],
                 0,
@@ -881,10 +884,20 @@ namespace wl {
                 img->cpu_bgra.data()
               );
               readback_attempted = true;
-            } else if (gl::ctx.GetTexImage != nullptr && tex_w == width && tex_h == height) {
+              readback_ok = (gl::ctx.GetError() == GL_NO_ERROR);
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
+            }
+            if (!readback_ok && gl::ctx.GetTexImage != nullptr && tex_w == width && tex_h == height) {
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
               gl::ctx.GetTexImage(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, img->cpu_bgra.data());
               readback_attempted = true;
-            } else if (gl::ctx.ReadPixels != nullptr) {
+              readback_ok = (gl::ctx.GetError() == GL_NO_ERROR);
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
+            }
+            if (!readback_ok && gl::ctx.ReadPixels != nullptr) {
               while (gl::ctx.GetError() != GL_NO_ERROR) {
               }
               auto fbo = gl::frame_buf_t::make(1);
@@ -893,14 +906,13 @@ namespace wl {
               gl::ctx.ReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, img->cpu_bgra.data());
               gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, 0);
               readback_attempted = true;
+              readback_ok = (gl::ctx.GetError() == GL_NO_ERROR);
+              while (gl::ctx.GetError() != GL_NO_ERROR) {
+              }
             }
             gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
 
-            const GLenum readback_err = gl::ctx.GetError();
-            if (readback_err != GL_NO_ERROR) {
-              while (gl::ctx.GetError() != GL_NO_ERROR) {
-              }
-            } else if (readback_attempted) {
+            if (readback_attempted && readback_ok) {
               img->cpu_bgra_data = img->cpu_bgra.data();
               img->cpu_bgra_row_pitch = width * 4;
             }

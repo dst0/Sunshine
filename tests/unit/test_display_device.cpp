@@ -832,3 +832,75 @@ TEST(DisplayDeviceSessionResolutionOverride, DisconnectRevertAndActiveResolution
   EXPECT_EQ(display_device::query_active_resolution("\\\\.\\DISPLAY2"), (std::optional<std::pair<int, int>> {{3840, 2160}}));
   EXPECT_EQ(display_device::query_active_resolution("unknown-id"), (std::optional<std::pair<int, int>> {{2560, 1440}}));
 }
+
+TEST(DisplayDeviceSessionResolutionOverride, SdsMatchResIgnoresZeroDimensionsAndPreservesInitialPolicy) {
+  config::video_t disabled_config {};
+  disabled_config.dd.configuration_option = config_option_e::disabled;
+  disabled_config.dd.resolution_option = resolution_option_e::disabled;
+  disabled_config.dd.refresh_rate_option = refresh_rate_option_e::disabled;
+  disabled_config.output_name = "win-display";
+
+  rtsp_stream::launch_session_t zero_res_session {};
+  zero_res_session.width = 0;
+  zero_res_session.height = 0;
+  zero_res_session.fps = 0;
+  zero_res_session.sds_match_resolution = true;
+
+  const auto disabled_result = display_device::parse_configuration(disabled_config, zero_res_session, true);
+  EXPECT_TRUE(std::holds_alternative<display_device::configuration_disabled_tag_t>(disabled_result));
+
+  // Even when host dd resolution/refresh_rate options are already `automatic`, sdsMatchRes=1
+  // with 0x0 @ 0Hz (e.g. /resume omitting mode=) must not request 0x0 or 0/1 Hz.
+  config::video_t auto_config {};
+  auto_config.dd.configuration_option = config_option_e::verify_only;
+  auto_config.dd.resolution_option = resolution_option_e::automatic;
+  auto_config.dd.refresh_rate_option = refresh_rate_option_e::automatic;
+
+  const auto auto_zero_result = display_device::parse_configuration(auto_config, zero_res_session, true);
+  const auto &auto_zero_parsed = std::get<display_device::SingleDisplayConfiguration>(auto_zero_result);
+  EXPECT_FALSE(auto_zero_parsed.m_resolution.has_value());
+  EXPECT_FALSE(auto_zero_parsed.m_refresh_rate.has_value());
+
+  config::video_t active_config {};
+  active_config.dd.configuration_option = config_option_e::verify_only;
+  active_config.dd.resolution_option = resolution_option_e::disabled;
+  active_config.dd.refresh_rate_option = refresh_rate_option_e::disabled;
+
+  rtsp_stream::launch_session_t no_fps_session {};
+  no_fps_session.width = 1920;
+  no_fps_session.height = 1080;
+  no_fps_session.fps = 0;
+  no_fps_session.sds_match_resolution = true;
+
+  const auto no_fps_result = display_device::parse_configuration(active_config, no_fps_session, true);
+  const auto &no_fps_parsed = std::get<display_device::SingleDisplayConfiguration>(no_fps_result);
+  EXPECT_EQ(no_fps_parsed.m_resolution, (resolution_t {1920, 1080}));
+  EXPECT_FALSE(no_fps_parsed.m_refresh_rate.has_value());
+
+  const auto auto_no_fps_result = display_device::parse_configuration(auto_config, no_fps_session, true);
+  const auto &auto_no_fps_parsed = std::get<display_device::SingleDisplayConfiguration>(auto_no_fps_result);
+  EXPECT_EQ(auto_no_fps_parsed.m_resolution, (resolution_t {1920, 1080}));
+  EXPECT_FALSE(auto_no_fps_parsed.m_refresh_rate.has_value());
+
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  const auto persistence = display_device::test_make_watched_persistence();
+  display_device::test_install_settings_manager(std::make_unique<redock_settings_manager_t>(persistence), persistence);
+
+  rtsp_stream::launch_session_t session_a {};
+  session_a.width = 2560;
+  session_a.height = 1440;
+  session_a.fps = 60;
+  session_a.sds_match_resolution = true;
+  session_a.sds_revert_resolution = false;
+  display_device::configure_display(active_config, session_a);
+
+  const auto consumed = display_device::consume_active_session_resolution_policy(std::nullopt, std::nullopt);
+  EXPECT_EQ(consumed.first, std::optional<bool> {true});
+  EXPECT_EQ(consumed.second, std::optional<bool> {false});
+  EXPECT_FALSE(display_device::should_revert_on_disconnect(true, false, consumed.first, consumed.second));
+
+  // Once consumed, subsequent calls fall back to the caller's session flags.
+  const auto fallback = display_device::consume_active_session_resolution_policy(std::nullopt, std::nullopt);
+  EXPECT_FALSE(fallback.first.has_value());
+  EXPECT_FALSE(fallback.second.has_value());
+}

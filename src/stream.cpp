@@ -2428,15 +2428,20 @@ namespace stream {
           input::terminate_gamepads();
         }
 
+        const auto [effective_match_res, effective_revert_res] =
+          display_device::consume_active_session_resolution_policy(
+            session.sds_match_resolution,
+            session.sds_revert_resolution
+          );
         const bool revert_display_config = display_device::should_revert_on_disconnect(
           config::video.dd.config_revert_on_disconnect,
           app_running,
-          session.sds_match_resolution,
-          session.sds_revert_resolution
+          effective_match_res,
+          effective_revert_res
         );
         if (revert_display_config) {
           display_device::revert_configuration();
-        } else if (session.sds_match_resolution.value_or(false) && !session.sds_revert_resolution.value_or(true)) {
+        } else if (effective_match_res.value_or(false) && !effective_revert_res.value_or(true)) {
           (void) display_device::reset_persistence();
         }
 

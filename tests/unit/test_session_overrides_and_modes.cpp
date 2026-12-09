@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <limits>
@@ -31,6 +32,14 @@
 #include <src/video.h>
 #include <src/video_packed444.h>
 
+#ifdef __linux__
+  // standard includes
+  #include <sys/socket.h>
+  #include <unistd.h>
+
+  // local includes
+  #include <src/platform/linux/private_input_reconnect.h>
+#endif
 #ifdef SUNSHINE_BUILD_X11
   // local includes
   #include <src/platform/linux/misc.h>
@@ -531,16 +540,17 @@ TEST(WaylandDisplayModeAndClipboardTest, ValidatesModesAndUriHelpers) {
   using platf::wayland_mode::select_target_head_index;
   const std::vector<head_candidate_t> heads {
     {.name = "HEADLESS-1", .enabled = true, .finished = true},
+    {.name = "eDP-1", .enabled = false, .finished = false},
     {.name = "DP-1", .enabled = true, .finished = false},
     {.name = "HDMI-A-1", .enabled = true, .finished = false},
   };
-  EXPECT_EQ(select_target_head_index(heads, "HDMI-A-1"), 2u);
-  // Numeric monitor index skips finished heads to align with active monitor indexing.
-  EXPECT_EQ(select_target_head_index(heads, "0"), 1u);
-  EXPECT_EQ(select_target_head_index(heads, "1"), 2u);
+  EXPECT_EQ(select_target_head_index(heads, "HDMI-A-1"), 3u);
+  // Numeric monitor index skips finished and disabled heads to align with active wl_output indexing.
+  EXPECT_EQ(select_target_head_index(heads, "0"), 2u);
+  EXPECT_EQ(select_target_head_index(heads, "1"), 3u);
   // Unknown preferred output falls back to first enabled non-finished head.
-  EXPECT_EQ(select_target_head_index(heads, "DP-99"), 1u);
-  EXPECT_EQ(select_target_head_index(heads), 1u);
+  EXPECT_EQ(select_target_head_index(heads, "DP-99"), 2u);
+  EXPECT_EQ(select_target_head_index(heads), 2u);
 
   const std::vector<head_candidate_t> disabled_only {
     {.name = "DP-1", .enabled = false, .finished = false},
@@ -551,5 +561,102 @@ TEST(WaylandDisplayModeAndClipboardTest, ValidatesModesAndUriHelpers) {
     {.name = "DP-1", .enabled = true, .finished = true},
   };
   EXPECT_FALSE(select_target_head_index(finished_only).has_value());
+}
+#endif
+
+#ifdef __linux__
+namespace {
+  /**
+   * @brief RAII guard that sets or unsets an environment variable and restores its prior state on destruction.
+   */
+  class ScopedEnvVar {
+  public:
+    /**
+     * @brief Save the current value of `name` and apply `value` (or unset if `nullptr`).
+     *
+     * @param name Environment variable name.
+     * @param value Replacement value, or `nullptr` to unset.
+     */
+    ScopedEnvVar(const char *name, const char *value):
+        name_(name) {
+      if (const char *prev = std::getenv(name_)) {
+        previous_ = std::string(prev);
+      }
+      if (value) {
+        ::setenv(name_, value, 1);
+      } else {
+        ::unsetenv(name_);
+      }
+    }
+
+    ~ScopedEnvVar() {
+      if (previous_) {
+        ::setenv(name_, previous_->c_str(), 1);
+      } else {
+        ::unsetenv(name_);
+      }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar &) = delete;
+    ScopedEnvVar &operator=(const ScopedEnvVar &) = delete;
+
+  private:
+    const char *name_;  ///< Environment variable name.
+    std::optional<std::string> previous_;  ///< Original value before override, if set.
+  };
+}  // namespace
+
+TEST(SessionOverrideTest, PrivateInputReconnectDetectsClosedSocketAndThrottlesFailures) {
+  EXPECT_FALSE(platf::private_input::socket_fd_is_alive(-1));
+
+  int fds[2] = {-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  EXPECT_TRUE(platf::private_input::socket_fd_is_alive(fds[0]));
+  EXPECT_EQ(::close(fds[1]), 0);
+  EXPECT_FALSE(platf::private_input::socket_fd_is_alive(fds[0]));
+  EXPECT_EQ(::close(fds[0]), 0);
+
+  platf::private_input::reconnect_throttle_t throttle {std::chrono::hours(1)};
+  EXPECT_TRUE(throttle.allow_attempt());
+  throttle.record_failure();
+  EXPECT_FALSE(throttle.allow_attempt());
+  EXPECT_TRUE(throttle.allow_attempt(true));
+  throttle.record_success();
+  EXPECT_TRUE(throttle.allow_attempt());
+}
+
+TEST(SessionOverrideTest, PrivateInputLifecycleHooksAreSafeWithoutActiveInput) {
+  platf::disconnect_private_input_backends();
+  platf::reconnect_private_input_backend("wayland");
+  platf::reconnect_private_input_backend("x11");
+  platf::reconnect_private_input_backend("");
+  #ifdef SUNSHINE_BUILD_WAYLAND
+  if (std::getenv("SUNSHINE_PRIVATE_WAYLAND_INPUT") == nullptr) {
+    platf::wayland_virtual_input::session_t session;
+    EXPECT_FALSE(static_cast<bool>(session));
+    EXPECT_FALSE(session.ensure_connected());
+    session.move(1, 1);
+    session.absolute(10.f, 10.f, 1920, 1080);
+    session.button(1, false);
+    session.scroll(120, false);
+    session.key(0x41, false, false);
+    session.unicode("a", 1);
+    session.disconnect();
+    EXPECT_FALSE(static_cast<bool>(session));
+  }
+  #endif
+
+  ScopedEnvVar guard_wl {"SUNSHINE_PRIVATE_WAYLAND_INPUT", "wayland-nonexistent"};
+  ScopedEnvVar guard_x11 {"SUNSHINE_PRIVATE_X11_INPUT", ":99999"};
+  auto active_input = platf::input();
+  ASSERT_NE(active_input.get(), nullptr);
+  auto client_input = platf::allocate_client_input_context(active_input);
+  EXPECT_NE(client_input.get(), nullptr);
+  platf::disconnect_private_input_backends();
+  platf::reconnect_private_input_backend("wayland");
+  platf::reconnect_private_input_backend("x11");
+  platf::reconnect_private_input_backend("");
+  client_input.reset();
+  active_input.reset();
 }
 #endif

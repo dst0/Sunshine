@@ -20,6 +20,24 @@
 
 using namespace std::literals;
 
+namespace sds::clipboard::wl {
+  /**
+   * @brief Compute the next Wayland reconnect backoff duration, doubling from 250ms up to 1000ms.
+   *
+   * @param current Current backoff duration (non-positive resets to the 250ms initial delay).
+   * @return Next backoff duration in milliseconds.
+   */
+  std::chrono::milliseconds next_reconnect_backoff(std::chrono::milliseconds current);
+
+  /**
+   * @brief Stress-test concurrent `post()` and `stop()` calls on `wl_backend_t` for `wake_fd_` races.
+   *
+   * @param iterations Number of start/post/stop cycles to execute.
+   * @return True if every posted task resolved or cancelled and no write hit a closed/reused FD.
+   */
+  bool test_concurrent_post_and_stop(int iterations);
+}  // namespace sds::clipboard::wl
+
 namespace {
   /**
    * @brief Restore an environment variable at scope exit.
@@ -432,6 +450,71 @@ TEST(ClipboardWaylandBackendTest, FailsToStartWithoutWaylandDisplay) {
             0);
   EXPECT_FALSE(backend->read({100, 100}, 10ms));
   EXPECT_EQ(backend->write({.text = "x", .png = std::nullopt}), -1);
+}
+
+TEST(ClipboardWaylandBackendTest, FailsToStartWithUnreachableWaylandDisplay) {
+  const scoped_env_t guard {"WAYLAND_DISPLAY", "sds-nonexistent-wayland-display-test"};
+  auto backend = sds::clipboard::wl::make_backend();
+  ASSERT_TRUE(backend);
+  EXPECT_EQ(backend->name(), "wayland");
+  EXPECT_LT(backend->start([]() {
+  }),
+            0);
+  EXPECT_FALSE(backend->read({100, 100}, 10ms));
+  EXPECT_EQ(backend->write({.text = "x", .png = std::nullopt}), -1);
+}
+
+TEST(ClipboardWaylandBackendTest, StopIsIdempotentAndRejectsSubsequentOperations) {
+  const scoped_env_t guard {"WAYLAND_DISPLAY", "sds-nonexistent-wayland-display-test"};
+  auto backend = sds::clipboard::wl::make_backend();
+  ASSERT_TRUE(backend);
+  backend->stop();
+  EXPECT_LT(backend->start([]() {
+  }),
+            0);
+  backend->stop();
+  backend->stop();
+
+  EXPECT_FALSE(backend->read({100, 100}, 10ms));
+  EXPECT_EQ(backend->write({.text = "x", .png = std::nullopt}), -1);
+  EXPECT_FALSE(backend->file_clipboard_generation().has_value());
+  EXPECT_FALSE(backend->publish_file_clipboard(1, "copy\nfile:///tmp/a.txt", []() {
+    return true;
+  }));
+  backend->retire_file_clipboard(1);
+  EXPECT_FALSE(backend->publish_lazy_offer(1, "offer-1", "files", [](std::string, std::vector<std::string>) {
+  }));
+  backend->complete_lazy_offer("offer-1", "copy\nfile:///tmp/a.txt", "", []() {
+    return true;
+  });
+  backend->fail_lazy_offer("offer-1");
+  backend->stop();
+}
+
+TEST(ClipboardWaylandBackendTest, ConcurrentPostAndStopDoesNotRaceOrWriteClosedWakeFd) {
+  EXPECT_TRUE(sds::clipboard::wl::test_concurrent_post_and_stop(200));
+}
+
+TEST(ClipboardWaylandReconnectTest, BackoffDoublesCapsAndResets) {
+  using sds::clipboard::wl::next_reconnect_backoff;
+
+  auto backoff = next_reconnect_backoff(0ms);
+  EXPECT_EQ(backoff, 250ms);
+
+  backoff = next_reconnect_backoff(backoff);
+  EXPECT_EQ(backoff, 500ms);
+
+  backoff = next_reconnect_backoff(backoff);
+  EXPECT_EQ(backoff, 1000ms);
+
+  backoff = next_reconnect_backoff(backoff);
+  EXPECT_EQ(backoff, 1000ms);
+
+  EXPECT_EQ(next_reconnect_backoff(-50ms), 250ms);
+  EXPECT_EQ(next_reconnect_backoff(50ms), 250ms);
+  EXPECT_EQ(next_reconnect_backoff(300ms), 600ms);
+  EXPECT_EQ(next_reconnect_backoff(600ms), 1000ms);
+  EXPECT_EQ(next_reconnect_backoff(5000ms), 1000ms);
 }
 
 #endif  // SUNSHINE_BUILD_WAYLAND

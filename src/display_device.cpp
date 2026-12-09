@@ -118,6 +118,9 @@ namespace display_device {
       std::chrono::milliseconds config_revert_delay {0};
       std::unique_ptr<RetryScheduler<SettingsManagerInterface>> sm_instance {nullptr};
       std::shared_ptr<watched_settings_persistence_t> persistence_watch {};  ///< Observes whether revert left settings stored.
+      bool has_active_session_resolution_policy {false};
+      std::optional<bool> active_sds_match_resolution {};
+      std::optional<bool> active_sds_revert_resolution {};
 #ifdef SUNSHINE_TESTS
       std::optional<std::chrono::milliseconds> test_retry_interval {};  ///< Override for the revert retry delay.
 #endif
@@ -954,6 +957,12 @@ namespace display_device {
   void configure_display(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
     const auto result {parse_configuration(video_config, session)};
     if (const auto *parsed_config {std::get_if<SingleDisplayConfiguration>(&result)}; parsed_config) {
+      {
+        std::lock_guard lock {DD_DATA.mutex};
+        DD_DATA.has_active_session_resolution_policy = true;
+        DD_DATA.active_sds_match_resolution = session.sds_match_resolution;
+        DD_DATA.active_sds_revert_resolution = session.sds_revert_resolution;
+      }
       configure_display(*parsed_config);
       return;
     }
@@ -1002,11 +1011,17 @@ namespace display_device {
 
   void revert_configuration() {
     std::lock_guard lock {DD_DATA.mutex};
+    DD_DATA.has_active_session_resolution_policy = false;
+    DD_DATA.active_sds_match_resolution.reset();
+    DD_DATA.active_sds_revert_resolution.reset();
     revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay);
   }
 
   bool reset_persistence() {
     std::lock_guard lock {DD_DATA.mutex};
+    DD_DATA.has_active_session_resolution_policy = false;
+    DD_DATA.active_sds_match_resolution.reset();
+    DD_DATA.active_sds_revert_resolution.reset();
     if (!DD_DATA.sm_instance) {
       // Platform is not supported, assume success.
       return true;
@@ -1079,12 +1094,28 @@ namespace display_device {
     return revert;
   }
 
+  std::pair<std::optional<bool>, std::optional<bool>> consume_active_session_resolution_policy(
+    std::optional<bool> fallback_match,
+    std::optional<bool> fallback_revert
+  ) {
+    std::lock_guard lock {DD_DATA.mutex};
+    if (!DD_DATA.has_active_session_resolution_policy) {
+      return {fallback_match, fallback_revert};
+    }
+    DD_DATA.has_active_session_resolution_policy = false;
+    return {
+      std::exchange(DD_DATA.active_sds_match_resolution, std::nullopt),
+      std::exchange(DD_DATA.active_sds_revert_resolution, std::nullopt)
+    };
+  }
+
   std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(
     const config::video_t &video_config,
     const rtsp_stream::launch_session_t &session,
     bool promote_disabled_for_session_match
   ) {
-    const bool match_requested = session.sds_match_resolution.has_value() && *session.sds_match_resolution;
+    const bool has_positive_res = session.width > 0 && session.height > 0;
+    const bool match_requested = session.sds_match_resolution.has_value() && *session.sds_match_resolution && has_positive_res;
     const bool keep_host_resolution = session.sds_match_resolution.has_value() && !*session.sds_match_resolution;
 
     bool promoted_from_disabled = false;
@@ -1132,9 +1163,19 @@ namespace display_device {
       if (promoted_from_disabled || effective_res_opt == resolution_option_e::disabled) {
         effective_res_opt = resolution_option_e::automatic;
       }
-      if (promoted_from_disabled || effective_fps_opt == refresh_rate_option_e::disabled) {
+      if (session.fps > 0 && (promoted_from_disabled || effective_fps_opt == refresh_rate_option_e::disabled)) {
         effective_fps_opt = refresh_rate_option_e::automatic;
       }
+    } else if (session.sds_match_resolution.value_or(false)) {
+      if (!has_positive_res && effective_res_opt == resolution_option_e::automatic) {
+        effective_res_opt = resolution_option_e::disabled;
+      }
+      if (session.fps <= 0 && effective_fps_opt == refresh_rate_option_e::automatic) {
+        effective_fps_opt = refresh_rate_option_e::disabled;
+      }
+    }
+    if (match_requested && session.fps <= 0 && effective_fps_opt == refresh_rate_option_e::automatic) {
+      effective_fps_opt = refresh_rate_option_e::disabled;
     }
 
     if (!parse_resolution_option(video_config, session, config, effective_res_opt, effective_sops)) {
@@ -1223,6 +1264,9 @@ namespace display_device {
     DD_DATA.sm_instance.reset();
     DD_DATA.persistence_watch.reset();
     DD_DATA.test_retry_interval.reset();
+    DD_DATA.has_active_session_resolution_policy = false;
+    DD_DATA.active_sds_match_resolution.reset();
+    DD_DATA.active_sds_revert_resolution.reset();
   }
 #endif
 }  // namespace display_device

@@ -613,3 +613,16 @@ TEST(ConfigAssetsDirTest, FallsBackOnInvalidOrMissingOverride) {
   EXPECT_EQ(config::resolve_assets_dir(missing.c_str()), expected_default);
   EXPECT_EQ(config::resolve_assets_dir(regular_file.string().c_str()), expected_default);
 }
+
+TEST(ConfigAssetsDirTest, ResolvesShaderAndAssetPathsUniformly) {
+  EXPECT_EQ(config::resolve_shaders_dir("shaders/directx", "C:\\\\", true), "C:\\");
+  EXPECT_EQ(config::resolve_shaders_dir("shaders/directx", "C:\\Sunshine\\shaders\\\\", true), "C:\\Sunshine\\shaders");
+  EXPECT_EQ(config::resolve_shaders_dir("shaders/opengl", "/usr/share/sunshine/shaders///", false), "/usr/share/sunshine/shaders");
+
+  const std::string expected_opengl = config::join_assets_path(config::assets_dir(), "shaders/opengl");
+  EXPECT_EQ(config::resolve_shaders_dir("shaders/opengl", nullptr), expected_opengl);
+  EXPECT_EQ(config::resolve_shaders_dir("shaders/opengl", ""), expected_opengl);
+
+  EXPECT_EQ(config::assets_path("box.png"), config::join_assets_path(config::assets_dir(), "box.png"));
+  EXPECT_EQ(config::web_dir(), config::assets_path("web/"));
+}

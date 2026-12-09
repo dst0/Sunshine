@@ -2516,21 +2516,58 @@ namespace platf {
       return {wl_ok, x11_ok};
     };
 
+    auto recover_on_failure = [&](bool already_refreshed) -> bool {
+      if (!already_refreshed) {
+        refresh_state();
+      }
+#ifdef SUNSHINE_BUILD_WAYLAND
+      const bool wl_ok = sources[source::WAYLAND];
+#else
+      const bool wl_ok = false;
+#endif
+#ifdef SUNSHINE_BUILD_X11
+      const bool x11_ok = sources[source::X11];
+#else
+      const bool x11_ok = false;
+#endif
+      if (wl_ok && !x11_ok) {
+        window_system = window_system_e::WAYLAND;
+#ifdef __linux__
+        reconnect_private_input_backend("wayland");
+#endif
+      } else if (x11_ok && !wl_ok) {
+        window_system = window_system_e::X11;
+#ifdef __linux__
+        reconnect_private_input_backend("x11");
+#endif
+      }
+      return false;
+    };
+
     const auto [wl_before, x11_before] = refresh_state();
     if (backend == "wayland" && wl_before && !x11_before) {
       window_system = window_system_e::WAYLAND;
+#ifdef __linux__
+      reconnect_private_input_backend(backend);
+#endif
       return true;
     }
     if (backend == "x11" && x11_before && !wl_before) {
       window_system = window_system_e::X11;
+#ifdef __linux__
+      reconnect_private_input_backend(backend);
+#endif
       return true;
     }
 
     BOOST_LOG(info) << "Switching exclusive display backend to '" << backend << "' via " << cmd;
+#ifdef __linux__
+    disconnect_private_input_backends();
+#endif
     const pid_t pid = ::fork();
     if (pid < 0) {
       BOOST_LOG(error) << "Failed to fork display switch command [" << cmd << "]: " << std::strerror(errno);
-      return false;
+      return recover_on_failure(false);
     }
     if (pid == 0) {
       char *const argv[] = {
@@ -2570,12 +2607,10 @@ namespace platf {
       BOOST_LOG(error) << "Display switch command [" << cmd << ' ' << backend << "] timed out after 25s; sending SIGKILL";
       ::kill(pid, SIGKILL);
       while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-      refresh_state();
-      return false;
+      return recover_on_failure(false);
     }
     if (!exited) {
-      refresh_state();
-      return false;
+      return recover_on_failure(false);
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
       if (WIFEXITED(status)) {
@@ -2585,8 +2620,7 @@ namespace platf {
         BOOST_LOG(error) << "Display switch command [" << cmd << ' ' << backend
                          << "] terminated by signal " << WTERMSIG(status);
       }
-      refresh_state();
-      return false;
+      return recover_on_failure(false);
     }
 
     if (backend == "x11") {
@@ -2611,18 +2645,24 @@ namespace platf {
     if (backend == "wayland") {
       if (wl_after) {
         window_system = window_system_e::WAYLAND;
+#ifdef __linux__
+        reconnect_private_input_backend(backend);
+#endif
         return true;
       }
       BOOST_LOG(warning) << "Display switch to 'wayland' completed but Wayland display is not reachable";
-      return false;
+      return recover_on_failure(true);
     }
 
     if (x11_after) {
       window_system = window_system_e::X11;
+#ifdef __linux__
+      reconnect_private_input_backend(backend);
+#endif
       return true;
     }
     BOOST_LOG(warning) << "Display switch to 'x11' completed but X11 display is not reachable";
-    return false;
+    return recover_on_failure(true);
   }
 
   bool ensure_active_display_backend() {

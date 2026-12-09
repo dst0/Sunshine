@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -37,10 +38,28 @@
 using namespace std::literals;
 
 namespace sds::clipboard::wl {
+  /**
+   * @brief Compute the next Wayland reconnect backoff duration, doubling from 250ms up to 1000ms.
+   *
+   * @param current Current backoff duration (non-positive resets to the 250ms initial delay).
+   * @return Next backoff duration in milliseconds.
+   */
+  std::chrono::milliseconds next_reconnect_backoff(std::chrono::milliseconds current);
+
+  /**
+   * @brief Stress-test concurrent `post()` and `stop()` calls on `wl_backend_t` for `wake_fd_` races.
+   *
+   * @param iterations Number of start/post/stop cycles to execute.
+   * @return True if every posted task resolved or cancelled and no write hit a closed/reused FD.
+   */
+  bool test_concurrent_post_and_stop(int iterations);
+
   namespace {
     using steady = std::chrono::steady_clock;
     constexpr auto write_wait = 3s;
     constexpr auto lazy_pull_wait = 120s;
+    constexpr auto initial_reconnect_backoff = 250ms;
+    constexpr auto max_reconnect_backoff = 1000ms;
     constexpr int max_outgoing_transfers = 8;
 
     constexpr std::string_view mime_text_utf8 = "text/plain;charset=utf-8";
@@ -79,15 +98,21 @@ namespace sds::clipboard::wl {
         if (!wl_disp || *wl_disp == '\0') {
           return -1;
         }
-        wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (wake_fd_ < 0) {
-          return -1;
+        {
+          std::lock_guard lock(queue_mutex_);
+          wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+          if (wake_fd_ < 0) {
+            return -1;
+          }
         }
         notifier_.start(std::move(on_change));
 
         std::promise<bool> ready;
         auto fut = ready.get_future();
-        running_.store(true, std::memory_order_release);
+        {
+          std::lock_guard lock(queue_mutex_);
+          running_.store(true, std::memory_order_release);
+        }
         thread_ = std::thread([this, disp = std::string {wl_disp}, &ready]() {
           run_loop(disp, ready);
         });
@@ -99,23 +124,22 @@ namespace sds::clipboard::wl {
       }
 
       void stop() override {
-        if (running_.exchange(false, std::memory_order_acq_rel)) {
-          wake();
+        {
+          std::lock_guard lock(queue_mutex_);
+          if (running_.exchange(false, std::memory_order_acq_rel)) {
+            wake();
+          }
         }
         if (thread_.joinable()) {
           thread_.join();
         }
-        if (wake_fd_ >= 0) {
-          ::close(wake_fd_);
-          wake_fd_ = -1;
-        }
         notifier_.stop();
-        std::lock_guard lock(queue_mutex_);
-        while (!tasks_.empty()) {
-          auto t = std::move(tasks_.front());
-          tasks_.pop_front();
-          if (t.cancel) {
-            t.cancel();
+        cancel_pending_tasks(true);
+        {
+          std::lock_guard lock(queue_mutex_);
+          if (wake_fd_ >= 0) {
+            ::close(wake_fd_);
+            wake_fd_ = -1;
           }
         }
       }
@@ -498,6 +522,8 @@ namespace sds::clipboard::wl {
       }
 
     private:
+      friend bool ::sds::clipboard::wl::test_concurrent_post_and_stop(int iterations);
+
       bool post(task_t task) {
         {
           std::lock_guard lock(queue_mutex_);
@@ -508,8 +534,8 @@ namespace sds::clipboard::wl {
             return false;
           }
           tasks_.push_back(std::move(task));
+          wake();
         }
-        wake();
         return true;
       }
 
@@ -526,11 +552,31 @@ namespace sds::clipboard::wl {
         }
       }
 
-      void run_loop(const std::string &disp_name, std::promise<bool> &ready) {
+      void cancel_pending_tasks(bool stop_accepting = false) {
+        std::deque<task_t> remaining;
+        {
+          std::lock_guard lock(queue_mutex_);
+          if (stop_accepting) {
+            running_.store(false, std::memory_order_release);
+          }
+          remaining.swap(tasks_);
+        }
+        while (!remaining.empty()) {
+          auto t = std::move(remaining.front());
+          remaining.pop_front();
+          if (t.cancel) {
+            t.cancel();
+          }
+        }
+      }
+
+      bool connect_wl(const std::string &disp_name) {
+        cleanup_wl();
+        session_lost_ = false;
+
         display_ = wl_display_connect(disp_name.c_str());
         if (!display_) {
-          ready.set_value(false);
-          return;
+          return false;
         }
 
         static const wl_registry_listener reg_listener = {
@@ -552,23 +598,18 @@ namespace sds::clipboard::wl {
         registry_ = wl_display_get_registry(display_);
         if (!registry_) {
           cleanup_wl();
-          ready.set_value(false);
-          return;
+          return false;
         }
         wl_registry_add_listener(registry_, &reg_listener, this);
-        wl_display_roundtrip(display_);
-
-        if (!seat_ || !mgr_) {
+        if (wl_display_roundtrip(display_) < 0 || !seat_ || !mgr_) {
           cleanup_wl();
-          ready.set_value(false);
-          return;
+          return false;
         }
 
         device_ = zwlr_data_control_manager_v1_get_data_device(mgr_, seat_);
         if (!device_) {
           cleanup_wl();
-          ready.set_value(false);
-          return;
+          return false;
         }
 
         static const zwlr_data_control_device_v1_listener dev_listener = {
@@ -579,7 +620,7 @@ namespace sds::clipboard::wl {
             static_cast<wl_backend_t *>(data)->on_selection(offer);
           },
           .finished = [](void *data, zwlr_data_control_device_v1 *) {
-            static_cast<wl_backend_t *>(data)->running_.store(false, std::memory_order_release);
+            static_cast<wl_backend_t *>(data)->session_lost_ = true;
           },
           .primary_selection = [](void *data, zwlr_data_control_device_v1 *, zwlr_data_control_offer_v1 *offer) {
             static_cast<wl_backend_t *>(data)->discard_offer(offer);
@@ -587,39 +628,86 @@ namespace sds::clipboard::wl {
         };
 
         zwlr_data_control_device_v1_add_listener(device_, &dev_listener, this);
-        wl_display_roundtrip(display_);
-        ready.set_value(true);
+        if (wl_display_roundtrip(display_) < 0 || session_lost_) {
+          cleanup_wl();
+          return false;
+        }
+        return true;
+      }
 
+      bool wait_for_reconnect_backoff(std::chrono::milliseconds backoff) {
+        const auto retry_at = steady::now() + backoff;
         while (running_.load(std::memory_order_acquire)) {
+          const auto now = steady::now();
+          if (now >= retry_at) {
+            return true;
+          }
+          const auto remaining_ms = static_cast<int>(
+            std::min<std::chrono::milliseconds::rep>(
+              std::chrono::ceil<std::chrono::milliseconds>(retry_at - now).count(),
+              backoff.count()
+            )
+          );
+          pollfd wake_pfd {wake_fd_, POLLIN, 0};
+          const int rc = ::poll(&wake_pfd, 1, remaining_ms);
+          if (rc < 0) {
+            if (errno == EINTR) {
+              continue;
+            }
+            return running_.load(std::memory_order_acquire);
+          }
+          if (wake_pfd.revents & POLLIN) {
+            drain_wake();
+            cancel_pending_tasks();
+            if (!running_.load(std::memory_order_acquire)) {
+              return false;
+            }
+          }
+        }
+        return false;
+      }
+
+      bool run_session_loop() {
+        session_lost_ = false;
+        while (running_.load(std::memory_order_acquire) && !session_lost_) {
           run_pending_tasks();
           reap_expired_lazy_sends();
           if (!running_.load(std::memory_order_acquire)) {
-            break;
+            return false;
+          }
+          if (session_lost_) {
+            return true;
           }
 
           bool prepared = false;
-          while (running_.load(std::memory_order_acquire)) {
+          while (running_.load(std::memory_order_acquire) && !session_lost_) {
             if (wl_display_prepare_read(display_) == 0) {
               prepared = true;
               break;
             }
             if (wl_display_dispatch_pending(display_) < 0) {
-              running_.store(false, std::memory_order_release);
-              break;
+              session_lost_ = true;
+              return true;
             }
           }
           if (!prepared) {
-            break;
+            return session_lost_ && running_.load(std::memory_order_acquire);
           }
           if (!running_.load(std::memory_order_acquire)) {
             wl_display_cancel_read(display_);
-            break;
+            return false;
           }
+          if (session_lost_) {
+            wl_display_cancel_read(display_);
+            return true;
+          }
+
           bool want_pollout = false;
           if (wl_display_flush(display_) < 0) {
             if (errno != EAGAIN) {
               wl_display_cancel_read(display_);
-              break;
+              session_lost_ = true;
+              return true;
             }
             want_pollout = true;
           }
@@ -634,39 +722,72 @@ namespace sds::clipboard::wl {
             if (errno == EINTR) {
               continue;
             }
-            break;
+            session_lost_ = true;
+            return true;
           }
           if (pfds[0].revents & POLLIN) {
             if (wl_display_read_events(display_) < 0) {
-              break;
+              session_lost_ = true;
+              return true;
             }
             if (wl_display_dispatch_pending(display_) < 0) {
-              break;
+              session_lost_ = true;
+              return true;
+            }
+            if (session_lost_) {
+              return true;
             }
           } else {
             wl_display_cancel_read(display_);
           }
-          if (pfds[0].revents & (POLLERR | POLLHUP)) {
-            break;
-          }
           if (pfds[1].revents & POLLIN) {
             drain_wake();
           }
-        }
-
-        std::deque<task_t> remaining;
-        {
-          std::lock_guard lock(queue_mutex_);
-          running_.store(false, std::memory_order_release);
-          remaining.swap(tasks_);
-        }
-        while (!remaining.empty()) {
-          auto t = std::move(remaining.front());
-          remaining.pop_front();
-          if (t.cancel) {
-            t.cancel();
+          if (pfds[0].revents & (POLLERR | POLLHUP)) {
+            session_lost_ = true;
+            return true;
           }
         }
+        return session_lost_ && running_.load(std::memory_order_acquire);
+      }
+
+      void run_loop(const std::string &disp_name, std::promise<bool> &ready) {
+        if (!connect_wl(disp_name)) {
+          cancel_pending_tasks(true);
+          reject_pending_lazy_sends();
+          cleanup_wl();
+          ready.set_value(false);
+          return;
+        }
+        ready.set_value(true);
+
+        auto backoff = initial_reconnect_backoff;
+        while (running_.load(std::memory_order_acquire)) {
+          const bool session_lost = run_session_loop();
+          if (!session_lost || !running_.load(std::memory_order_acquire)) {
+            break;
+          }
+
+          BOOST_LOG(warning) << "[clipboard/wayland] Wayland connection lost; reconnecting"sv;
+          cancel_pending_tasks();
+          reject_pending_lazy_sends();
+          cleanup_wl();
+
+          while (running_.load(std::memory_order_acquire)) {
+            if (!wait_for_reconnect_backoff(backoff)) {
+              break;
+            }
+            if (connect_wl(disp_name)) {
+              BOOST_LOG(info) << "[clipboard/wayland] Reconnected to Wayland display "sv << disp_name;
+              backoff = initial_reconnect_backoff;
+              break;
+            }
+            cancel_pending_tasks();
+            backoff = next_reconnect_backoff(backoff);
+          }
+        }
+
+        cancel_pending_tasks(true);
         reject_pending_lazy_sends();
         cleanup_wl();
       }
@@ -1089,6 +1210,7 @@ namespace sds::clipboard::wl {
       zwlr_data_control_manager_v1 *mgr_ = nullptr;
       zwlr_data_control_device_v1 *device_ = nullptr;
       zwlr_data_control_source_v1 *source_ = nullptr;
+      bool session_lost_ = false;
 
       std::map<zwlr_data_control_offer_v1 *, std::unique_ptr<offer_state_t>> pending_offers_;
       std::unique_ptr<offer_state_t> current_offer_;
@@ -1261,6 +1383,107 @@ namespace sds::clipboard::wl {
       }
     }
     return false;
+  }
+
+  std::chrono::milliseconds next_reconnect_backoff(std::chrono::milliseconds current) {
+    if (current <= std::chrono::milliseconds {0}) {
+      return initial_reconnect_backoff;
+    }
+    if (current >= max_reconnect_backoff) {
+      return max_reconnect_backoff;
+    }
+    return std::clamp(current * 2, initial_reconnect_backoff, max_reconnect_backoff);
+  }
+
+  bool test_concurrent_post_and_stop(int iterations) {
+    for (int iter = 0; iter < iterations; ++iter) {
+      wl_backend_t backend;
+      {
+        std::lock_guard lock(backend.queue_mutex_);
+        backend.wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (backend.wake_fd_ < 0) {
+          return false;
+        }
+        backend.running_.store(true, std::memory_order_release);
+      }
+
+      backend.thread_ = std::thread([&backend]() {
+        while (backend.running_.load(std::memory_order_acquire)) {
+          backend.run_pending_tasks();
+          pollfd wake_pfd {backend.wake_fd_, POLLIN, 0};
+          if (::poll(&wake_pfd, 1, 50) > 0 && (wake_pfd.revents & POLLIN)) {
+            backend.drain_wake();
+          }
+        }
+      });
+
+      std::atomic<bool> go {false};
+      std::atomic<int> attempted {0};
+      std::atomic<int> resolved {0};
+      auto post_worker = [&]() {
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        for (int i = 0; i < 256; ++i) {
+          attempted.fetch_add(1, std::memory_order_relaxed);
+          backend.post({
+            [&resolved]() {
+              resolved.fetch_add(1, std::memory_order_relaxed);
+            },
+            [&resolved]() {
+              resolved.fetch_add(1, std::memory_order_relaxed);
+            },
+          });
+        }
+      };
+
+      std::thread poster_a(post_worker);
+      std::thread poster_b(post_worker);
+      go.store(true, std::memory_order_release);
+      while (attempted.load(std::memory_order_relaxed) == 0) {
+        std::this_thread::yield();
+      }
+      backend.stop();
+
+      const int canary_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      poster_a.join();
+      poster_b.join();
+
+      std::uint64_t stray = 0;
+      const ssize_t n = canary_fd >= 0 ? ::read(canary_fd, &stray, sizeof(stray)) : -1;
+      const int read_err = errno;
+      if (canary_fd >= 0) {
+        ::close(canary_fd);
+      }
+      if (canary_fd < 0 || n >= 0 || read_err != EAGAIN) {
+        return false;
+      }
+
+      backend.stop();
+      if (resolved.load(std::memory_order_relaxed) != attempted.load(std::memory_order_relaxed)) {
+        return false;
+      }
+      {
+        std::lock_guard lock(backend.queue_mutex_);
+        if (backend.wake_fd_ != -1 || backend.running_.load(std::memory_order_acquire)) {
+          return false;
+        }
+      }
+      if (backend.post({
+            [&resolved]() {
+              resolved.fetch_add(1, std::memory_order_relaxed);
+            },
+            [&resolved]() {
+              resolved.fetch_add(1, std::memory_order_relaxed);
+            },
+          })) {
+        return false;
+      }
+      if (resolved.load(std::memory_order_relaxed) != attempted.load(std::memory_order_relaxed) + 1) {
+        return false;
+      }
+    }
+    return true;
   }
 
   std::unique_ptr<backend_t> make_backend() {

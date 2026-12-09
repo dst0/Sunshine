@@ -1837,8 +1837,19 @@ namespace config {
     return dir;
   }
 
+  std::string assets_path(std::string_view relative) {
+    return join_assets_path(assets_dir(), relative);
+  }
+
+  std::string resolve_shaders_dir(std::string_view subdir, const char *override_dir, bool windows_paths) {
+    if (override_dir != nullptr && *override_dir != '\0') {
+      return trim_assets_dir_separators(override_dir, windows_paths);
+    }
+    return join_assets_path(assets_dir(), subdir, windows_paths);
+  }
+
   std::string web_dir() {
-    return join_assets_path(assets_dir(), "web/");
+    return assets_path("web/");
   }
 
   std::optional<std::uint64_t> parse_byte_size(std::string_view text) {

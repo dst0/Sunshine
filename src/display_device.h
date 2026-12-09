@@ -178,6 +178,18 @@ namespace display_device {
   );
 
   /**
+   * @brief Consume and return the `sdsMatchRes`/`sdsRevertRes` policy stored when the display was configured for the active session group.
+   *
+   * @param fallback_match Fallback `sds_match_resolution` when no stored policy is present.
+   * @param fallback_revert Fallback `sds_revert_resolution` when no stored policy is present.
+   * @return `{sds_match_resolution, sds_revert_resolution}` to evaluate on last-session disconnect.
+   */
+  [[nodiscard]] std::pair<std::optional<bool>, std::optional<bool>> consume_active_session_resolution_policy(
+    std::optional<bool> fallback_match,
+    std::optional<bool> fallback_revert
+  );
+
+  /**
    * @brief A tag structure indicating that configuration parsing has failed.
    */
   struct failed_to_parse_tag_t {};

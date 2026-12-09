@@ -1903,6 +1903,18 @@ namespace nvhttp {
       return parsed;
     }
 
+    void normalize_compressed_stream_dimensions(rtsp_stream::launch_session_t &launch_session) {
+      if (launch_session.lossless_mode) {
+        return;
+      }
+      if (launch_session.width > 0 && (launch_session.width % 2) != 0) {
+        launch_session.width = std::max(2, launch_session.width & ~1);
+      }
+      if (launch_session.height > 0 && (launch_session.height % 2) != 0) {
+        launch_session.height = std::max(2, launch_session.height & ~1);
+      }
+    }
+
     bool apply_session_overrides(
       const parsed_session_overrides_t &overrides,
       [[maybe_unused]] const rtsp_stream::launch_session_t &launch_session
@@ -1917,7 +1929,7 @@ namespace nvhttp {
 #if defined(SUNSHINE_BUILD_WAYLAND) || defined(SUNSHINE_BUILD_X11)
       if (overrides.match_resolution.value_or(false) && launch_session.width > 0 && launch_session.height > 0 && launch_session.fps > 0) {
         const auto active_backend = platf::active_display_backend();
-        const bool revert_mode = overrides.revert_resolution.value_or(false);
+        const bool revert_mode = overrides.revert_resolution.value_or(true);
         bool matched = true;
   #ifdef SUNSHINE_BUILD_WAYLAND
         if (active_backend == "wayland") {
@@ -2365,6 +2377,8 @@ namespace nvhttp {
       return;
     }
 
+    normalize_compressed_stream_dimensions(*launch_session);
+
     bool packed_activated = false;
     auto packed_guard = util::fail_guard([&packed_activated]() {
       if (packed_activated) {
@@ -2582,6 +2596,8 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_message", chroma_error);
       return;
     }
+
+    normalize_compressed_stream_dimensions(*launch_session);
 
     bool packed_activated = false;
     auto packed_guard = util::fail_guard([&packed_activated]() {

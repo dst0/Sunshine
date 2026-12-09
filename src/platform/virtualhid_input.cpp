@@ -1159,6 +1159,10 @@ namespace platf {
   };
 
   namespace {
+  #ifdef __linux__
+    std::mutex g_private_input_mutex;  ///< Protects g_active_private_input; lock order: g_private_input_mutex -> session_t::mutex.
+    input_raw_t *g_active_private_input = nullptr;  ///< Active input context for display-switch reconnect hooks.
+  #endif
 
     /**
      * @brief Per-client libvirtualhid devices.
@@ -1185,6 +1189,10 @@ namespace platf {
   input_t input() {
     auto input = input_t {new input_raw_t {}};
   #ifdef __linux__
+    {
+      const std::lock_guard lock {g_private_input_mutex};
+      g_active_private_input = input.get();
+    }
     if (input->private_input) {
       bool any_private = false;
     #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
@@ -1213,12 +1221,74 @@ namespace platf {
   }
 
   std::unique_ptr<client_input_t> allocate_client_input_context(input_t &input) {
+  #ifdef __linux__
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->ensure_connected();
+      }
+    #endif
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+      if (backend != "wayland" && input->x11) {
+        input->x11->ensure_connected();
+      }
+    #endif
+    }
+  #endif
     return std::make_unique<client_input_raw_t>(input);
   }
 
   void freeInput(input_raw_t *input) {
+  #ifdef __linux__
+    {
+      const std::lock_guard lock {g_private_input_mutex};
+      if (g_active_private_input == input) {
+        g_active_private_input = nullptr;
+      }
+    }
+  #endif
     std::default_delete<input_raw_t> {}(input);
   }
+
+  #ifdef __linux__
+  void disconnect_private_input_backends() {
+    const std::lock_guard lock {g_private_input_mutex};
+    if (!g_active_private_input) {
+      return;
+    }
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+    if (g_active_private_input->x11) {
+      g_active_private_input->x11->disconnect();
+    }
+    #endif
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+    if (g_active_private_input->wayland) {
+      g_active_private_input->wayland->disconnect();
+    }
+    #endif
+  }
+
+  void reconnect_private_input_backend(std::string_view target_backend) {
+    const std::lock_guard lock {g_private_input_mutex};
+    if (!g_active_private_input) {
+      return;
+    }
+    if (target_backend == "wayland") {
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+      if (g_active_private_input->wayland) {
+        g_active_private_input->wayland->ensure_connected();
+      }
+    #endif
+    } else if (target_backend == "x11") {
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+      if (g_active_private_input->x11) {
+        g_active_private_input->x11->ensure_connected();
+      }
+    #endif
+    }
+  }
+  #endif
 
   virtualhid::input_context_t &virtualhid::get_input_context(input_t &input) {
     return input->virtualhid;
@@ -1231,20 +1301,20 @@ namespace platf {
 
   void move_mouse(input_t &input, int deltaX, int deltaY) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->move(deltaX, deltaY);
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->move(deltaX, deltaY);
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->move(deltaX, deltaY);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->move(deltaX, deltaY);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1253,20 +1323,20 @@ namespace platf {
 
   void move_mouse(input_t &input, const touch_port_t &touch_port, int deltaX, int deltaY) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->move(deltaX, deltaY);
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->move(deltaX, deltaY);
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->move(deltaX, deltaY);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->move(deltaX, deltaY);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1275,25 +1345,25 @@ namespace platf {
 
   void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->absolute(
-        x - touch_port.env_offset_x,
-        y - touch_port.env_offset_y,
-        touch_port.logical_width > 0 ? touch_port.logical_width : touch_port.width,
-        touch_port.logical_height > 0 ? touch_port.logical_height : touch_port.height
-      );
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->absolute(
+          x - touch_port.env_offset_x,
+          y - touch_port.env_offset_y,
+          touch_port.logical_width > 0 ? touch_port.logical_width : touch_port.width,
+          touch_port.logical_height > 0 ? touch_port.logical_height : touch_port.height
+        );
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->absolute(x - touch_port.env_offset_x, y - touch_port.env_offset_y);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->absolute(x - touch_port.env_offset_x, y - touch_port.env_offset_y);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1302,20 +1372,20 @@ namespace platf {
 
   void button_mouse(input_t &input, int button, bool release) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->button(button, release);
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->button(button, release);
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->button(button, release);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->button(button, release);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1324,20 +1394,20 @@ namespace platf {
 
   void scroll(input_t &input, int high_res_distance) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->scroll(high_res_distance, false);
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->scroll(high_res_distance, false);
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->scroll(high_res_distance, false);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->scroll(high_res_distance, false);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1346,20 +1416,20 @@ namespace platf {
 
   void hscroll(input_t &input, int high_res_distance) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->scroll(high_res_distance, true);
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->scroll(high_res_distance, true);
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->scroll(high_res_distance, true);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->scroll(high_res_distance, true);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1368,20 +1438,20 @@ namespace platf {
 
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, bool extended) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
+    if (input->private_input) {
+      const auto backend = platf::active_display_backend();
   #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->key(modcode, release, extended);
-      return;
-    }
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->key(modcode, release, extended);
+        return;
+      }
   #endif
   #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
-    if (backend != "wayland" && input->x11) {
-      input->x11->key(modcode, release, extended);
-      return;
-    }
+      if (backend != "wayland" && input->x11) {
+        input->x11->key(modcode, release, extended);
+        return;
+      }
   #endif
-    if (input->private_input) {
       return;
     }
 #endif
@@ -1390,14 +1460,14 @@ namespace platf {
 
   void unicode(input_t &input, const char *utf8, int size) {
 #ifdef __linux__
-    const auto backend = platf::active_display_backend();
-  #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
-    if (backend == "wayland" && input->wayland) {
-      input->wayland->unicode(utf8, size);
-      return;
-    }
-  #endif
     if (input->private_input) {
+      const auto backend = platf::active_display_backend();
+  #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+      if (backend == "wayland" && input->wayland) {
+        input->wayland->unicode(utf8, size);
+        return;
+      }
+  #endif
       return;
     }
 #endif

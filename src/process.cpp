@@ -823,20 +823,8 @@ namespace proc {
     return header == PNG_SIGNATURE;
   }
 
-  namespace {
-    /**
-     * @brief Join a relative asset filename onto `config::assets_dir()` without duplicate separators.
-     *
-     * @param relative Asset filename relative to `config::assets_dir()`.
-     * @return Full asset file path.
-     */
-    std::string asset_file_path(std::string_view relative) {
-      return config::join_assets_path(config::assets_dir(), relative);
-    }
-  }  // namespace
-
   const std::string &default_app_image_path() {
-    static const std::string path = asset_file_path("box.png");
+    static const std::string path = config::assets_path("box.png");
     return path;
   }
 
@@ -869,7 +857,7 @@ namespace proc {
 
     if (app_image_path == "./assets/steam.png") {
       // handle old default steam image definition
-      return asset_file_path("steam.png");
+      return config::assets_path("steam.png");
     }
 
     // check if specified image exists

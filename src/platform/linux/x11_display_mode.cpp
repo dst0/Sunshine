@@ -219,11 +219,11 @@ namespace platf::x11_mode {
       int orig_screen_h = 0;
       int orig_screen_mm_w = 0;
       int orig_screen_mm_h = 0;
-      RRMode created_custom_mode = None;
+      std::vector<std::pair<RROutput, RRMode>> created_custom_modes;
     };
 
     std::mutex mode_mutex;
-    std::optional<saved_mode_state_t> saved_mode_state;
+    std::vector<saved_mode_state_t> saved_mode_states;
 
     std::mutex x_error_mutex;
     std::map<Display *, int> x_error_counts;  ///< Owned X11 displays mapped to their captured non-fatal X protocol error counts.
@@ -563,9 +563,14 @@ namespace platf::x11_mode {
       int new_mm_w,
       int new_mm_h
     ) {
-      const bool growing = (new_screen_w > cur_screen_w || new_screen_h > cur_screen_h);
+      const int max_w = std::max(cur_screen_w, new_screen_w);
+      const int max_h = std::max(cur_screen_h, new_screen_h);
+      const bool growing = (max_w > cur_screen_w || max_h > cur_screen_h);
+      const bool shrinking = (new_screen_w < max_w || new_screen_h < max_h);
       if (growing) {
-        xrr.SetScreenSize(dpy, root, new_screen_w, new_screen_h, new_mm_w, new_mm_h);
+        const int grow_mm_w = std::max(cur_mm_w, new_mm_w);
+        const int grow_mm_h = std::max(cur_mm_h, new_mm_h);
+        xrr.SetScreenSize(dpy, root, max_w, max_h, grow_mm_w, grow_mm_h);
       }
       Status status = xrr.SetCrtcConfig(
         dpy,
@@ -585,7 +590,7 @@ namespace platf::x11_mode {
         }
         return status;
       }
-      if (!growing && (new_screen_w != cur_screen_w || new_screen_h != cur_screen_h)) {
+      if (shrinking) {
         xrr.SetScreenSize(dpy, root, new_screen_w, new_screen_h, new_mm_w, new_mm_h);
       }
       return RRSetConfigSuccess;
@@ -657,7 +662,7 @@ namespace platf::x11_mode {
     if (!display_raw || *display_raw == '\0') {
       if (!revert) {
         std::lock_guard lock(mode_mutex);
-        saved_mode_state.reset();
+        saved_mode_states.clear();
       }
       return true;  // Non-X11 session (e.g. Wayland/KMS); nothing for X11 XRandR to do.
     }
@@ -666,9 +671,6 @@ namespace platf::x11_mode {
     const std::string capture_pci = preferred_output.empty() ? resolve_session_capture_pci_slot() : std::string {};
 
     std::lock_guard lock(mode_mutex);
-    if (!revert) {
-      saved_mode_state.reset();
-    }
 
     xrr_api_t xrr;
     if (!xrr.load()) {
@@ -741,6 +743,12 @@ namespace platf::x11_mode {
       static_cast<int>(cur_mode->height) == height &&
       std::abs(mode_refresh_hz(*cur_mode) - static_cast<double>(fps)) <= 0.5;
 
+    if (!revert) {
+      std::erase_if(saved_mode_states, [&](const saved_mode_state_t &s) {
+        return s.display_name == display_env && s.crtc == crtc_id;
+      });
+    }
+
     if (already_matches) {
       cleanup();
       return true;
@@ -755,7 +763,10 @@ namespace platf::x11_mode {
 
     int new_screen_w = 0;
     int new_screen_h = 0;
-    compute_screen_bounds(dpy, xrr, res, crtc_id, crtc_info->x, crtc_info->y, width, height, new_screen_w, new_screen_h);
+    const bool rotated_90 = (crtc_info->rotation & (RR_Rotate_90 | RR_Rotate_270)) != 0;
+    const int eff_w = rotated_90 ? height : width;
+    const int eff_h = rotated_90 ? width : height;
+    compute_screen_bounds(dpy, xrr, res, crtc_id, crtc_info->x, crtc_info->y, eff_w, eff_h, new_screen_w, new_screen_h);
     if (new_screen_w < min_w || new_screen_w > max_w || new_screen_h < min_h || new_screen_h > max_h) {
       BOOST_LOG(warning) << "Requested X11 resolution " << new_screen_w << 'x' << new_screen_h
                          << " exceeds screen size range [" << min_w << 'x' << min_h << " .. " << max_w << 'x' << max_h << ']';
@@ -829,7 +840,9 @@ namespace platf::x11_mode {
     candidate_save.orig_screen_h = cur_screen_h;
     candidate_save.orig_screen_mm_w = cur_mm_w;
     candidate_save.orig_screen_mm_h = cur_mm_h;
-    candidate_save.created_custom_mode = created_mode;
+    if (created_mode != None) {
+      candidate_save.created_custom_modes.emplace_back(out_id, created_mode);
+    }
 
     // Refresh screen resources so newly created mode ID is visible to SetCrtcConfig.
     XRRScreenResources *live_res = xrr.GetScreenResources(dpy, root);
@@ -874,11 +887,22 @@ namespace platf::x11_mode {
     }
 
     if (revert) {
-      if (!saved_mode_state) {
-        saved_mode_state = std::move(candidate_save);
+      const auto existing = std::find_if(
+        saved_mode_states.begin(),
+        saved_mode_states.end(),
+        [&](const saved_mode_state_t &s) {
+          return s.display_name == display_env && s.crtc == crtc_id;
+        }
+      );
+      if (existing == saved_mode_states.end()) {
+        saved_mode_states.push_back(std::move(candidate_save));
       } else if (created_mode != None) {
-        saved_mode_state->created_custom_mode = created_mode;
+        existing->created_custom_modes.emplace_back(out_id, created_mode);
       }
+    } else {
+      std::erase_if(saved_mode_states, [&](const saved_mode_state_t &s) {
+        return s.display_name == display_env && s.crtc == crtc_id;
+      });
     }
 
     const std::string switched_name = (out_info && out_info->name && out_info->nameLen > 0) ?
@@ -946,70 +970,75 @@ namespace platf::x11_mode {
 
   void revert_if_saved() {
     std::lock_guard lock(mode_mutex);
-    if (!saved_mode_state) {
+    if (saved_mode_states.empty()) {
       return;
     }
-    const auto state = std::move(*saved_mode_state);
-    saved_mode_state.reset();
+    auto states = std::move(saved_mode_states);
+    saved_mode_states.clear();
 
     xrr_api_t xrr;
     if (!xrr.load()) {
       return;
     }
 
-    display_guard_t dpy_guard {XOpenDisplay(state.display_name.c_str())};
-    if (!dpy_guard.dpy) {
-      return;
-    }
-    Display *dpy = dpy_guard.dpy;
-    if (!xrr.supports_randr(dpy, 1, 3)) {
-      return;
-    }
-    const int screen = DefaultScreen(dpy);
-    const Window root = RootWindow(dpy, screen);
+    for (auto it = states.rbegin(); it != states.rend(); ++it) {
+      const auto &state = *it;
+      display_guard_t dpy_guard {XOpenDisplay(state.display_name.c_str())};
+      if (!dpy_guard.dpy) {
+        continue;
+      }
+      Display *dpy = dpy_guard.dpy;
+      if (!xrr.supports_randr(dpy, 1, 3)) {
+        continue;
+      }
+      const int screen = DefaultScreen(dpy);
+      const Window root = RootWindow(dpy, screen);
 
-    server_grab_guard_t grab(dpy);
-    XRRScreenResources *res = xrr.GetScreenResources(dpy, root);
-    if (!res) {
-      return;
+      server_grab_guard_t grab(dpy);
+      XRRScreenResources *res = xrr.GetScreenResources(dpy, root);
+      if (!res) {
+        continue;
+      }
+
+      std::vector<RROutput> outputs = state.orig_outputs;
+      const Status status = apply_crtc_and_screen(
+        dpy,
+        root,
+        xrr,
+        res,
+        state.crtc,
+        state.orig_x,
+        state.orig_y,
+        state.orig_mode,
+        state.orig_rotation,
+        outputs.empty() ? nullptr : outputs.data(),
+        static_cast<int>(outputs.size()),
+        DisplayWidth(dpy, screen),
+        DisplayHeight(dpy, screen),
+        DisplayWidthMM(dpy, screen),
+        DisplayHeightMM(dpy, screen),
+        state.orig_screen_w,
+        state.orig_screen_h,
+        state.orig_screen_mm_w,
+        state.orig_screen_mm_h
+      );
+
+      for (const auto &[custom_out, custom_mode] : state.created_custom_modes) {
+        if (custom_mode != None) {
+          xrr.DeleteOutputMode(dpy, custom_out, custom_mode);
+          xrr.DestroyMode(dpy, custom_mode);
+        }
+      }
+
+      xrr.FreeScreenResources(res);
+      BOOST_LOG(info) << "Reverted X11 host resolution to " << state.orig_screen_w << 'x' << state.orig_screen_h
+                      << " (status=" << status << ')';
     }
-
-    std::vector<RROutput> outputs = state.orig_outputs;
-    const Status status = apply_crtc_and_screen(
-      dpy,
-      root,
-      xrr,
-      res,
-      state.crtc,
-      state.orig_x,
-      state.orig_y,
-      state.orig_mode,
-      state.orig_rotation,
-      outputs.empty() ? nullptr : outputs.data(),
-      static_cast<int>(outputs.size()),
-      DisplayWidth(dpy, screen),
-      DisplayHeight(dpy, screen),
-      DisplayWidthMM(dpy, screen),
-      DisplayHeightMM(dpy, screen),
-      state.orig_screen_w,
-      state.orig_screen_h,
-      state.orig_screen_mm_w,
-      state.orig_screen_mm_h
-    );
-
-    if (state.created_custom_mode != None) {
-      xrr.DeleteOutputMode(dpy, state.output, state.created_custom_mode);
-      xrr.DestroyMode(dpy, state.created_custom_mode);
-    }
-
-    xrr.FreeScreenResources(res);
-    BOOST_LOG(info) << "Reverted X11 host resolution to " << state.orig_screen_w << 'x' << state.orig_screen_h
-                    << " (status=" << status << ')';
   }
 
   bool has_saved_mode() {
     std::lock_guard lock(mode_mutex);
-    return saved_mode_state.has_value();
+    return !saved_mode_states.empty();
   }
 
   namespace {

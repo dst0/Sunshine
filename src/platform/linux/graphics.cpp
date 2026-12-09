@@ -61,14 +61,14 @@ namespace {
    * @return Shader directory path without trailing slash.
    */
   const std::string &shaders_dir() {
+    static const std::string dir = config::resolve_shaders_dir(
+      "shaders/opengl",
 #if defined(SUNSHINE_SHADERS_DIR)
-    static const std::string dir = SUNSHINE_SHADERS_DIR;
+      SUNSHINE_SHADERS_DIR
 #else
-    static const std::string dir = []() {
-      const auto &base = config::assets_dir();
-      return base == "/" ? std::string {"/shaders/opengl"} : base + "/shaders/opengl";
-    }();
+      nullptr
 #endif
+    );
     return dir;
   }
 }  // namespace
@@ -1234,7 +1234,7 @@ namespace egl {
       for (size_t x = 0; x < count; ++x) {
         auto &compiled_source = compiled_sources[x];
 
-        const auto shader_path = shaders_dir() + std::string(sources[x]);
+        const auto shader_path = config::join_assets_path(shaders_dir(), sources[x]);
         compiled_source = gl::shader_t::compile(file_handler::read_file(shader_path.c_str()), shader_type[x % 2]);
         gl_drain_errors;
 
@@ -1340,7 +1340,7 @@ namespace egl {
         auto &compiled_source = compiled_sources[x];
 
         int num = x == 0 ? 1 : 0;
-        const auto shader_path = shaders_dir() + std::string(sources[x]);
+        const auto shader_path = config::join_assets_path(shaders_dir(), sources[x]);
         compiled_source = gl::shader_t::compile(file_handler::read_file(shader_path.c_str()), shader_type[num]);
         gl_drain_errors;
 
@@ -1481,7 +1481,7 @@ namespace egl {
       bool error_flag = false;
       for (std::size_t x = 0; x < count; ++x) {
         auto &compiled_source = compiled_sources[x];
-        const auto shader_path = shaders_dir() + std::string(sources[x]);
+        const auto shader_path = config::join_assets_path(shaders_dir(), sources[x]);
         compiled_source = gl::shader_t::compile(file_handler::read_file(shader_path.c_str()), shader_type[x]);
         gl_drain_errors;
 

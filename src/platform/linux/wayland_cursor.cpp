@@ -7,6 +7,7 @@
 
 #ifdef SUNSHINE_BUILD_WAYLAND
 
+  #include "private_input_reconnect.h"
   #include "src/config.h"
   #include "src/logging.h"
   #include "src/utility.h"
@@ -63,98 +64,19 @@ namespace wl {
       wayland_cursor_shape_source_t &operator=(const wayland_cursor_shape_source_t &) = delete;
 
       /**
-       * @brief Connect to Wayland and bind the required ext-image-copy-capture globals.
+       * @brief Connect to Wayland, bind ext-image-copy-capture globals, and verify cursor capture readiness.
        *
-       * @return True when the compositor exposes all required cursor-capture interfaces.
+       * @return True when the compositor exposes a pointer and an active cursor capture session.
        */
       bool init() {
-        display_ = wl_display_connect(nullptr);
-        if (!display_) {
-          BOOST_LOG(debug) << "[wlcursor] Could not connect to Wayland display"sv;
+        if (!connect_display(true)) {
           return false;
         }
 
-        registry_ = wl_display_get_registry(display_);
-        if (!registry_) {
+        if (!pointer_ || !cursor_session_) {
+          BOOST_LOG(warning) << "[wlcursor] Wayland seat has no pointer or cursor session unavailable; falling back to composited cursor"sv;
           cleanup_all();
           return false;
-        }
-        wl_registry_add_listener(registry_, &kRegistryListener, this);
-        if (wl_display_roundtrip(display_) < 0) {
-          cleanup_all();
-          return false;
-        }
-
-        if (!shm_ || !seat_ || !output_src_mgr_ || !capture_mgr_ || outputs_.empty()) {
-          BOOST_LOG(info) << "[wlcursor] Wayland compositor lacks ext-image-copy-capture cursor interfaces; falling back to composited cursor"sv;
-          cleanup_all();
-          return false;
-        }
-
-        // Stop listening for registry hotplugs once initial globals and outputs are bound.
-        if (registry_) {
-          wl_registry_destroy(registry_);
-          registry_ = nullptr;
-        }
-
-        if (xdg_output_mgr_) {
-          for (auto &entry : outputs_) {
-            entry.xdg_output = zxdg_output_manager_v1_get_xdg_output(xdg_output_mgr_, entry.proxy);
-            if (entry.xdg_output) {
-              zxdg_output_v1_add_listener(entry.xdg_output, &kXdgOutputListener, &entry);
-            }
-          }
-          wl_display_roundtrip(display_);
-          for (auto &entry : outputs_) {
-            if (entry.xdg_output) {
-              zxdg_output_v1_destroy(entry.xdg_output);
-              entry.xdg_output = nullptr;
-            }
-          }
-          zxdg_output_manager_v1_destroy(xdg_output_mgr_);
-          xdg_output_mgr_ = nullptr;
-        }
-
-        std::size_t chosen = 0;
-        if (!config::video.output_name.empty()) {
-          bool matched = false;
-          for (std::size_t i = 0; i < outputs_.size(); ++i) {
-            if (outputs_[i].name == config::video.output_name) {
-              chosen = i;
-              matched = true;
-              break;
-            }
-          }
-          if (!matched) {
-            const auto idx = util::from_view(config::video.output_name);
-            if (idx >= 0 && static_cast<std::size_t>(idx) < outputs_.size()) {
-              chosen = static_cast<std::size_t>(idx);
-            }
-          }
-        }
-        output_ = outputs_[chosen].proxy;
-        for (std::size_t i = 0; i < outputs_.size(); ++i) {
-          if (i != chosen && outputs_[i].proxy) {
-            wl_output_destroy(outputs_[i].proxy);
-            outputs_[i].proxy = nullptr;
-          }
-        }
-        outputs_.clear();
-
-        // Dispatch seat capabilities once more in case pointer capability arrived asynchronously.
-        wl_display_roundtrip(display_);
-
-        if (pointer_) {
-          ensure_session();
-          if (cursor_session_) {
-            // Drain initial constraints and kick off the first cursor capture frame.
-            wl_display_roundtrip(display_);
-            if (constraints_ready_ && !frame_) {
-              if (ensure_shm_buffer() && submit_next_frame()) {
-                wl_display_roundtrip(display_);
-              }
-            }
-          }
         }
 
         BOOST_LOG(info) << "[wlcursor] Wayland ext-image-copy-capture separate cursor initialized"sv;
@@ -165,15 +87,24 @@ namespace wl {
        * @brief Poll the private Wayland connection without blocking and return the latest cursor shape.
        *
        * @param[out] out Populated with the current cursor shape and enter/leave visibility.
-       * @return True once a cursor shape has been captured, false before the first frame arrives.
+       * @return True once a cursor shape has been captured, false before the first frame arrives or while disconnected.
        */
       bool poll(platf::cursor_shape_t &out) override {
-        if (!display_ || wl_display_get_error(display_) != 0) {
-          return false;
-        }
-
-        if (!pump_nonblocking()) {
-          return false;
+        if (!display_ || wl_display_get_error(display_) != 0 || !platf::private_input::socket_fd_is_alive(wl_display_get_fd(display_)) || !pump_nonblocking()) {
+          cleanup_all();
+          if (reconnect_throttle_.allow_attempt()) {
+            if (connect_display(false)) {
+              reconnect_throttle_.record_success();
+              if (pointer_ && !cursor_session_) {
+                next_session_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+              }
+            } else {
+              reconnect_throttle_.record_failure();
+            }
+          }
+          if (!cursor_session_) {
+            return false;
+          }
         }
 
         if (stopped_) {
@@ -184,12 +115,19 @@ namespace wl {
 
         if (pointer_ && !cursor_session_ && std::chrono::steady_clock::now() >= next_session_retry_) {
           ensure_session();
+          if (pointer_ && !cursor_session_) {
+            next_session_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+          }
         }
 
         if (cursor_session_ && constraints_ready_ && !frame_ && !stopped_) {
           if (ensure_shm_buffer()) {
             submit_next_frame();
           }
+        }
+
+        if (!cursor_session_) {
+          return false;
         }
 
         return tracker_.read(entered_, out);
@@ -256,7 +194,140 @@ namespace wl {
       }
 
     private:
-      bool pump_nonblocking() {
+      /**
+       * @brief Connect to the Wayland display, bind cursor capture globals, and initialize pointer session if ready.
+       *
+       * @param wait_for_pointer True during initial setup to wait briefly for asynchronous @c WL_SEAT_CAPABILITY_POINTER.
+       * @return True when the display connection and required Wayland globals are bound.
+       */
+      bool connect_display(bool wait_for_pointer) {
+        display_ = wl_display_connect(nullptr);
+        if (!display_) {
+          BOOST_LOG(debug) << "[wlcursor] Could not connect to Wayland display"sv;
+          return false;
+        }
+
+        registry_ = wl_display_get_registry(display_);
+        if (!registry_) {
+          cleanup_all();
+          return false;
+        }
+        wl_registry_add_listener(registry_, &kRegistryListener, this);
+        if (wl_display_roundtrip(display_) < 0) {
+          cleanup_all();
+          return false;
+        }
+
+        if (!shm_ || !seat_ || !output_src_mgr_ || !capture_mgr_ || outputs_.empty()) {
+          BOOST_LOG(info) << "[wlcursor] Wayland compositor lacks ext-image-copy-capture cursor interfaces; falling back to composited cursor"sv;
+          cleanup_all();
+          return false;
+        }
+
+        // Stop listening for registry hotplugs once initial globals and outputs are bound.
+        if (registry_) {
+          wl_registry_destroy(registry_);
+          registry_ = nullptr;
+        }
+
+        if (xdg_output_mgr_) {
+          for (auto &entry : outputs_) {
+            entry.xdg_output = zxdg_output_manager_v1_get_xdg_output(xdg_output_mgr_, entry.proxy);
+            if (entry.xdg_output) {
+              zxdg_output_v1_add_listener(entry.xdg_output, &kXdgOutputListener, &entry);
+            }
+          }
+          if (wl_display_roundtrip(display_) < 0) {
+            cleanup_all();
+            return false;
+          }
+          for (auto &entry : outputs_) {
+            if (entry.xdg_output) {
+              zxdg_output_v1_destroy(entry.xdg_output);
+              entry.xdg_output = nullptr;
+            }
+          }
+          zxdg_output_manager_v1_destroy(xdg_output_mgr_);
+          xdg_output_mgr_ = nullptr;
+        }
+
+        std::size_t chosen = 0;
+        if (!config::video.output_name.empty()) {
+          bool matched = false;
+          for (std::size_t i = 0; i < outputs_.size(); ++i) {
+            if (outputs_[i].name == config::video.output_name) {
+              chosen = i;
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            const auto idx = util::from_view(config::video.output_name);
+            if (idx >= 0 && static_cast<std::size_t>(idx) < outputs_.size()) {
+              chosen = static_cast<std::size_t>(idx);
+            }
+          }
+        }
+        output_ = outputs_[chosen].proxy;
+        for (std::size_t i = 0; i < outputs_.size(); ++i) {
+          if (i != chosen && outputs_[i].proxy) {
+            wl_output_destroy(outputs_[i].proxy);
+            outputs_[i].proxy = nullptr;
+          }
+        }
+        outputs_.clear();
+
+        // Dispatch seat capabilities once more in case pointer capability arrived asynchronously.
+        if (wl_display_roundtrip(display_) < 0) {
+          cleanup_all();
+          return false;
+        }
+
+        if (!pointer_ && wait_for_pointer) {
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+          while (!pointer_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+              break;
+            }
+            const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            const int slice_ms = static_cast<int>(std::min<std::int64_t>(15, std::max<std::int64_t>(1, remaining_ms)));
+            if (!pump_events(slice_ms)) {
+              cleanup_all();
+              return false;
+            }
+          }
+        }
+
+        if (pointer_) {
+          ensure_session();
+          if (cursor_session_) {
+            // Drain initial constraints and kick off the first cursor capture frame.
+            if (wl_display_roundtrip(display_) < 0) {
+              cleanup_all();
+              return false;
+            }
+            if (constraints_ready_ && !frame_) {
+              if (ensure_shm_buffer() && submit_next_frame()) {
+                if (wl_display_roundtrip(display_) < 0) {
+                  cleanup_all();
+                  return false;
+                }
+              }
+            }
+          }
+        }
+
+        return true;
+      }
+
+      /**
+       * @brief Poll and dispatch pending Wayland events up to @p timeout_ms milliseconds.
+       *
+       * @param timeout_ms Maximum wait duration in milliseconds (@c 0 for non-blocking).
+       * @return True when the display connection remains healthy without protocol or socket errors.
+       */
+      bool pump_events(int timeout_ms) {
         while (wl_display_prepare_read(display_) != 0) {
           if (wl_display_dispatch_pending(display_) < 0) {
             return false;
@@ -267,14 +338,14 @@ namespace wl {
         struct pollfd pfd {};
         pfd.fd = wl_display_get_fd(display_);
         pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1, 0);
+        const int pr = ::poll(&pfd, 1, timeout_ms);
         if (pr > 0 && (pfd.revents & POLLIN)) {
           if (wl_display_read_events(display_) < 0) {
             return false;
           }
         } else {
           wl_display_cancel_read(display_);
-          if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+          if ((pr < 0 && errno != EINTR) || (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))) {
             return false;
           }
         }
@@ -282,7 +353,19 @@ namespace wl {
         if (wl_display_dispatch_pending(display_) < 0) {
           return false;
         }
+        if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+          return false;
+        }
         return wl_display_get_error(display_) == 0;
+      }
+
+      /**
+       * @brief Dispatch already-queued and socket-ready Wayland events without blocking.
+       *
+       * @return True when the display connection remains healthy without protocol or socket errors.
+       */
+      bool pump_nonblocking() {
+        return pump_events(0);
       }
 
       void ensure_session() {
@@ -339,6 +422,7 @@ namespace wl {
         has_xrgb_ = false;
         pending_hot_x_ = 0;
         pending_hot_y_ = 0;
+        tracker_.reset();
       }
 
       bool ensure_shm_buffer() {
@@ -502,6 +586,9 @@ namespace wl {
           wl_display_disconnect(display_);
           display_ = nullptr;
         }
+        stopped_ = false;
+        next_session_retry_ = {};
+        seat_version_ = 1;
       }
 
       void on_global(wl_registry *reg, std::uint32_t name, const char *iface, std::uint32_t ver) {
@@ -612,6 +699,7 @@ namespace wl {
       bool constraints_ready_ {false};
       bool stopped_ {false};
       std::chrono::steady_clock::time_point next_session_retry_ {};
+      platf::private_input::reconnect_throttle_t reconnect_throttle_ {std::chrono::milliseconds(500)};  ///< Cooldown between failed Wayland reconnect attempts.
 
       int shm_fd_ {-1};
       std::size_t shm_size_ {0};

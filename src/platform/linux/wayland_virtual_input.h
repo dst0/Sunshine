@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "private_input_reconnect.h"
 #include "virtual-keyboard-unstable-v1.h"
 #include "wlr-virtual-pointer-unstable-v1.h"
 
@@ -19,11 +20,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include <wayland-client.h>
 
@@ -502,68 +505,7 @@ namespace platf::wayland_virtual_input {
   class session_t {
   public:
     session_t() {
-      const auto *target = std::getenv("SUNSHINE_PRIVATE_WAYLAND_INPUT");
-      const auto *display = std::getenv("WAYLAND_DISPLAY");
-      const auto *xdg_runtime = std::getenv("XDG_RUNTIME_DIR");
-      const auto uid = geteuid();
-      std::string dir_path;
-      std::string sock_path;
-      if (!target || !display || !validate_private_socket_paths(uid, target, display, xdg_runtime ? xdg_runtime : "", &dir_path, &sock_path)) {
-        return;
-      }
-
-      struct stat dir {}, sock {};
-      if (lstat(dir_path.c_str(), &dir) != 0 || !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0077) != 0 || lstat(sock_path.c_str(), &sock) != 0 || !S_ISSOCK(sock.st_mode) || sock.st_uid != uid || (sock.st_mode & 0077) != 0) {
-        return;
-      }
-
-      display_.reset(wl_display_connect(display));
-      if (!display_) {
-        return;
-      }
-
-      static constexpr wl_registry_listener reg_listener = {
-        .global = [](void *data, wl_registry *reg, std::uint32_t name, const char *iface, std::uint32_t ver) {
-          auto *s = static_cast<session_t *>(data);
-          const std::string_view iface_sv {iface};
-          if (iface_sv == wl_seat_interface.name && !s->seat_) {
-            s->seat_ = static_cast<wl_seat *>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 7u)));
-          } else if (iface_sv == zwlr_virtual_pointer_manager_v1_interface.name && !s->ptr_mgr_) {
-            s->ptr_mgr_ = static_cast<zwlr_virtual_pointer_manager_v1 *>(
-              wl_registry_bind(reg, name, &zwlr_virtual_pointer_manager_v1_interface, std::min(ver, 2u))
-            );
-          } else if (iface_sv == zwp_virtual_keyboard_manager_v1_interface.name && !s->kbd_mgr_) {
-            s->kbd_mgr_ = static_cast<zwp_virtual_keyboard_manager_v1 *>(
-              wl_registry_bind(reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1u)
-            );
-          }
-        },
-        .global_remove = [](void *, wl_registry *, std::uint32_t) {
-        },
-      };
-
-      registry_ = wl_display_get_registry(display_.get());
-      if (!registry_) {
-        reset_all();
-        return;
-      }
-      wl_registry_add_listener(registry_, &reg_listener, this);
-      wl_display_roundtrip(display_.get());
-      wl_registry_destroy(registry_);
-      registry_ = nullptr;
-
-      if (!seat_ || !ptr_mgr_ || !kbd_mgr_) {
-        reset_all();
-        return;
-      }
-
-      pointer_ = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(ptr_mgr_, seat_);
-      keyboard_ = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(kbd_mgr_, seat_);
-      if (!pointer_ || !keyboard_ || !upload_keymap(build_xkb_keymap(0))) {
-        reset_all();
-        return;
-      }
-      wl_display_roundtrip(display_.get());
+      connect_locked();
     }
 
     ~session_t() {
@@ -574,58 +516,83 @@ namespace platf::wayland_virtual_input {
     session_t(const session_t &) = delete;
     session_t &operator=(const session_t &) = delete;
 
+    /** @brief Report whether the private compositor accepted the connection and is still alive. */
     explicit operator bool() const {
-      return display_ && pointer_ && keyboard_;
+      const std::lock_guard lock {mutex_};
+      return is_connection_alive_locked();
     }
 
+    /**
+     * @brief Ensure the virtual pointer and keyboard are connected, bypassing reconnect cooldown.
+     *
+     * @return True if the Wayland virtual pointer and keyboard session is connected and healthy.
+     */
+    bool ensure_connected() {
+      const std::lock_guard lock {mutex_};
+      return ensure_connected_locked(true);
+    }
+
+    /** @brief Disconnect the private Wayland virtual input session and reset cached state. */
+    void disconnect() {
+      const std::lock_guard lock {mutex_};
+      reset_all();
+    }
+
+    /** @brief Send a relative pointer motion event, retrying once on a broken compositor connection. */
     void move(int dx, int dy) {
       const std::lock_guard lock {mutex_};
-      if (!pointer_) {
-        return;
-      }
-      zwlr_virtual_pointer_v1_motion(
-        pointer_,
-        now_ms(),
-        wl_fixed_from_int(std::clamp(dx, -32767, 32767)),
-        wl_fixed_from_int(std::clamp(dy, -32767, 32767))
-      );
-      zwlr_virtual_pointer_v1_frame(pointer_);
-      wl_display_flush(display_.get());
+      send_with_retry_locked([&] {
+        zwlr_virtual_pointer_v1_motion(
+          pointer_,
+          now_ms(),
+          wl_fixed_from_int(std::clamp(dx, -32767, 32767)),
+          wl_fixed_from_int(std::clamp(dy, -32767, 32767))
+        );
+        zwlr_virtual_pointer_v1_frame(pointer_);
+        return true;
+      });
     }
 
+    /** @brief Send an absolute pointer motion event, retrying once on a broken compositor connection. */
     void absolute(float x, float y, int width, int height) {
       const std::lock_guard lock {mutex_};
-      if (!pointer_ || !std::isfinite(x) || !std::isfinite(y)) {
+      if (!std::isfinite(x) || !std::isfinite(y)) {
         return;
       }
       const std::uint32_t w = width > 0 ? static_cast<std::uint32_t>(width) : 1920u;
       const std::uint32_t h = height > 0 ? static_cast<std::uint32_t>(height) : 1080u;
       const auto cx = static_cast<std::uint32_t>(std::clamp(x, 0.f, static_cast<float>(w - 1)));
       const auto cy = static_cast<std::uint32_t>(std::clamp(y, 0.f, static_cast<float>(h - 1)));
-      zwlr_virtual_pointer_v1_motion_absolute(pointer_, now_ms(), cx, cy, w, h);
-      zwlr_virtual_pointer_v1_frame(pointer_);
-      wl_display_flush(display_.get());
+      send_with_retry_locked([&] {
+        zwlr_virtual_pointer_v1_motion_absolute(pointer_, now_ms(), cx, cy, w, h);
+        zwlr_virtual_pointer_v1_frame(pointer_);
+        return true;
+      });
     }
 
+    /** @brief Send a mouse button event, retrying once on a broken compositor connection. */
     void button(int button, bool release) {
       constexpr std::array<std::uint32_t, 5> buttons {BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, BTN_EXTRA};
       const std::lock_guard lock {mutex_};
-      if (!pointer_ || button < 1 || button > static_cast<int>(buttons.size())) {
+      if (button < 1 || button > static_cast<int>(buttons.size())) {
         return;
       }
-      zwlr_virtual_pointer_v1_button(
-        pointer_,
-        now_ms(),
-        buttons[button - 1],
-        release ? WL_POINTER_BUTTON_STATE_RELEASED : WL_POINTER_BUTTON_STATE_PRESSED
-      );
-      zwlr_virtual_pointer_v1_frame(pointer_);
-      wl_display_flush(display_.get());
+      send_with_retry_locked([&] {
+        zwlr_virtual_pointer_v1_button(
+          pointer_,
+          now_ms(),
+          buttons[button - 1],
+          release ? WL_POINTER_BUTTON_STATE_RELEASED : WL_POINTER_BUTTON_STATE_PRESSED
+        );
+        zwlr_virtual_pointer_v1_frame(pointer_);
+        return true;
+      });
     }
 
+    /** @brief Accumulate high-resolution wheel distance and send discrete scroll steps. */
     void scroll(int distance, bool horizontal) {
       const std::lock_guard lock {mutex_};
-      if (!pointer_) {
+      if (!ensure_connected_locked()) {
         return;
       }
       auto &remainder = horizontal ? horizontal_remainder_ : vertical_remainder_;
@@ -638,56 +605,59 @@ namespace platf::wayland_virtual_input {
       // Positive Moonlight vertical distance scrolls up (negative Wayland axis).
       const int signed_steps = horizontal ? steps : -steps;
       const auto axis = horizontal ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL;
-      const auto t = now_ms();
-      zwlr_virtual_pointer_v1_axis_source(pointer_, WL_POINTER_AXIS_SOURCE_WHEEL);
-      zwlr_virtual_pointer_v1_axis_discrete(pointer_, t, axis, wl_fixed_from_double(signed_steps * 15.0), signed_steps);
-      zwlr_virtual_pointer_v1_frame(pointer_);
-      wl_display_flush(display_.get());
+      send_after_connect_locked([&] {
+        const auto t = now_ms();
+        zwlr_virtual_pointer_v1_axis_source(pointer_, WL_POINTER_AXIS_SOURCE_WHEEL);
+        zwlr_virtual_pointer_v1_axis_discrete(pointer_, t, axis, wl_fixed_from_double(signed_steps * 15.0), signed_steps);
+        zwlr_virtual_pointer_v1_frame(pointer_);
+        return true;
+      });
     }
 
+    /** @brief Send a keyboard key event and sync modifier state, retrying once on disconnect. */
     void key(std::uint16_t vk, bool release, bool extended) {
       const std::lock_guard lock {mutex_};
-      if (!keyboard_) {
-        return;
-      }
       const auto ev = vk_to_evdev(vk, extended);
       if (!ev) {
         return;
       }
-      zwp_virtual_keyboard_v1_key(
-        keyboard_,
-        now_ms(),
-        ev,
-        release ? WL_KEYBOARD_KEY_STATE_RELEASED : WL_KEYBOARD_KEY_STATE_PRESSED
-      );
-      update_modifiers(ev, release);
-      zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
-      wl_display_flush(display_.get());
+      send_with_retry_locked([&] {
+        zwp_virtual_keyboard_v1_key(
+          keyboard_,
+          now_ms(),
+          ev,
+          release ? WL_KEYBOARD_KEY_STATE_RELEASED : WL_KEYBOARD_KEY_STATE_PRESSED
+        );
+        update_modifiers(ev, release);
+        zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
+        return true;
+      });
     }
 
+    /** @brief Type UTF-8 codepoints via a temporary XKB binding, retrying once on disconnect. */
     void unicode(const char *utf8, int size) {
       const auto cps = decode_utf8_codepoints(utf8, size);
       if (cps.empty()) {
         return;
       }
       const std::lock_guard lock {mutex_};
-      if (!keyboard_) {
-        return;
-      }
       constexpr std::uint32_t unicode_evdev_key = 240;  // KEY_UNKNOWN -> XKB <I248> (240 + 8)
-      for (const auto cp : cps) {
-        if (last_unicode_cp_ != cp) {
-          if (!upload_keymap(build_xkb_keymap(cp))) {
-            return;
+      send_with_retry_locked([&] {
+        for (const auto cp : cps) {
+          if (last_unicode_cp_ != cp) {
+            if (!upload_keymap(build_xkb_keymap(cp))) {
+              reset_all();
+              return false;
+            }
+            last_unicode_cp_ = cp;
+            zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
           }
-          last_unicode_cp_ = cp;
-          zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
+          const auto t = now_ms();
+          zwp_virtual_keyboard_v1_key(keyboard_, t, unicode_evdev_key, WL_KEYBOARD_KEY_STATE_PRESSED);
+          zwp_virtual_keyboard_v1_key(keyboard_, t, unicode_evdev_key, WL_KEYBOARD_KEY_STATE_RELEASED);
         }
-        const auto t = now_ms();
-        zwp_virtual_keyboard_v1_key(keyboard_, t, unicode_evdev_key, WL_KEYBOARD_KEY_STATE_PRESSED);
-        zwp_virtual_keyboard_v1_key(keyboard_, t, unicode_evdev_key, WL_KEYBOARD_KEY_STATE_RELEASED);
-      }
-      wl_display_flush(display_.get());
+        return true;
+      });
     }
 
   private:
@@ -796,6 +766,211 @@ namespace platf::wayland_virtual_input {
       }
     }
 
+    bool is_connection_alive_locked() const {
+      return display_ && pointer_ && keyboard_ && wl_display_get_error(display_.get()) == 0 && platf::private_input::socket_fd_is_alive(wl_display_get_fd(display_.get()));
+    }
+
+    /**
+     * @brief Non-blocking drain of pending Wayland events.
+     *
+     * @return True if the connection remains healthy, or false if the socket failed or hung up.
+     */
+    bool drain_events_locked() {
+      if (!display_) {
+        return false;
+      }
+      while (wl_display_prepare_read(display_.get()) != 0) {
+        if (wl_display_dispatch_pending(display_.get()) < 0) {
+          return false;
+        }
+      }
+      while (wl_display_flush(display_.get()) < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        if (errno == EAGAIN) {
+          break;
+        }
+        wl_display_cancel_read(display_.get());
+        return false;
+      }
+
+      struct pollfd pfd {};
+      pfd.fd = wl_display_get_fd(display_.get());
+      pfd.events = POLLIN;
+      int pr = 0;
+      do {
+        pr = ::poll(&pfd, 1, 0);
+      } while (pr < 0 && errno == EINTR);
+
+      if (pr < 0) {
+        wl_display_cancel_read(display_.get());
+        return false;
+      }
+      if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        wl_display_cancel_read(display_.get());
+        return false;
+      }
+      if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+        if (wl_display_read_events(display_.get()) < 0) {
+          return false;
+        }
+        if (wl_display_dispatch_pending(display_.get()) < 0) {
+          return false;
+        }
+      } else {
+        wl_display_cancel_read(display_.get());
+      }
+      return wl_display_get_error(display_.get()) == 0;
+    }
+
+    bool ensure_connected_locked(bool bypass_cooldown = false) {
+      if (is_connection_alive_locked() && drain_events_locked()) {
+        return true;
+      }
+      reset_all();
+      if (!reconnect_throttle_.allow_attempt(bypass_cooldown)) {
+        return false;
+      }
+      return connect_locked();
+    }
+
+    bool connect_locked() {
+      const auto *target = std::getenv("SUNSHINE_PRIVATE_WAYLAND_INPUT");
+      const auto *display = std::getenv("WAYLAND_DISPLAY");
+      const auto *xdg_runtime = std::getenv("XDG_RUNTIME_DIR");
+      const auto uid = geteuid();
+      std::string dir_path;
+      std::string sock_path;
+      if (!target || !display || !validate_private_socket_paths(uid, target, display, xdg_runtime ? xdg_runtime : "", &dir_path, &sock_path)) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+
+      struct stat dir {}, sock {};
+      if (lstat(dir_path.c_str(), &dir) != 0 || !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0077) != 0 || lstat(sock_path.c_str(), &sock) != 0 || !S_ISSOCK(sock.st_mode) || sock.st_uid != uid || (sock.st_mode & 0077) != 0) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+
+      display_.reset(wl_display_connect(display));
+      if (!display_) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+
+      static constexpr wl_registry_listener reg_listener = {
+        .global = [](void *data, wl_registry *reg, std::uint32_t name, const char *iface, std::uint32_t ver) {
+          auto *s = static_cast<session_t *>(data);
+          const std::string_view iface_sv {iface};
+          if (iface_sv == wl_seat_interface.name && !s->seat_) {
+            s->seat_ = static_cast<wl_seat *>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 7u)));
+          } else if (iface_sv == zwlr_virtual_pointer_manager_v1_interface.name && !s->ptr_mgr_) {
+            s->ptr_mgr_ = static_cast<zwlr_virtual_pointer_manager_v1 *>(
+              wl_registry_bind(reg, name, &zwlr_virtual_pointer_manager_v1_interface, std::min(ver, 2u))
+            );
+          } else if (iface_sv == zwp_virtual_keyboard_manager_v1_interface.name && !s->kbd_mgr_) {
+            s->kbd_mgr_ = static_cast<zwp_virtual_keyboard_manager_v1 *>(
+              wl_registry_bind(reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1u)
+            );
+          }
+        },
+        .global_remove = [](void *, wl_registry *, std::uint32_t) {
+        },
+      };
+
+      registry_ = wl_display_get_registry(display_.get());
+      if (!registry_) {
+        reset_all();
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      wl_registry_add_listener(registry_, &reg_listener, this);
+      wl_display_roundtrip(display_.get());
+      wl_registry_destroy(registry_);
+      registry_ = nullptr;
+
+      if (!seat_ || !ptr_mgr_ || !kbd_mgr_) {
+        reset_all();
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+
+      pointer_ = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(ptr_mgr_, seat_);
+      keyboard_ = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(kbd_mgr_, seat_);
+      if (!pointer_ || !keyboard_ || !upload_keymap(build_xkb_keymap(0))) {
+        reset_all();
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      if (wl_display_roundtrip(display_.get()) < 0) {
+        reset_all();
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      reconnect_throttle_.record_success();
+      return true;
+    }
+
+    /**
+     * @brief Flush queued Wayland requests or reset the session on socket/protocol failure.
+     *
+     * @return True if queued requests flushed without error, or false after resetting the session.
+     */
+    bool flush_or_reset_locked() {
+      if (!display_) {
+        return false;
+      }
+      while (wl_display_flush(display_.get()) < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        if (errno == EAGAIN) {
+          break;
+        }
+        reset_all();
+        return false;
+      }
+      if (wl_display_get_error(display_.get()) != 0) {
+        reset_all();
+        return false;
+      }
+      return true;
+    }
+
+    /**
+     * @brief Execute a Wayland input emission closure on a connected session and retry once on flush failure.
+     *
+     * @tparam Fn Callable taking no arguments and returning `bool`.
+     * @param fn Input emission callable executed while `mutex_` is held and the session is connected.
+     * @return True if emission and flush succeeded on the initial or retried attempt.
+     */
+    template<typename Fn>
+    bool send_after_connect_locked(Fn &&fn) {
+      if (fn() && flush_or_reset_locked()) {
+        return true;
+      }
+      if (!ensure_connected_locked(true)) {
+        return false;
+      }
+      return fn() && flush_or_reset_locked();
+    }
+
+    /**
+     * @brief Ensure the session is connected, execute a Wayland input emission closure, and retry once on disconnect.
+     *
+     * @tparam Fn Callable taking no arguments and returning `bool`.
+     * @param fn Input emission callable executed while `mutex_` is held.
+     * @return True if the connection was ready and emission plus flush succeeded.
+     */
+    template<typename Fn>
+    bool send_with_retry_locked(Fn &&fn) {
+      if (!ensure_connected_locked()) {
+        return false;
+      }
+      return send_after_connect_locked(std::forward<Fn>(fn));
+    }
+
     void reset_all() {
       if (keyboard_) {
         zwp_virtual_keyboard_v1_destroy(keyboard_);
@@ -822,6 +997,12 @@ namespace platf::wayland_virtual_input {
         registry_ = nullptr;
       }
       display_.reset();
+      vertical_remainder_ = 0;
+      horizontal_remainder_ = 0;
+      lr_mod_bits_ = 0;
+      mods_depressed_ = 0;
+      mods_locked_ = 0;
+      last_unicode_cp_ = 0;
     }
 
     std::unique_ptr<wl_display, wl_disconnect_t> display_;
@@ -831,7 +1012,8 @@ namespace platf::wayland_virtual_input {
     zwp_virtual_keyboard_manager_v1 *kbd_mgr_ = nullptr;
     zwlr_virtual_pointer_v1 *pointer_ = nullptr;
     zwp_virtual_keyboard_v1 *keyboard_ = nullptr;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
+    platf::private_input::reconnect_throttle_t reconnect_throttle_;
     int vertical_remainder_ = 0;
     int horizontal_remainder_ = 0;
     std::uint32_t lr_mod_bits_ = 0;

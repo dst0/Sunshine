@@ -5,7 +5,6 @@
 // standard includes
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <span>
 #include <string>
@@ -49,17 +48,15 @@ namespace platf::dxgi {
      * @return Shaders directory path (preserving any required Windows drive/UNC root separator).
      */
     const std::string &shaders_dir() {
-      static const std::string dir = []() -> std::string {
+      static const std::string dir = config::resolve_shaders_dir(
+        "shaders/directx",
 #if defined(SUNSHINE_SHADERS_DIR)
-        std::string base {SUNSHINE_SHADERS_DIR};
-        if (base.size() == 3 && std::isalpha(static_cast<unsigned char>(base[0])) && base[1] == ':' && (base[2] == '/' || base[2] == '\\')) {
-          return base;
-        }
-        return config::trim_assets_dir_separators(base, true);
+        SUNSHINE_SHADERS_DIR,
 #else
-        return config::join_assets_path(config::assets_dir(), "shaders/directx", true);
+        nullptr,
 #endif
-      }();
+        true
+      );
       return dir;
     }
 
@@ -70,7 +67,7 @@ namespace platf::dxgi {
      * @return Full shader file path.
      */
     std::string shader_file_path(std::string_view filename) {
-      return config::join_assets_path(shaders_dir(), filename, true);
+      return config::join_assets_path(shaders_dir(), filename);
     }
   }  // namespace
 }  // namespace platf::dxgi

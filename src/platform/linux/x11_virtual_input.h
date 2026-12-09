@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include "private_input_reconnect.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -166,65 +168,38 @@ namespace platf::x11_virtual_input {
   public:
     /** @brief Connect only if both the opt-in and private X authority match the service. */
     session_t() {
-      const auto *target = std::getenv("SUNSHINE_PRIVATE_X11_INPUT");
-      const auto *display = std::getenv("DISPLAY");
-      const auto *auth = std::getenv("XAUTHORITY");
-      const auto uid = geteuid();
-      if (!uid || !target || !display || !auth) {
-        return;
-      }
-      const std::string_view target_sv {target};
-      const std::string_view display_sv {display};
-      if (target_sv.size() < 2 || target_sv.front() != ':' || target_sv != display_sv) {
-        return;
-      }
-      for (const char ch : target_sv.substr(1)) {
-        if (ch < '0' || ch > '9') {
-          return;
-        }
-      }
-      const auto prefix = "/run/user/" + std::to_string(uid) + "/";
-      constexpr std::string_view auth_suffix {"/Xauthority"};
-      const std::string_view auth_sv {auth};
-      if (!auth_sv.starts_with(prefix) || !auth_sv.ends_with(auth_suffix) || auth_sv.size() <= prefix.size() + auth_suffix.size()) {
-        return;
-      }
-      const auto instance_dir = auth_sv.substr(
-        prefix.size(),
-        auth_sv.size() - prefix.size() - auth_suffix.size()
-      );
-      if (!instance_dir.ends_with("-display") || instance_dir.size() <= std::string_view {"-display"}.size()) {
-        return;
-      }
-      for (const char ch : instance_dir) {
-        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
-        if (!ok) {
-          return;
-        }
-      }
-      const auto directory = prefix + std::string {instance_dir};
-      struct stat dir {}, file {};
-      if (lstat(directory.c_str(), &dir) || !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0077) || lstat(auth, &file) || !S_ISREG(file.st_mode) || file.st_uid != uid || (file.st_mode & 0077) || !file.st_size) {
-        return;
-      }
-      connection.reset(XOpenDisplay(display));
-      int event {}, error {}, major {}, minor {};
-      if (connection && (!XTestQueryExtension(connection.get(), &event, &error, &major, &minor) || major < 2 || (major == 2 && minor < 2))) {
-        connection.reset();
-      }
+      connect_locked();
     }
 
-    /** @brief Report whether the private server accepted the authorized connection. */
+    /** @brief Report whether the private server accepted the authorized connection and is still alive. */
     explicit operator bool() const {
-      return bool(connection);
+      const std::lock_guard lock {mutex};
+      return is_connection_alive_locked();
+    }
+
+    /**
+     * @brief Ensure the XTEST connection is open, bypassing reconnect cooldown.
+     *
+     * @return True if the X11 XTEST connection is open and healthy.
+     */
+    bool ensure_connected() {
+      const std::lock_guard lock {mutex};
+      return ensure_connected_locked(true);
+    }
+
+    /** @brief Disconnect the private X11 virtual input session and clear wheel remainders. */
+    void disconnect() {
+      const std::lock_guard lock {mutex};
+      connection.reset();
+      vertical_remainder = 0;
+      horizontal_remainder = 0;
     }
 
     /** @brief Send a press or release using the server's keyboard layout. */
     void key(std::uint16_t vk, bool release, bool extended) {
       const std::lock_guard lock {mutex};
       const auto symbol = key_symbol(vk, extended);
-      if (!connection || symbol == NoSymbol) {
+      if (symbol == NoSymbol || !ensure_connected_locked()) {
         return;
       }
       if (const auto code = XKeysymToKeycode(connection.get(), symbol)) {
@@ -236,7 +211,7 @@ namespace platf::x11_virtual_input {
     /** @brief Send a relative move within the private display. */
     void move(int dx, int dy) {
       const std::lock_guard lock {mutex};
-      if (!connection) {
+      if (!ensure_connected_locked()) {
         return;
       }
       XTestFakeRelativeMotionEvent(connection.get(), std::clamp(dx, -32767, 32767), std::clamp(dy, -32767, 32767), CurrentTime);
@@ -246,7 +221,7 @@ namespace platf::x11_virtual_input {
     /** @brief Clamp desktop-space coordinates to the live XRandR root screen size. */
     void absolute(float x, float y) {
       const std::lock_guard lock {mutex};
-      if (!connection || !std::isfinite(x) || !std::isfinite(y)) {
+      if (!std::isfinite(x) || !std::isfinite(y) || !ensure_connected_locked()) {
         return;
       }
       auto *d = connection.get();
@@ -262,7 +237,7 @@ namespace platf::x11_virtual_input {
     void button(int button, bool release) {
       constexpr std::array buttons {1, 2, 3, 8, 9};
       const std::lock_guard lock {mutex};
-      if (!connection || button < 1 || button > static_cast<int>(buttons.size())) {
+      if (button < 1 || button > static_cast<int>(buttons.size()) || !ensure_connected_locked()) {
         return;
       }
       XTestFakeButtonEvent(connection.get(), buttons[button - 1], !release, CurrentTime);
@@ -272,7 +247,7 @@ namespace platf::x11_virtual_input {
     /** @brief Accumulate high-resolution wheel distances into X11 wheel steps. */
     void scroll(int distance, bool horizontal) {
       const std::lock_guard lock {mutex};
-      if (!connection) {
+      if (!ensure_connected_locked()) {
         return;
       }
       auto &remainder = horizontal ? horizontal_remainder : vertical_remainder;
@@ -290,15 +265,106 @@ namespace platf::x11_virtual_input {
     }
 
   private:
-    /** @brief Close an Xlib display owned by this backend. */
+    /** @brief Close an Xlib display owned by this backend without triggering XIOError on dead sockets. */
     struct close_t {
       void operator()(Display *d) const {
-        XCloseDisplay(d);
+        if (!d) {
+          return;
+        }
+        const int fd = ConnectionNumber(d);
+        if (platf::private_input::socket_fd_is_alive(fd)) {
+          XCloseDisplay(d);
+        } else if (fd >= 0) {
+          // XCloseDisplay flushes/syncs and invokes XIOError (exit(1)) when the server socket is already dead.
+          // Closing only the FD avoids terminating the daemon on unexpected X server shutdowns.
+          ::close(fd);
+        }
       }
     };
 
+    bool is_connection_alive_locked() const {
+      return connection && platf::private_input::socket_fd_is_alive(ConnectionNumber(connection.get()));
+    }
+
+    bool ensure_connected_locked(bool bypass_cooldown = false) {
+      if (is_connection_alive_locked()) {
+        return true;
+      }
+      connection.reset();
+      vertical_remainder = 0;
+      horizontal_remainder = 0;
+      if (!reconnect_throttle_.allow_attempt(bypass_cooldown)) {
+        return false;
+      }
+      return connect_locked();
+    }
+
+    bool connect_locked() {
+      const auto *target = std::getenv("SUNSHINE_PRIVATE_X11_INPUT");
+      const auto *display = std::getenv("DISPLAY");
+      const auto *auth = std::getenv("XAUTHORITY");
+      const auto uid = geteuid();
+      if (!uid || !target || !display || !auth) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      const std::string_view target_sv {target};
+      const std::string_view display_sv {display};
+      if (target_sv.size() < 2 || target_sv.front() != ':' || target_sv != display_sv) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      for (const char ch : target_sv.substr(1)) {
+        if (ch < '0' || ch > '9') {
+          reconnect_throttle_.record_failure();
+          return false;
+        }
+      }
+      const auto prefix = "/run/user/" + std::to_string(uid) + "/";
+      constexpr std::string_view auth_suffix {"/Xauthority"};
+      const std::string_view auth_sv {auth};
+      if (!auth_sv.starts_with(prefix) || !auth_sv.ends_with(auth_suffix) || auth_sv.size() <= prefix.size() + auth_suffix.size()) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      const auto instance_dir = auth_sv.substr(
+        prefix.size(),
+        auth_sv.size() - prefix.size() - auth_suffix.size()
+      );
+      if (!instance_dir.ends_with("-display") || instance_dir.size() <= std::string_view {"-display"}.size()) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      for (const char ch : instance_dir) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        if (!ok) {
+          reconnect_throttle_.record_failure();
+          return false;
+        }
+      }
+      const auto directory = prefix + std::string {instance_dir};
+      struct stat dir {}, file {};
+      if (lstat(directory.c_str(), &dir) || !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0077) || lstat(auth, &file) || !S_ISREG(file.st_mode) || file.st_uid != uid || (file.st_mode & 0077) || !file.st_size) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      connection.reset(XOpenDisplay(display));
+      int event {}, error {}, major {}, minor {};
+      if (connection && (!XTestQueryExtension(connection.get(), &event, &error, &major, &minor) || major < 2 || (major == 2 && minor < 2))) {
+        connection.reset();
+      }
+      if (!connection) {
+        reconnect_throttle_.record_failure();
+        return false;
+      }
+      reconnect_throttle_.record_success();
+      return true;
+    }
+
     std::unique_ptr<Display, close_t> connection;  ///< Owned server connection, never shared with host input.
-    std::mutex mutex;  ///< Serializes events, including wheel press/release pairs.
+    mutable std::mutex mutex;  ///< Serializes events, including wheel press/release pairs.
+    platf::private_input::reconnect_throttle_t reconnect_throttle_;  ///< Rate-limits failed reconnects.
     int vertical_remainder = 0;  ///< Vertical wheel distance below one tick.
     int horizontal_remainder = 0;  ///< Horizontal wheel distance below one tick.
   };

@@ -3309,6 +3309,14 @@ namespace video {
       synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*ctx)));
     }
 
+    const bool any_tile_refinement = std::any_of(
+      synced_session_ctxs.begin(),
+      synced_session_ctxs.end(),
+      [](const auto &ctx) {
+        return ctx && ctx->config.tile_refinement;
+      }
+    );
+
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
       refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
@@ -3319,7 +3327,9 @@ namespace video {
       }
 
       // reset_display() will sleep between retries
-      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+      config_t display_cfg = synced_session_ctxs.front()->config;
+      display_cfg.tile_refinement = any_tile_refinement;
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], display_cfg);
       if (disp) {
         break;
       }
@@ -3355,6 +3365,10 @@ namespace video {
           }
 
           synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*encode_session_ctx)));
+          if (synced_session_ctxs.back()->config.tile_refinement && !any_tile_refinement) {
+            ec = platf::capture_e::reinit;
+            return false;
+          }
 
           auto encode_session = make_synced_session(disp.get(), encoder, *captured_image, *synced_session_ctxs.back());
           if (!encode_session) {
@@ -3642,13 +3656,61 @@ namespace video {
 
     std::vector<std::string> display_names;
     int display_p = -1;
-    auto cursor_src = platf::make_cursor_shape_source();
+    std::unique_ptr<platf::cursor_shape_source_t> cursor_src;
     platf::cursor_shape_t cur_shape;
     std::uint64_t sent_cursor_gen = 0;
     std::uint32_t sent_cursor_serial = 0;
     bool sent_cursor_visible = false;
     bool has_sent_cursor = false;
-    bool display_cursor = !(cursor_src != nullptr && sds::lossless_client_cursor_requested());
+    bool display_cursor = true;
+
+    const auto poll_and_submit_cursor = [&]() {
+      if (!cursor_src || !sds::lossless_client_cursor_requested()) {
+        return;
+      }
+      const std::uint64_t gen = sds::lossless_cursor_generation();
+      if (cursor_src->poll(cur_shape)) {
+        const bool need_send = !has_sent_cursor ||
+                               gen != sent_cursor_gen ||
+                               cur_shape.serial != sent_cursor_serial ||
+                               cur_shape.visible != sent_cursor_visible;
+        if (need_send) {
+          sds::lossless::cursor_packet_t pkt;
+          pkt.serial = cur_shape.serial;
+          pkt.hot_x = cur_shape.hot_x;
+          pkt.hot_y = cur_shape.hot_y;
+          if (cur_shape.visible && !cur_shape.bgra.empty() && cur_shape.width > 0 && cur_shape.height > 0) {
+            pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+            pkt.width = cur_shape.width;
+            pkt.height = cur_shape.height;
+            pkt.bgra = cur_shape.bgra;
+          }
+          if (sds::submit_lossless_cursor(pkt)) {
+            has_sent_cursor = true;
+            sent_cursor_gen = gen;
+            sent_cursor_serial = cur_shape.serial;
+            sent_cursor_visible = cur_shape.visible;
+          }
+        }
+      } else {
+        has_sent_cursor = false;
+      }
+    };
+
+    const auto refresh_cursor_source = [&]() {
+      cursor_src = platf::make_cursor_shape_source();
+      has_sent_cursor = false;
+      sent_cursor_gen = 0;
+      sent_cursor_serial = 0;
+      sent_cursor_visible = false;
+      if (cursor_src != nullptr && sds::lossless_client_cursor_requested()) {
+        poll_and_submit_cursor();
+      }
+      display_cursor = !(cursor_src != nullptr && sds::lossless_client_cursor_requested() && has_sent_cursor);
+    };
+
+    refresh_cursor_source();
+    bool need_cursor_refresh = false;
 
 #ifdef SUNSHINE_BUILD_WAYLAND
     bool use_dmabuf_capture = (config::sds.lossless_zero_copy != "disabled") &&
@@ -3684,10 +3746,11 @@ namespace video {
       }
       if (switch_display_event->peek()) {
         display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
-        cursor_src = platf::make_cursor_shape_source();
-        has_sent_cursor = false;
-        sent_cursor_gen = 0;
-        display_cursor = !(cursor_src != nullptr && sds::lossless_client_cursor_requested());
+        need_cursor_refresh = true;
+      }
+      if (need_cursor_refresh) {
+        refresh_cursor_source();
+        need_cursor_refresh = false;
       }
 
       auto disp = platf::display(capture_mem, display_names[display_p], config);
@@ -3720,35 +3783,12 @@ namespace video {
       bool logged_bad_frame = false;
       auto push_cb = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
         const bool want_client_cursor = (cursor_src != nullptr) && sds::lossless_client_cursor_requested();
-        display_cursor = !want_client_cursor;
         if (want_client_cursor) {
-          const std::uint64_t gen = sds::lossless_cursor_generation();
-          if (cursor_src->poll(cur_shape)) {
-            const bool need_send = !has_sent_cursor ||
-                                   gen != sent_cursor_gen ||
-                                   cur_shape.serial != sent_cursor_serial ||
-                                   cur_shape.visible != sent_cursor_visible;
-            if (need_send) {
-              sds::lossless::cursor_packet_t pkt;
-              pkt.serial = cur_shape.serial;
-              pkt.hot_x = cur_shape.hot_x;
-              pkt.hot_y = cur_shape.hot_y;
-              if (cur_shape.visible && !cur_shape.bgra.empty() && cur_shape.width > 0 && cur_shape.height > 0) {
-                pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
-                pkt.width = cur_shape.width;
-                pkt.height = cur_shape.height;
-                pkt.bgra = cur_shape.bgra;
-              }
-              if (sds::submit_lossless_cursor(pkt)) {
-                has_sent_cursor = true;
-                sent_cursor_gen = gen;
-                sent_cursor_serial = cur_shape.serial;
-                sent_cursor_visible = cur_shape.visible;
-              }
-            }
-          }
+          poll_and_submit_cursor();
+          display_cursor = !(want_client_cursor && has_sent_cursor);
         } else {
           has_sent_cursor = false;
+          display_cursor = true;
         }
 
         if (frame_captured && img) {
@@ -3861,6 +3901,7 @@ namespace video {
       if (status != platf::capture_e::reinit) {
         break;
       }
+      need_cursor_refresh = true;
     }
   }
 
