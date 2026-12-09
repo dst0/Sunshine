@@ -16,6 +16,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1065,8 +1066,16 @@ namespace {
         std::size_t responses = 0;
         std::array<char, 1024> buffer {};
         while (!stop.stop_requested()) {
-          boost::asio::write(socket, boost::asio::buffer(std::string_view {"GET /sds HTTP/1.1\r\nHost: localhost\r\n\r\n"}), ec);
-          if (ec || socket.read_some(boost::asio::buffer(buffer), ec) == 0 || ec) {
+          bool ok = false;
+          {
+            request_slots_.acquire();
+            auto release_slot = util::fail_guard([this]() {
+              request_slots_.release();
+            });
+            boost::asio::write(socket, boost::asio::buffer(std::string_view {"GET /sds HTTP/1.1\r\nHost: localhost\r\n\r\n"}), ec);
+            ok = !ec && socket.read_some(boost::asio::buffer(buffer), ec) != 0 && !ec;
+          }
+          if (!ok) {
             break;
           }
           ++responses;
@@ -1081,6 +1090,7 @@ namespace {
       }
     }
 
+    std::counting_semaphore<4> request_slots_ {4};  ///< Bounds concurrent in-flight `/sds` requests so idle keep-alive slots remain unprotected under slow emulation.
     std::vector<std::jthread> threads_;  ///< Holder threads.
   };
 
