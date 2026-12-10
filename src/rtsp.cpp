@@ -1069,7 +1069,7 @@ namespace rtsp_stream {
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO | SS_ENC_AUDIO_GCM | SS_ENC_AES_256_GCM;
     uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO_GCM;
-    if (session.gcm_key.size() == 32) {
+    if (session.gcm_key.size() == 32 || config::nvhttp.require_cnsa2) {
       encryption_flags_requested |= SS_ENC_AES_256_GCM;
     }
 
@@ -1080,7 +1080,7 @@ namespace rtsp_stream {
 
       // If it's mandatory, also request it to enable use if the client
       // didn't explicitly opt in, but it otherwise has support.
-      if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
+      if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2) {
         encryption_flags_requested |= SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AUDIO_GCM;
       }
     }
@@ -1480,7 +1480,7 @@ namespace rtsp_stream {
 
     constexpr std::uint32_t cnsa2_required_flags =
       SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
-    if (session.gcm_key.size() == 32 &&
+    if ((session.gcm_key.size() == 32 || config::nvhttp.require_cnsa2) &&
         (config.encryptionFlagsEnabled & cnsa2_required_flags) != cnsa2_required_flags) {
       BOOST_LOG(error) << "Rejecting downgrade of 256-bit CNSA 2.0 session without full AES-256-GCM encryption flags"sv;
 

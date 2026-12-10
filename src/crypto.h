@@ -49,9 +49,42 @@ namespace crypto {
   using sha384_t = std::array<std::uint8_t, SHA384_DIGEST_LENGTH>;
 
   /**
-   * @brief Byte buffer containing AES key material.
+   * @brief Zeroizing byte buffer containing AES / KDF key material.
    */
-  using aes_t = std::vector<std::uint8_t>;
+  struct aes_t: public std::vector<std::uint8_t> {
+    using std::vector<std::uint8_t>::vector;
+
+    aes_t() = default;
+    aes_t(const aes_t &) = default;
+    aes_t(aes_t &&) noexcept = default;
+
+    aes_t &operator=(const aes_t &other) {
+      if (this != &other) {
+        cleanse();
+        std::vector<std::uint8_t>::operator=(other);
+      }
+      return *this;
+    }
+
+    aes_t &operator=(aes_t &&other) noexcept {
+      if (this != &other) {
+        cleanse();
+        std::vector<std::uint8_t>::operator=(std::move(other));
+      }
+      return *this;
+    }
+
+    ~aes_t() {
+      cleanse();
+    }
+
+    void cleanse() noexcept {
+      if (!empty()) {
+        OPENSSL_cleanse(data(), size());
+        clear();
+      }
+    }
+  };
   /**
    * @brief Owning pointer for an OpenSSL X.509 certificate.
    */
@@ -112,6 +145,25 @@ namespace crypto {
    * @return Derived bytes, or empty vector on error.
    */
   aes_t hkdf_sha384(const std::string_view &ikm, const std::string_view &salt, const std::string_view &info, std::size_t out_len);
+
+  /**
+   * @brief Per-channel 256-bit AES-GCM keys derived via HKDF-SHA384 domain separation.
+   */
+  struct session_stream_keys_t {
+    aes_t control_key;
+    aes_t video_key;
+    aes_t audio_key;
+    aes_t mic_key;
+    aes_t rtsp_key;
+  };
+
+  /**
+   * @brief Derive independent 256-bit AES-GCM keys for control, video, audio, mic, and RTSP.
+   */
+  std::optional<session_stream_keys_t> derive_session_stream_keys(
+    const aes_t &master_secret,
+    const std::string_view &session_salt
+  );
 
   /**
    * @brief Derive the AES key used by the pairing protocol.
@@ -194,11 +246,48 @@ namespace crypto {
   creds_t gen_cnsa2_tls_creds(const std::string_view &cn);
 
   /**
-   * @brief Raw public/private keypair bytes for PQC and hybrid primitives.
+   * @brief Raw public/private keypair bytes for PQC and hybrid primitives (cleanses secret key on destruction).
    */
   struct raw_keypair_t {
     std::vector<std::uint8_t> public_key;
     std::vector<std::uint8_t> secret_key;
+
+    raw_keypair_t() = default;
+    raw_keypair_t(std::vector<std::uint8_t> pub, std::vector<std::uint8_t> sec):
+        public_key(std::move(pub)),
+        secret_key(std::move(sec)) {
+    }
+    raw_keypair_t(const raw_keypair_t &) = default;
+    raw_keypair_t(raw_keypair_t &&) noexcept = default;
+
+    raw_keypair_t &operator=(const raw_keypair_t &other) {
+      if (this != &other) {
+        cleanse();
+        public_key = other.public_key;
+        secret_key = other.secret_key;
+      }
+      return *this;
+    }
+
+    raw_keypair_t &operator=(raw_keypair_t &&other) noexcept {
+      if (this != &other) {
+        cleanse();
+        public_key = std::move(other.public_key);
+        secret_key = std::move(other.secret_key);
+      }
+      return *this;
+    }
+
+    ~raw_keypair_t() {
+      cleanse();
+    }
+
+    void cleanse() noexcept {
+      if (!secret_key.empty()) {
+        OPENSSL_cleanse(secret_key.data(), secret_key.size());
+        secret_key.clear();
+      }
+    }
   };
 
   /**

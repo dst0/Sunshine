@@ -189,4 +189,13 @@ TEST(CryptoTest, HybridKemMlKem1024X25519AndHybridSigAndSlhDsa) {
   ASSERT_TRUE(slh_sig.has_value());
   EXPECT_TRUE(crypto::slh_dsa_verify(slh->public_key, msg, *slh_sig));
   EXPECT_FALSE(crypto::slh_dsa_verify(slh->public_key, "tampered-manifest", *slh_sig));
+
+  // Per-channel HKDF-SHA384 key derivation (domain separation across channels)
+  const auto channel_keys = crypto::derive_session_stream_keys(*decap, "salt-01");
+  ASSERT_TRUE(channel_keys.has_value());
+  EXPECT_EQ(channel_keys->control_key.size(), 32u);
+  EXPECT_NE(channel_keys->control_key, channel_keys->video_key);
+  EXPECT_NE(channel_keys->video_key, channel_keys->audio_key);
+  EXPECT_NE(channel_keys->audio_key, channel_keys->mic_key);
+  EXPECT_NE(channel_keys->mic_key, channel_keys->rtsp_key);
 }

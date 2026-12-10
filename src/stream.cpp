@@ -381,7 +381,8 @@ namespace stream {
     uint8_t *destination,
     crypto::aes_t &iv,
     crypto::cipher::cbc_t &cbc,
-    std::optional<crypto::cipher::gcm_t> &gcm
+    std::optional<crypto::cipher::gcm_t> &gcm,
+    std::uint64_t &gcm_iv_counter
   ) {
     // If encryption isn't enabled
     if (!encrypted) {
@@ -390,15 +391,26 @@ namespace stream {
     }
 
     if (gcm) {
+      // NIST SP 800-38D §8.2.1 deterministic 96-bit IV:
+      // bytes 0..7 = monotonic 64-bit counter (big-endian), bytes 10..11 = "HA".
+      // Prepend the 8-byte counter on the wire so the receiver reconstructs the exact
+      // 12-byte nonce without 16-bit RTP sequence wraparound after 65,536 packets.
       crypto::aes_t gcm_iv(12, 0);
-      std::copy_n(iv.begin(), std::min<std::size_t>(4, iv.size()), gcm_iv.begin());
+      const std::uint64_t be_counter = util::endian::big<std::uint64_t>(gcm_iv_counter);
+      std::memcpy(gcm_iv.data(), &be_counter, sizeof(be_counter));
       gcm_iv[10] = 'H';
       gcm_iv[11] = 'A';
-      auto cipher_len = gcm->encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &gcm_iv);
+      std::memcpy(destination, &be_counter, sizeof(be_counter));
+      auto cipher_len = gcm->encrypt(
+        std::string_view {(char *) std::begin(plaintext), plaintext.size()},
+        destination + sizeof(be_counter),
+        &gcm_iv
+      );
       if (cipher_len < 0) {
         return -1;
       }
-      return cipher_len + crypto::cipher::tag_size;
+      gcm_iv_counter++;
+      return static_cast<int>(sizeof(be_counter)) + cipher_len + crypto::cipher::tag_size;
     }
 
     return cbc.encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &iv);
@@ -548,6 +560,12 @@ namespace stream {
     ~session_t() {
       session::change_running_state(*this, false);
       mic.reset();
+      control.legacy_input_enc_iv.cleanse();
+      control.incoming_iv.cleanse();
+      control.outgoing_iv.cleanse();
+      if (mic_config) {
+        mic_config->key.cleanse();
+      }
     }
 
     config_t config;  ///< Stream or encoder configuration captured for the worker.
@@ -586,6 +604,7 @@ namespace stream {
       std::string ping_payload;  ///< Payload expected from audio-channel ping packets.
 
       std::uint16_t sequenceNumber;  ///< Next RTP sequence number for an audio packet.
+      std::uint64_t gcm_iv_counter = 0;  ///< Monotonic 64-bit counter for audio AES-GCM nonces (never wraps at 16 bits).
       std::uint32_t avRiKeyId;  ///< Base audio encryption key identifier decoded from the first four IV bytes in big-endian order.
       std::uint32_t timestamp;  ///< RTP timestamp for the next audio packet.
       udp::endpoint peer;  ///< Client UDP endpoint for the audio channel.
@@ -2036,7 +2055,8 @@ namespace stream {
         shards_p[sequenceNumber % RTPA_DATA_SHARDS],
         iv,
         session->audio.cipher,
-        session->audio.gcm_cipher
+        session->audio.gcm_cipher,
+        session->audio.gcm_iv_counter
       );
       if (bytes < 0) {
         BOOST_LOG(error) << "Couldn't encode audio packet"sv;
@@ -2588,12 +2608,17 @@ namespace stream {
       session->config.monitor.lossless_mode = launch_session.lossless_mode;
       session->config.monitor.tile_refinement = launch_session.tile_refinement;
 
+      const auto &control_key = launch_session.channel_keys ? launch_session.channel_keys->control_key : launch_session.gcm_key;
+      const auto &video_key = launch_session.channel_keys ? launch_session.channel_keys->video_key : launch_session.gcm_key;
+      const auto &audio_key = launch_session.channel_keys ? launch_session.channel_keys->audio_key : launch_session.gcm_key;
+      const auto &mic_key = launch_session.channel_keys ? launch_session.channel_keys->mic_key : launch_session.gcm_key;
+
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
       session->control.legacy_input_enc_iv = launch_session.iv;
       session->control.cipher = crypto::cipher::gcm_t {
-        launch_session.gcm_key,
+        control_key,
         false
       };
 
@@ -2604,7 +2629,7 @@ namespace stream {
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
         BOOST_LOG(info) << "Video encryption enabled"sv;
         session->video.cipher = crypto::cipher::gcm_t {
-          launch_session.gcm_key,
+          video_key,
           false
         };
         session->video.gcm_iv_counter = 0;
@@ -2634,15 +2659,15 @@ namespace stream {
 
       if (config.encryptionFlagsEnabled & SS_ENC_AUDIO_GCM) {
         session->audio.gcm_cipher = crypto::cipher::gcm_t {
-          launch_session.gcm_key,
+          audio_key,
           false
         };
-      } else if (launch_session.gcm_key.size() != 16) {
+      } else if (audio_key.size() != 16) {
         BOOST_LOG(error) << "Refusing 256-bit key without SS_ENC_AUDIO_GCM"sv;
         return nullptr;
       } else {
         session->audio.cipher = crypto::cipher::cbc_t {
-          launch_session.gcm_key,
+          audio_key,
           true
         };
       }
@@ -2650,11 +2675,12 @@ namespace stream {
       session->audio.ping_payload = launch_session.av_ping_payload;
       session->audio.avRiKeyId = util::endian::big(*(std::uint32_t *) launch_session.iv.data());
       session->audio.sequenceNumber = 0;
+      session->audio.gcm_iv_counter = 0;
       session->audio.timestamp = 0;
 
       if (launch_session.mic_requested) {
         sds::mic::session_config_t mic_config;
-        mic_config.key = launch_session.gcm_key;
+        mic_config.key = mic_key;
         mic_config.ping_payload = launch_session.mic_ping_payload;
         mic_config.client_cert = launch_session.client_cert;
         session->mic_config = std::move(mic_config);

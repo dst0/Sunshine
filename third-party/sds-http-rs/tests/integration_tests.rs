@@ -116,7 +116,7 @@ struct TestServerState {
     expected_client_der: Mutex<Option<Vec<u8>>>,
     controls: Mutex<Vec<Arc<ConnectionControl>>>,
     authenticate_on_attach: AtomicBool,
-    parked: Mutex<Vec<Box<ResponseSenderHandle>>>,
+    parked: Mutex<Vec<ResponseSenderHandle>>,
 }
 
 impl TestServerState {
@@ -315,7 +315,7 @@ extern "C" fn dispatch_cb(
     let close = cloned.close_after_response.load(Ordering::SeqCst);
     let emit_ka = cloned.emit_keep_alive_header.load(Ordering::SeqCst);
 
-    let handle = unsafe { Box::from_raw(sender) };
+    let handle = unsafe { *Box::from_raw(sender) };
     if req.path == "/park" {
         // Park the response like a pairing request waiting for the operator's PIN.
         handle.set_wait_limit_ms(3000);
@@ -1197,7 +1197,7 @@ fn unauthenticated_connections_hit_the_lifetime_cap_and_can_be_evicted() {
         "closed after {:?}",
         start.elapsed()
     );
-    assert!(answered >= 1 && answered <= 6, "{answered} responses");
+    assert!((1..=6).contains(&answered), "{answered} responses");
     assert!(wait_until(|| srv
         .state
         .errors

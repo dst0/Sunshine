@@ -497,13 +497,39 @@ namespace crypto {
     }
     params[idx] = OSSL_PARAM_construct_end();
 
-    out.resize(out_len);
+    aes_t out(out_len);
     if (EVP_KDF_derive(kctx, out.data(), out.size(), params) != 1) {
-      OPENSSL_cleanse(out.data(), out.size());
-      out.clear();
+      out.cleanse();
     }
     EVP_KDF_CTX_free(kctx);
     return out;
+  }
+
+  std::optional<session_stream_keys_t> derive_session_stream_keys(
+    const aes_t &master_secret,
+    const std::string_view &session_salt
+  ) {
+    if (master_secret.size() != 32) {
+      return std::nullopt;
+    }
+    const std::string_view ikm {
+      reinterpret_cast<const char *>(master_secret.data()),
+      master_secret.size()
+    };
+    session_stream_keys_t keys;
+    keys.control_key = hkdf_sha384(ikm, session_salt, "sds-stream-control-v2", 32);
+    keys.video_key = hkdf_sha384(ikm, session_salt, "sds-stream-video-v2", 32);
+    keys.audio_key = hkdf_sha384(ikm, session_salt, "sds-stream-audio-v2", 32);
+    keys.mic_key = hkdf_sha384(ikm, session_salt, "sds-stream-mic-v2", 32);
+    keys.rtsp_key = hkdf_sha384(ikm, session_salt, "sds-stream-rtsp-v2", 32);
+    if (keys.control_key.size() != 32 ||
+        keys.video_key.size() != 32 ||
+        keys.audio_key.size() != 32 ||
+        keys.mic_key.size() != 32 ||
+        keys.rtsp_key.size() != 32) {
+      return std::nullopt;
+    }
+    return keys;
   }
 
   /**
@@ -674,32 +700,48 @@ namespace crypto {
   creds_t gen_cnsa2_tls_creds(const std::string_view &cn) {
     x509_t x509 {X509_new()};
     pkey_t pkey {EVP_EC_gen("P-384")};
-    if (!x509 || !pkey) {
+    bignum_t serial {BN_new()};
+    x509_name_t name {X509_NAME_new()};
+    if (!x509 || !pkey || !serial || !name) {
       return {};
     }
 
-    X509_set_version(x509.get(), 2);
+    if (X509_set_version(x509.get(), 2) != 1) {
+      return {};
+    }
 
-    bignum_t serial {BN_new()};
-    BN_rand(serial.get(), 159, BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY);
+    if (BN_rand(serial.get(), 159, BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY) != 1) {
+      return {};
+    }
     BN_set_negative(serial.get(), 0);
-    BN_to_ASN1_INTEGER(serial.get(), X509_get_serialNumber(x509.get()));
+    if (BN_to_ASN1_INTEGER(serial.get(), X509_get_serialNumber(x509.get())) == nullptr) {
+      return {};
+    }
 
     constexpr auto year = 60 * 60 * 24 * 365;
     asn1_string_t not_before {ASN1_STRING_dup(X509_get0_notBefore(x509.get()))};
     asn1_string_t not_after {ASN1_STRING_dup(X509_get0_notAfter(x509.get()))};
-    X509_gmtime_adj(not_before.get(), 0);
-    X509_gmtime_adj(not_after.get(), 20 * year);
-    X509_set1_notBefore(x509.get(), not_before.get());
-    X509_set1_notAfter(x509.get(), not_after.get());
+    if (!not_before || !not_after ||
+        X509_gmtime_adj(not_before.get(), 0) == nullptr ||
+        X509_gmtime_adj(not_after.get(), 20 * year) == nullptr ||
+        X509_set1_notBefore(x509.get(), not_before.get()) != 1 ||
+        X509_set1_notAfter(x509.get(), not_after.get()) != 1) {
+      return {};
+    }
 
-    X509_set_pubkey(x509.get(), pkey.get());
+    if (X509_set_pubkey(x509.get(), pkey.get()) != 1) {
+      return {};
+    }
 
-    x509_name_t name {X509_NAME_new()};
-    X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const std::uint8_t *>(cn.data()), (int) cn.size(), -1, 0);
-    X509_set_subject_name(x509.get(), name.get());
-    X509_set_issuer_name(x509.get(), name.get());
-    X509_sign(x509.get(), pkey.get(), EVP_sha384());
+    if (X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const std::uint8_t *>(cn.data()), (int) cn.size(), -1, 0) != 1 ||
+        X509_set_subject_name(x509.get(), name.get()) != 1 ||
+        X509_set_issuer_name(x509.get(), name.get()) != 1) {
+      return {};
+    }
+
+    if (X509_sign(x509.get(), pkey.get(), EVP_sha384()) <= 0) {
+      return {};
+    }
 
     return {pem(x509), pem(pkey)};
   }
@@ -756,6 +798,18 @@ namespace crypto {
   }
 
   namespace {
+    // Must match installer/src/pqc.rs HYBRID_SIG_DOMAIN and SLH_DSA_CONTEXT byte-for-byte.
+    constexpr std::string_view HYBRID_SIG_DOMAIN {"sds-cnsa2-hybrid-sig-v2\0", 24};
+    constexpr std::string_view SLH_DSA_CONTEXT {"sds-cnsa2-root-v2"};
+
+    std::string domain_separated_message(const std::string_view domain, const std::string_view msg) {
+      std::string out;
+      out.reserve(domain.size() + msg.size());
+      out.append(domain.data(), domain.size());
+      out.append(msg.data(), msg.size());
+      return out;
+    }
+
     std::optional<raw_keypair_t> export_raw_keypair(EVP_PKEY *pkey) {
       if (!pkey) {
         return std::nullopt;
@@ -797,12 +851,27 @@ namespace crypto {
       return nullptr;
     }
 
-    std::optional<std::vector<std::uint8_t>> sign_evp_raw(EVP_PKEY *pkey, const std::string_view &msg) {
+    std::optional<std::vector<std::uint8_t>> sign_evp_raw(
+      EVP_PKEY *pkey,
+      const std::string_view &msg,
+      const std::string_view context_string = {}
+    ) {
       if (!pkey) {
         return std::nullopt;
       }
       md_ctx_t ctx {EVP_MD_CTX_new()};
-      if (!ctx || EVP_DigestSignInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pkey, nullptr) != 1) {
+      OSSL_PARAM params[2];
+      const OSSL_PARAM *params_ptr = nullptr;
+      if (!context_string.empty()) {
+        params[0] = OSSL_PARAM_construct_octet_string(
+          OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
+          const_cast<char *>(context_string.data()),
+          context_string.size()
+        );
+        params[1] = OSSL_PARAM_construct_end();
+        params_ptr = params;
+      }
+      if (!ctx || EVP_DigestSignInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pkey, params_ptr) != 1) {
         return std::nullopt;
       }
       std::size_t sig_len = 0;
@@ -817,7 +886,13 @@ namespace crypto {
       return sig;
     }
 
-    bool verify_evp_raw(const char *alg, const std::vector<std::uint8_t> &pub, const std::string_view &msg, const std::vector<std::uint8_t> &sig) {
+    bool verify_evp_raw(
+      const char *alg,
+      const std::vector<std::uint8_t> &pub,
+      const std::string_view &msg,
+      const std::vector<std::uint8_t> &sig,
+      const std::string_view context_string = {}
+    ) {
       if (pub.empty() || sig.empty()) {
         return false;
       }
@@ -826,7 +901,18 @@ namespace crypto {
         return false;
       }
       md_ctx_t ctx {EVP_MD_CTX_new()};
-      if (!ctx || EVP_DigestVerifyInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pko.get(), nullptr) != 1) {
+      OSSL_PARAM params[2];
+      const OSSL_PARAM *params_ptr = nullptr;
+      if (!context_string.empty()) {
+        params[0] = OSSL_PARAM_construct_octet_string(
+          OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
+          const_cast<char *>(context_string.data()),
+          context_string.size()
+        );
+        params[1] = OSSL_PARAM_construct_end();
+        params_ptr = params;
+      }
+      if (!ctx || EVP_DigestVerifyInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pko.get(), params_ptr) != 1) {
         return false;
       }
       return EVP_DigestVerify(
@@ -1015,8 +1101,9 @@ namespace crypto {
     if (!sk_ml || !sk_ed) {
       return std::nullopt;
     }
-    auto s_ml = sign_evp_raw(sk_ml.get(), message);
-    auto s_ed = sign_evp_raw(sk_ed.get(), message);
+    const auto domain_msg = domain_separated_message(HYBRID_SIG_DOMAIN, message);
+    auto s_ml = sign_evp_raw(sk_ml.get(), domain_msg);
+    auto s_ed = sign_evp_raw(sk_ed.get(), domain_msg);
     if (!s_ml || !s_ed) {
       return std::nullopt;
     }
@@ -1030,8 +1117,9 @@ namespace crypto {
     const hybrid_signature_t &sig
   ) {
     // Fail-closed: BOTH ML-DSA-87 and Ed25519 must succeed.
-    return verify_evp_raw("ML-DSA-87", ml_dsa_pub, message, sig.ml_dsa_sig) &&
-           verify_evp_raw("ED25519", ed25519_pub, message, sig.ed25519_sig);
+    const auto domain_msg = domain_separated_message(HYBRID_SIG_DOMAIN, message);
+    return verify_evp_raw("ML-DSA-87", ml_dsa_pub, domain_msg, sig.ml_dsa_sig) &&
+           verify_evp_raw("ED25519", ed25519_pub, domain_msg, sig.ed25519_sig);
   }
 
   std::optional<raw_keypair_t> gen_slh_dsa() {
@@ -1044,7 +1132,7 @@ namespace crypto {
     const std::string_view &message
   ) {
     pkey_t sk = import_private_key_der("SLH-DSA-SHA2-256f", secret_key_pkcs8);
-    return sign_evp_raw(sk.get(), message);
+    return sign_evp_raw(sk.get(), message, SLH_DSA_CONTEXT);
   }
 
   bool slh_dsa_verify(
@@ -1052,7 +1140,7 @@ namespace crypto {
     const std::string_view &message,
     const std::vector<std::uint8_t> &signature
   ) {
-    return verify_evp_raw("SLH-DSA-SHA2-256f", public_key, message, signature);
+    return verify_evp_raw("SLH-DSA-SHA2-256f", public_key, message, signature, SLH_DSA_CONTEXT);
   }
 
   /**

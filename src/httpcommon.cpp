@@ -7,6 +7,7 @@
 // standard includes
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <filesystem>
@@ -81,7 +82,111 @@ namespace http {
     if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
+
+    // Check existing server certificate for legacy RSA / weak EC migration status.
+    if (fs::exists(config::nvhttp.cert)) {
+      const auto cert_pem = file_handler::read_file(config::nvhttp.cert.c_str());
+      if (auto x509 = crypto::x509(cert_pem)) {
+        if (auto *pk = X509_get0_pubkey(x509.get())) {
+          const bool is_ec384_plus = EVP_PKEY_is_a(pk, "EC") && EVP_PKEY_get_bits(pk) >= 384;
+          const bool is_rsa3072_plus = EVP_PKEY_is_a(pk, "RSA") && EVP_PKEY_get_bits(pk) >= 3072;
+          if (!is_ec384_plus && !is_rsa3072_plus) {
+            BOOST_LOG(warning) << "Legacy non-CNSA-2.0 TLS certificate detected (" << EVP_PKEY_get_bits(pk)
+                               << "-bit); delete cert/pkey and re-pair clients to migrate to ECDSA P-384."sv;
+            if (config::nvhttp.require_cnsa2) {
+              BOOST_LOG(fatal) << "Refusing weak legacy TLS certificate while require_cnsa2 is enabled."sv;
+              return -1;
+            }
+          }
+        }
+      }
+    }
     return 0;
+  }
+
+  const std::optional<cnsa2_identity_t> &cnsa2_host_identity() {
+    static std::once_flag once;
+    static std::optional<cnsa2_identity_t> identity;
+    std::call_once(once, []() {
+      auto kem = crypto::gen_hybrid_kem();
+      auto sig = crypto::gen_hybrid_sig();
+      auto slh = crypto::gen_slh_dsa();
+      if (kem && sig && slh) {
+        identity.emplace(cnsa2_identity_t {std::move(*kem), std::move(*sig), std::move(*slh)});
+      }
+    });
+    return identity;
+  }
+
+  std::optional<cnsa2_signed_manifest_t> build_cnsa2_signed_manifest(const std::string_view &cert_pem) {
+    const auto &id = cnsa2_host_identity();
+    auto x509 = crypto::x509(cert_pem);
+    if (!id || !x509) {
+      return std::nullopt;
+    }
+    int der_len = i2d_X509(x509.get(), nullptr);
+    if (der_len <= 0) {
+      return std::nullopt;
+    }
+    std::vector<std::uint8_t> der(static_cast<std::size_t>(der_len));
+    unsigned char *der_p = der.data();
+    if (i2d_X509(x509.get(), &der_p) != der_len) {
+      return std::nullopt;
+    }
+    const auto sha384_bytes = crypto::hash384(std::string_view {reinterpret_cast<const char *>(der.data()), der.size()});
+    const auto cert_sha384_hex = util::hex_vec(sha384_bytes, false);
+
+    auto concat_hex = [](const std::vector<std::uint8_t> &a, const std::vector<std::uint8_t> &b) {
+      return util::hex_vec(a, false) + ":" + util::hex_vec(b, false);
+    };
+    const std::string suite = "CNSA-2.0-MLKEM1024-X25519-MLDSA87-ED25519-SLHDSA256F-AES256GCM-SHA384";
+    const auto kem_pk_hex = concat_hex(id->kem.ml_kem_1024.public_key, id->kem.x25519.public_key);
+    const auto sig_pk_hex = concat_hex(id->sig.ml_dsa_87.public_key, id->sig.ed25519.public_key);
+    const auto slh_pk_hex = util::hex_vec(id->slh_root.public_key, false);
+
+    const std::string payload = suite + ":" + cert_sha384_hex + ":" + kem_pk_hex + ":" + sig_pk_hex + ":" + slh_pk_hex;
+    auto hsig = crypto::hybrid_sign(id->sig, payload);
+    auto ssig = crypto::slh_dsa_sign(id->slh_root.secret_key, payload);
+    if (!hsig || !ssig) {
+      return std::nullopt;
+    }
+
+    return cnsa2_signed_manifest_t {
+      suite,
+      cert_sha384_hex,
+      kem_pk_hex,
+      sig_pk_hex,
+      slh_pk_hex,
+      concat_hex(hsig->ml_dsa_sig, hsig->ed25519_sig),
+      util::hex_vec(*ssig, false),
+    };
+  }
+
+  std::optional<crypto::aes_t> decapsulate_cnsa2_session_kem(const std::string_view &ct_hex) {
+    const auto sep = ct_hex.find(':');
+    if (sep == std::string_view::npos || sep == 0 || sep + 1 >= ct_hex.size()) {
+      return std::nullopt;
+    }
+    const auto ml_hex = ct_hex.substr(0, sep);
+    const auto x_hex = ct_hex.substr(sep + 1);
+    auto is_even_hex = [](std::string_view s) {
+      return !s.empty() && (s.size() % 2 == 0) &&
+             std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
+    };
+    if (!is_even_hex(ml_hex) || !is_even_hex(x_hex)) {
+      return std::nullopt;
+    }
+    const auto &id = cnsa2_host_identity();
+    if (!id) {
+      return std::nullopt;
+    }
+    auto ml_str = util::from_hex_vec(std::string {ml_hex}, true);
+    auto x_str = util::from_hex_vec(std::string {x_hex}, true);
+    crypto::hybrid_kem_ciphertext_t ct {
+      std::vector<std::uint8_t>(ml_str.begin(), ml_str.end()),
+      std::vector<std::uint8_t>(x_str.begin(), x_str.end()),
+    };
+    return crypto::hybrid_kem_decapsulate(id->kem, ct);
   }
 
   int require_user_creds(const std::string &file) {

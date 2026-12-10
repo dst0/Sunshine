@@ -294,6 +294,8 @@ namespace config {
     std::string file_state;  ///< Path to the persisted Sunshine state file.
 
     std::string external_ip;  ///< External address advertised to clients when configured.
+
+    bool require_cnsa2;  ///< Enforce CNSA 2.0 policy floor (reject 16-byte rikey, plaintext RTSP, and weak legacy certs).
   };
 
   /**
