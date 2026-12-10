@@ -6,11 +6,15 @@
 
 // standard includes
 #include <array>
+#include <optional>
 #include <utility>
+#include <vector>
 
 // lib includes
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
@@ -38,6 +42,11 @@ namespace crypto {
    * @brief Fixed-size SHA-256 digest byte array.
    */
   using sha256_t = std::array<std::uint8_t, SHA256_DIGEST_LENGTH>;
+
+  /**
+   * @brief Fixed-size SHA-384 digest byte array (CNSA 2.0 digest).
+   */
+  using sha384_t = std::array<std::uint8_t, SHA384_DIGEST_LENGTH>;
 
   /**
    * @brief Byte buffer containing AES key material.
@@ -88,6 +97,23 @@ namespace crypto {
   sha256_t hash(const std::string_view &plaintext);
 
   /**
+   * @brief Hashes the given plaintext using SHA-384.
+   * @param plaintext Input byte string.
+   * @return The SHA-384 digest of the plaintext.
+   */
+  sha384_t hash384(const std::string_view &plaintext);
+
+  /**
+   * @brief Derive key material using HKDF-SHA384.
+   * @param ikm Input keying material.
+   * @param salt Optional salt.
+   * @param info Context/domain separation info.
+   * @param out_len Desired output length in bytes.
+   * @return Derived bytes, or empty vector on error.
+   */
+  aes_t hkdf_sha384(const std::string_view &ikm, const std::string_view &salt, const std::string_view &info, std::size_t out_len);
+
+  /**
    * @brief Derive the AES key used by the pairing protocol.
    *
    * @param salt Random salt used when deriving the pairing secret.
@@ -133,6 +159,10 @@ namespace crypto {
    */
   std::vector<uint8_t> sign256(const pkey_t &pkey, const std::string_view &data);
   /**
+   * @brief Sign data with SHA-384.
+   */
+  std::vector<uint8_t> sign384(const pkey_t &pkey, const std::string_view &data);
+  /**
    * @brief Verify a SHA-256 signature with the certificate public key.
    *
    * @param x509 X.509 certificate object or PEM data.
@@ -141,6 +171,10 @@ namespace crypto {
    * @return True when the signature is valid for the supplied data.
    */
   bool verify256(const x509_t &x509, const std::string_view &data, const std::string_view &signature);
+  /**
+   * @brief Verify a SHA-384 signature with the certificate public key.
+   */
+  bool verify384(const x509_t &x509, const std::string_view &data, const std::string_view &signature);
 
   /**
    * @brief Generate a self-signed certificate and private key for Sunshine pairing.
@@ -150,6 +184,110 @@ namespace crypto {
    * @return Parsed or generated OpenSSL object or PEM data.
    */
   creds_t gen_creds(const std::string_view &cn, std::uint32_t key_bits);
+
+  /**
+   * @brief Generate a CNSA-aligned ECDSA P-384 + SHA-384 TLS certificate and private key pair.
+   *
+   * @param cn Common name to place in the generated certificate.
+   * @return PEM-encoded X.509 certificate and ECDSA P-384 private key.
+   */
+  creds_t gen_cnsa2_tls_creds(const std::string_view &cn);
+
+  /**
+   * @brief Raw public/private keypair bytes for PQC and hybrid primitives.
+   */
+  struct raw_keypair_t {
+    std::vector<std::uint8_t> public_key;
+    std::vector<std::uint8_t> secret_key;
+  };
+
+  /**
+   * @brief Hybrid KEM keypair combining ML-KEM-1024 and X25519.
+   */
+  struct hybrid_kem_keypair_t {
+    raw_keypair_t ml_kem_1024;
+    raw_keypair_t x25519;
+  };
+
+  /**
+   * @brief Hybrid KEM ciphertext bundle (ML-KEM-1024 ciphertext + ephemeral X25519 public key).
+   */
+  struct hybrid_kem_ciphertext_t {
+    std::vector<std::uint8_t> ml_kem_ct;
+    std::vector<std::uint8_t> x25519_eph_pub;
+  };
+
+  /**
+   * @brief Hybrid KEM encapsulation result containing ciphertext and 32-byte HKDF-SHA384 shared secret.
+   */
+  struct hybrid_kem_encap_t {
+    hybrid_kem_ciphertext_t ciphertext;
+    aes_t shared_secret;
+  };
+
+  /**
+   * @brief Hybrid signature keypair combining ML-DSA-87 and Ed25519.
+   */
+  struct hybrid_sig_keypair_t {
+    raw_keypair_t ml_dsa_87;
+    raw_keypair_t ed25519;
+  };
+
+  /**
+   * @brief Hybrid signature bundle requiring both ML-DSA-87 and Ed25519 signatures to verify.
+   */
+  struct hybrid_signature_t {
+    std::vector<std::uint8_t> ml_dsa_sig;
+    std::vector<std::uint8_t> ed25519_sig;
+  };
+
+  /** @brief Generate an ML-KEM-1024 + X25519 hybrid KEM keypair. */
+  std::optional<hybrid_kem_keypair_t> gen_hybrid_kem();
+
+  /** @brief Encapsulate to a peer's ML-KEM-1024 + X25519 public keys, deriving 32-byte HKDF-SHA384 secret. */
+  std::optional<hybrid_kem_encap_t> hybrid_kem_encapsulate(
+    const std::vector<std::uint8_t> &ml_kem_pub,
+    const std::vector<std::uint8_t> &x25519_pub
+  );
+
+  /** @brief Decapsulate a hybrid KEM ciphertext bundle, reproducing the 32-byte HKDF-SHA384 secret. */
+  std::optional<aes_t> hybrid_kem_decapsulate(
+    const hybrid_kem_keypair_t &keys,
+    const hybrid_kem_ciphertext_t &ct
+  );
+
+  /** @brief Generate an ML-DSA-87 + Ed25519 hybrid signing keypair. */
+  std::optional<hybrid_sig_keypair_t> gen_hybrid_sig();
+
+  /** @brief Sign a message with both ML-DSA-87 and Ed25519. */
+  std::optional<hybrid_signature_t> hybrid_sign(
+    const hybrid_sig_keypair_t &keys,
+    const std::string_view &message
+  );
+
+  /** @brief Verify a hybrid signature; returns true only if BOTH ML-DSA-87 and Ed25519 verify. */
+  bool hybrid_verify(
+    const std::vector<std::uint8_t> &ml_dsa_pub,
+    const std::vector<std::uint8_t> &ed25519_pub,
+    const std::string_view &message,
+    const hybrid_signature_t &sig
+  );
+
+  /** @brief Generate an SLH-DSA-SHA2-256f (FIPS 205) stateless hash-based root signing keypair. */
+  std::optional<raw_keypair_t> gen_slh_dsa();
+
+  /** @brief Sign a message with SLH-DSA-SHA2-256f (FIPS 205). */
+  std::optional<std::vector<std::uint8_t>> slh_dsa_sign(
+    const std::vector<std::uint8_t> &secret_key_pkcs8,
+    const std::string_view &message
+  );
+
+  /** @brief Verify an SLH-DSA-SHA2-256f (FIPS 205) signature. */
+  bool slh_dsa_verify(
+    const std::vector<std::uint8_t> &public_key,
+    const std::string_view &message,
+    const std::vector<std::uint8_t> &signature
+  );
 
   /**
    * @brief Return the certificate signature bytes using the available OpenSSL length API.

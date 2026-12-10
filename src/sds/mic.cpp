@@ -145,7 +145,7 @@ namespace sds::mic {
   }
 
   std::optional<std::vector<std::uint8_t>> packet_cipher_t::decrypt(std::span<const std::uint8_t> datagram, const header_t &header) {
-    if (_cipher.key.size() != 16 || datagram.size() < HEADER_SIZE + TAG_SIZE) {
+    if ((_cipher.key.size() != 16 && _cipher.key.size() != 32) || datagram.size() < HEADER_SIZE + TAG_SIZE) {
       return std::nullopt;
     }
     auto iv_array = make_iv(header.sequence);
@@ -161,7 +161,7 @@ namespace sds::mic {
   }
 
   std::vector<std::uint8_t> packet_cipher_t::encrypt(std::uint32_t sequence, std::uint32_t timestamp, std::span<const std::uint8_t> opus) {
-    if (_cipher.key.size() != 16) {
+    if (_cipher.key.size() != 16 && _cipher.key.size() != 32) {
       return {};
     }
     auto header = make_header(sequence, timestamp);

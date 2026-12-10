@@ -375,11 +375,30 @@ namespace stream {
 
   // return bytes written on success
   // return -1 on error
-  static inline int encode_audio(bool encrypted, const audio::buffer_t &plaintext, uint8_t *destination, crypto::aes_t &iv, crypto::cipher::cbc_t &cbc) {
+  static inline int encode_audio(
+    bool encrypted,
+    const audio::buffer_t &plaintext,
+    uint8_t *destination,
+    crypto::aes_t &iv,
+    crypto::cipher::cbc_t &cbc,
+    std::optional<crypto::cipher::gcm_t> &gcm
+  ) {
     // If encryption isn't enabled
     if (!encrypted) {
       std::ranges::copy(plaintext, destination);
       return (int) plaintext.size();
+    }
+
+    if (gcm) {
+      crypto::aes_t gcm_iv(12, 0);
+      std::copy_n(iv.begin(), std::min<std::size_t>(4, iv.size()), gcm_iv.begin());
+      gcm_iv[10] = 'H';
+      gcm_iv[11] = 'A';
+      auto cipher_len = gcm->encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &gcm_iv);
+      if (cipher_len < 0) {
+        return -1;
+      }
+      return cipher_len + crypto::cipher::tag_size;
     }
 
     return cbc.encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &iv);
@@ -562,7 +581,8 @@ namespace stream {
     } video;  ///< Video worker thread state for the active stream.
 
     struct {
-      crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for audio-packet encryption.
+      crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for legacy audio-packet encryption.
+      std::optional<crypto::cipher::gcm_t> gcm_cipher;  ///< AES-GCM cipher used when SS_ENC_AUDIO_GCM is negotiated.
       std::string ping_payload;  ///< Payload expected from audio-channel ping packets.
 
       std::uint16_t sequenceNumber;  ///< Next RTP sequence number for an audio packet.
@@ -2010,7 +2030,14 @@ namespace stream {
 
       auto &shards_p = session->audio.shards_p;
 
-      auto bytes = encode_audio(session->config.encryptionFlagsEnabled & SS_ENC_AUDIO, packet_data, shards_p[sequenceNumber % RTPA_DATA_SHARDS], iv, session->audio.cipher);
+      auto bytes = encode_audio(
+        session->config.encryptionFlagsEnabled & SS_ENC_AUDIO,
+        packet_data,
+        shards_p[sequenceNumber % RTPA_DATA_SHARDS],
+        iv,
+        session->audio.cipher,
+        session->audio.gcm_cipher
+      );
       if (bytes < 0) {
         BOOST_LOG(error) << "Couldn't encode audio packet"sv;
         break;
@@ -2605,10 +2632,20 @@ namespace stream {
       session->audio.fec_packet.fecHeader.payloadType = 97;
       session->audio.fec_packet.fecHeader.ssrc = 0;
 
-      session->audio.cipher = crypto::cipher::cbc_t {
-        launch_session.gcm_key,
-        true
-      };
+      if (config.encryptionFlagsEnabled & SS_ENC_AUDIO_GCM) {
+        session->audio.gcm_cipher = crypto::cipher::gcm_t {
+          launch_session.gcm_key,
+          false
+        };
+      } else if (launch_session.gcm_key.size() != 16) {
+        BOOST_LOG(error) << "Refusing 256-bit key without SS_ENC_AUDIO_GCM"sv;
+        return nullptr;
+      } else {
+        session->audio.cipher = crypto::cipher::cbc_t {
+          launch_session.gcm_key,
+          true
+        };
+      }
 
       session->audio.ping_payload = launch_session.av_ping_payload;
       session->audio.avRiKeyId = util::endian::big(*(std::uint32_t *) launch_session.iv.data());

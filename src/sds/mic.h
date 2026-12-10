@@ -102,14 +102,14 @@ namespace sds::mic {
   std::array<std::uint8_t, HEADER_SIZE> make_header(std::uint32_t sequence, std::uint32_t timestamp);
 
   /**
-   * @brief AES-128-GCM packet cipher bound to one session key.
+   * @brief AES-128-GCM / AES-256-GCM packet cipher bound to one session key.
    */
   class packet_cipher_t {
   public:
     /**
      * @brief Create a cipher for the session's remote input key.
      *
-     * @param key 16-byte rikey.
+     * @param key 16-byte or 32-byte rikey.
      */
     explicit packet_cipher_t(const crypto::aes_t &key);
 

@@ -101,3 +101,92 @@ TEST(CryptoTest, CertificateChainRequiresExactPairedIdentity) {
   EXPECT_EQ(certificate_chain.verify(paired_certificate.get()), nullptr);
   EXPECT_NE(certificate_chain.verify(derived_certificate.get()), nullptr);
 }
+
+TEST(CryptoTest, Cnsa2TlsCredsAndSha384SignVerify) {
+  const auto creds = crypto::gen_cnsa2_tls_creds("Sunshine CNSA2 Host");
+  const auto cert = crypto::x509(creds.x509);
+  const auto pkey = crypto::pkey(creds.pkey);
+  ASSERT_NE(cert.get(), nullptr);
+  ASSERT_NE(pkey.get(), nullptr);
+
+  const std::string_view msg = "cnsa2-ecdsa-p384-sha384-payload";
+  const auto sig = crypto::sign384(pkey, msg);
+  ASSERT_FALSE(sig.empty());
+  const std::string_view sig_view {reinterpret_cast<const char *>(sig.data()), sig.size()};
+  EXPECT_TRUE(crypto::verify384(cert, msg, sig_view));
+  EXPECT_FALSE(crypto::verify384(cert, "tampered", sig_view));
+}
+
+TEST(CryptoTest, Aes256GcmRoundTripAndFailClosedKeySizes) {
+  crypto::aes_t key256(32);
+  for (std::size_t i = 0; i < key256.size(); ++i) {
+    key256[i] = static_cast<std::uint8_t>(0xA0 + i);
+  }
+  crypto::aes_t iv(12, 0x07);
+  crypto::cipher::gcm_t gcm {key256, false};
+
+  const std::string_view plaintext = "secure-desktop-stream-aes256-gcm-payload";
+  const std::string_view aad = "header-aad";
+  std::vector<std::uint8_t> tagged(crypto::cipher::tag_size + plaintext.size());
+  ASSERT_EQ(
+    gcm.encrypt(plaintext, tagged.data(), tagged.data() + crypto::cipher::tag_size, &iv, aad),
+    static_cast<int>(plaintext.size())
+  );
+
+  std::vector<std::uint8_t> recovered;
+  ASSERT_EQ(gcm.decrypt(std::string_view {reinterpret_cast<const char *>(tagged.data()), tagged.size()}, recovered, &iv, aad), 0);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(recovered.data()), recovered.size()), plaintext);
+
+  // Tamper tag -> must fail authentication
+  tagged[0] ^= 0xFF;
+  EXPECT_NE(gcm.decrypt(std::string_view {reinterpret_cast<const char *>(tagged.data()), tagged.size()}, recovered, &iv, aad), 0);
+
+  // CBC must refuse 32-byte keys (legacy 128-bit only)
+  crypto::cipher::cbc_t cbc {key256, true};
+  std::vector<std::uint8_t> cbc_out(plaintext.size() + 32);
+  EXPECT_LT(cbc.encrypt(plaintext, cbc_out.data(), &iv), 0);
+}
+
+TEST(CryptoTest, HybridKemMlKem1024X25519AndHybridSigAndSlhDsa) {
+  const auto kem_keys = crypto::gen_hybrid_kem();
+  ASSERT_TRUE(kem_keys.has_value());
+  const auto encap = crypto::hybrid_kem_encapsulate(kem_keys->ml_kem_1024.public_key, kem_keys->x25519.public_key);
+  ASSERT_TRUE(encap.has_value());
+  EXPECT_EQ(encap->shared_secret.size(), 32u);
+
+  const auto decap = crypto::hybrid_kem_decapsulate(*kem_keys, encap->ciphertext);
+  ASSERT_TRUE(decap.has_value());
+  EXPECT_EQ(*decap, encap->shared_secret);
+
+  // Corrupted X25519 ephemeral key must change derived shared secret (ML-KEM-1024 + X25519 binding)
+  auto bad_ct = encap->ciphertext;
+  bad_ct.x25519_eph_pub[0] ^= 0x55;
+  const auto bad_decap = crypto::hybrid_kem_decapsulate(*kem_keys, bad_ct);
+  if (bad_decap.has_value()) {
+    EXPECT_NE(*bad_decap, encap->shared_secret);
+  }
+
+  // Hybrid signature (ML-DSA-87 + Ed25519): both components must verify
+  const auto sig_keys = crypto::gen_hybrid_sig();
+  ASSERT_TRUE(sig_keys.has_value());
+  const std::string_view msg = "cnsa2-pairing-manifest-v2";
+  const auto sig = crypto::hybrid_sign(*sig_keys, msg);
+  ASSERT_TRUE(sig.has_value());
+  EXPECT_TRUE(crypto::hybrid_verify(sig_keys->ml_dsa_87.public_key, sig_keys->ed25519.public_key, msg, *sig));
+
+  auto bad_ed = *sig;
+  bad_ed.ed25519_sig[0] ^= 0x01;
+  EXPECT_FALSE(crypto::hybrid_verify(sig_keys->ml_dsa_87.public_key, sig_keys->ed25519.public_key, msg, bad_ed));
+
+  auto bad_ml = *sig;
+  bad_ml.ml_dsa_sig[0] ^= 0x01;
+  EXPECT_FALSE(crypto::hybrid_verify(sig_keys->ml_dsa_87.public_key, sig_keys->ed25519.public_key, msg, bad_ml));
+
+  // SLH-DSA (FIPS 205) stateless root redundancy
+  const auto slh = crypto::gen_slh_dsa();
+  ASSERT_TRUE(slh.has_value());
+  const auto slh_sig = crypto::slh_dsa_sign(slh->secret_key, msg);
+  ASSERT_TRUE(slh_sig.has_value());
+  EXPECT_TRUE(crypto::slh_dsa_verify(slh->public_key, msg, *slh_sig));
+  EXPECT_FALSE(crypto::slh_dsa_verify(slh->public_key, "tampered-manifest", *slh_sig));
+}

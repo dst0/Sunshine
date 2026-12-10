@@ -641,7 +641,11 @@ namespace http {
     fs::path pkey_path = pkey;
     fs::path cert_path = cert;
 
-    auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
+    auto creds = crypto::gen_cnsa2_tls_creds("Sunshine Gamestream Host"sv);
+    if (creds.x509.empty() || creds.pkey.empty()) {
+      BOOST_LOG(error) << "Couldn't generate CNSA 2.0 TLS credentials"sv;
+      return -1;
+    }
 
     auto pkey_dir = pkey_path;
     auto cert_dir = cert_path;

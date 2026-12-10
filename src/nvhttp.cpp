@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -735,7 +736,15 @@ namespace nvhttp {
 
     launch_session->id = ++session_id_counter;
 
-    auto rikey = util::from_hex_vec(get_arg(args, "rikey"), true);
+    const auto rikey_arg = get_arg(args, "rikey");
+    if ((rikey_arg.size() != 32 && rikey_arg.size() != 64) ||
+        !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+      return nullptr;
+    }
+    auto rikey = util::from_hex_vec(rikey_arg, true);
+    if (rikey.size() != 16 && rikey.size() != 32) {
+      return nullptr;
+    }
     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
 
     launch_session->host_audio = host_audio;
@@ -2298,6 +2307,15 @@ namespace nvhttp {
       return;
     }
 
+    if (const auto rikey_arg = get_arg(args, "rikey");
+        (rikey_arg.size() != 32 && rikey_arg.size() != 64) ||
+        !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid rikey parameter length");
+      return;
+    }
+
     if (const auto surround_it = args.find("surroundParams"); surround_it != args.end() && !surround_it->second.empty() && !is_valid_surround_params_value(surround_it->second)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -2339,6 +2357,12 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args, *client);
+    if (!launch_session) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid launch session parameters");
+      return;
+    }
 
     std::string_view chroma_error;
     if (!validate_pre_probe_packed_chroma(sds_chroma_mode, *launch_session, chroma_error)) {
@@ -2523,6 +2547,15 @@ namespace nvhttp {
       return;
     }
 
+    if (const auto rikey_arg = get_arg(args, "rikey");
+        (rikey_arg.size() != 32 && rikey_arg.size() != 64) ||
+        !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid rikey parameter length");
+      return;
+    }
+
     if (const auto surround_it = args.find("surroundParams"); surround_it != args.end() && !surround_it->second.empty() && !is_valid_surround_params_value(surround_it->second)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -2559,6 +2592,12 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args, *client);
+    if (!launch_session) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid launch session parameters");
+      return;
+    }
 
     std::string_view chroma_error;
     if (!validate_pre_probe_packed_chroma(sds_chroma_mode, *launch_session, chroma_error)) {

@@ -12,3 +12,10 @@
 extern "C" {
 #include <moonlight-common-c/src/Limelight-internal.h>
 }
+
+#ifndef SS_ENC_AES_256_GCM
+#define SS_ENC_AES_256_GCM 0x08
+#endif
+#ifndef SS_ENC_AUDIO_GCM
+#define SS_ENC_AUDIO_GCM 0x10
+#endif

@@ -1067,8 +1067,11 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.featureFlags:" << feature_flags << std::endl;
 
     // Always request new control stream encryption if the client supports it
-    uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
-    uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2;
+    uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO | SS_ENC_AUDIO_GCM | SS_ENC_AES_256_GCM;
+    uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO_GCM;
+    if (session.gcm_key.size() == 32) {
+      encryption_flags_requested |= SS_ENC_AES_256_GCM;
+    }
 
     // Determine the encryption desired for this remote endpoint
     if (auto encryption_mode = net::encryption_mode_for_address(sock.remote_endpoint().address()); encryption_mode != config::ENCRYPTION_MODE_NEVER) {
@@ -1078,7 +1081,7 @@ namespace rtsp_stream {
       // If it's mandatory, also request it to enable use if the client
       // didn't explicitly opt in, but it otherwise has support.
       if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
-        encryption_flags_requested |= SS_ENC_VIDEO | SS_ENC_AUDIO;
+        encryption_flags_requested |= SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AUDIO_GCM;
       }
     }
 
@@ -1465,7 +1468,7 @@ namespace rtsp_stream {
 
     // Check that any required encryption is enabled
     auto encryption_mode = net::encryption_mode_for_address(sock.remote_endpoint().address());
-    if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY && (config.encryptionFlagsEnabled & (SS_ENC_VIDEO | SS_ENC_AUDIO)) != (SS_ENC_VIDEO | SS_ENC_AUDIO)) {
+    if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY && (config.encryptionFlagsEnabled & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) != (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
 
       if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
@@ -1475,7 +1478,48 @@ namespace rtsp_stream {
       return;
     }
 
+    constexpr std::uint32_t cnsa2_required_flags =
+      SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
+    if (session.gcm_key.size() == 32 &&
+        (config.encryptionFlagsEnabled & cnsa2_required_flags) != cnsa2_required_flags) {
+      BOOST_LOG(error) << "Rejecting downgrade of 256-bit CNSA 2.0 session without full AES-256-GCM encryption flags"sv;
+
+      if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
+        video::clear_session_packed_ycocgr_mode();
+      }
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+
+    if ((config.encryptionFlagsEnabled & SS_ENC_AES_256_GCM) && session.gcm_key.size() != 32) {
+      BOOST_LOG(error) << "Rejecting SS_ENC_AES_256_GCM without a 32-byte session key"sv;
+
+      if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
+        video::clear_session_packed_ycocgr_mode();
+      }
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+
+    if ((config.encryptionFlagsEnabled & SS_ENC_AUDIO_GCM) && !(config.encryptionFlagsEnabled & SS_ENC_AUDIO)) {
+      BOOST_LOG(error) << "Rejecting SS_ENC_AUDIO_GCM without SS_ENC_AUDIO"sv;
+
+      if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
+        video::clear_session_packed_ycocgr_mode();
+      }
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+
     auto stream_session = stream::session::alloc(config, session);
+    if (!stream_session) {
+      BOOST_LOG(error) << "Failed to allocate streaming session (invalid cryptographic configuration)"sv;
+      if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
+        video::clear_session_packed_ycocgr_mode();
+      }
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
     rtsp_server->insert(stream_session);
 
     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
