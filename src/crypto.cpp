@@ -850,10 +850,10 @@ namespace crypto {
         return std::nullopt;
       }
       md_ctx_t ctx {EVP_MD_CTX_new()};
-      OSSL_PARAM params[2];
       const OSSL_PARAM *params_ptr = nullptr;
-      if (!context_string.empty()) {
 #ifdef OSSL_SIGNATURE_PARAM_CONTEXT_STRING
+      OSSL_PARAM params[2];
+      if (!context_string.empty()) {
         params[0] = OSSL_PARAM_construct_octet_string(
           OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
           const_cast<char *>(context_string.data()),
@@ -861,11 +861,13 @@ namespace crypto {
         );
         params[1] = OSSL_PARAM_construct_end();
         params_ptr = params;
+      }
 #else
+      if (!context_string.empty()) {
         // OpenSSL before 3.5 has no signature context strings (and no ML-DSA or SLH-DSA): fail closed.
         return std::nullopt;
-#endif
       }
+#endif
       if (!ctx || EVP_DigestSignInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pkey, params_ptr) != 1) {
         return std::nullopt;
       }
@@ -896,10 +898,10 @@ namespace crypto {
         return false;
       }
       md_ctx_t ctx {EVP_MD_CTX_new()};
-      OSSL_PARAM params[2];
       const OSSL_PARAM *params_ptr = nullptr;
-      if (!context_string.empty()) {
 #ifdef OSSL_SIGNATURE_PARAM_CONTEXT_STRING
+      OSSL_PARAM params[2];
+      if (!context_string.empty()) {
         params[0] = OSSL_PARAM_construct_octet_string(
           OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
           const_cast<char *>(context_string.data()),
@@ -907,11 +909,13 @@ namespace crypto {
         );
         params[1] = OSSL_PARAM_construct_end();
         params_ptr = params;
+      }
 #else
+      if (!context_string.empty()) {
         // OpenSSL before 3.5 has no signature context strings (and no ML-DSA or SLH-DSA): fail closed.
         return false;
-#endif
       }
+#endif
       if (!ctx || EVP_DigestVerifyInit_ex(ctx.get(), nullptr, nullptr, nullptr, nullptr, pko.get(), params_ptr) != 1) {
         return false;
       }
