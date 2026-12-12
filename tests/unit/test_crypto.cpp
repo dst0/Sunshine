@@ -7,6 +7,8 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -198,4 +200,38 @@ TEST(CryptoTest, HybridKemMlKem1024X25519AndHybridSigAndSlhDsa) {
   EXPECT_NE(channel_keys->video_key, channel_keys->audio_key);
   EXPECT_NE(channel_keys->audio_key, channel_keys->mic_key);
   EXPECT_NE(channel_keys->mic_key, channel_keys->rtsp_key);
+}
+
+namespace {
+  std::string bytes_from(int first, int count) {
+    std::string out;
+    for (int i = 0; i < count; ++i) {
+      out.push_back(static_cast<char>(first + i));
+    }
+    return out;
+  }
+
+  std::vector<std::uint8_t> from_hex(std::string_view hex) {
+    std::vector<std::uint8_t> out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+      out.push_back(static_cast<std::uint8_t>(std::stoi(std::string {hex.substr(i, 2)}, nullptr, 16)));
+    }
+    return out;
+  }
+
+  std::vector<std::uint8_t> bytes_of(const crypto::aes_t &key) {
+    return {key.begin(), key.end()};
+  }
+}  // namespace
+
+TEST(CryptoTest, HkdfSha384MatchesReferenceAndFailsClosed) {
+  // Reference values from an independent RFC 5869 HKDF implementation over HMAC-SHA384.
+  const auto okm = crypto::hkdf_sha384(bytes_from(0x00, 22), bytes_from(0x00, 13), bytes_from(0xf0, 10), 42);
+  EXPECT_EQ(bytes_of(okm), from_hex("3013dab1c29108038a86a8f75fc96317cdee1fed005487310c8575e9f2c1e0d07d047ab84d0e8332e13f"));
+
+  const auto no_salt = crypto::hkdf_sha384("sds-ikm", "", "sds-info", 32);
+  EXPECT_EQ(bytes_of(no_salt), from_hex("4ced1b72a825f39f787953da71ddbf4e9b726a6285f70f9a6e9823496c84c9e0"));
+
+  EXPECT_TRUE(crypto::hkdf_sha384("sds-ikm", "salt", "info", 0).empty());
+  EXPECT_NE(bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-a", 32)), bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-b", 32)));
 }

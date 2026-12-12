@@ -497,7 +497,7 @@ namespace crypto {
     }
     params[idx] = OSSL_PARAM_construct_end();
 
-    aes_t out(out_len);
+    out.resize(out_len);
     if (EVP_KDF_derive(kctx, out.data(), out.size(), params) != 1) {
       out.cleanse();
     }
