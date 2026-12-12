@@ -10,6 +10,8 @@
 
   // standard includes
   #include <chrono>
+  #include <string>
+  #include <string_view>
   #include <vector>
 
   // lib includes
@@ -36,6 +38,8 @@ namespace platf {
      * @param userdata Alarm receiving the translated result.
      */
     void success_cb(pa_context *, int status, void *userdata);
+
+    std::string host_sink_name(std::string_view default_sink);
   }  // namespace pa
 }  // namespace platf
 
@@ -153,6 +157,41 @@ TEST(LinuxAudioCallbackTest, TranslatesSuccessAndFailureWithoutContext) {
     ASSERT_TRUE(alarm.status().has_value());
     EXPECT_EQ(*alarm.status(), status == 0 ? 1 : 0);
   }
+}
+
+/**
+ * @brief A real default sink is remembered so it can be restored after the stream.
+ */
+TEST(LinuxAudioHostSink, RealDefaultSinkIsKept) {
+  EXPECT_EQ(platf::pa::host_sink_name("alsa_output.pci-0000_03_00.1.hdmi-stereo"), "alsa_output.pci-0000_03_00.1.hdmi-stereo");
+  EXPECT_EQ(platf::pa::host_sink_name("sink-sunshine-stereo"), "sink-sunshine-stereo");
+}
+
+/**
+ * @brief The fallback "Dummy Output" is not a host sink.
+ *
+ * WirePlumber and PulseAudio's module-always-sink create `auto_null` only while no other sink
+ * exists and remove it as soon as Sunshine's virtual sinks appear. Remembering it made every
+ * disconnect fail with "Couldn't set default-sink [auto_null]: No such entity".
+ */
+TEST(LinuxAudioHostSink, PlaceholderSinkIsNotAHostSink) {
+  EXPECT_EQ(platf::pa::host_sink_name("auto_null"), "");
+}
+
+/**
+ * @brief No default sink stays no host sink.
+ */
+TEST(LinuxAudioHostSink, EmptyDefaultSinkStaysEmpty) {
+  EXPECT_EQ(platf::pa::host_sink_name(""), "");
+}
+
+/**
+ * @brief Only the exact placeholder name is dropped.
+ */
+TEST(LinuxAudioHostSink, NamesThatOnlyResembleThePlaceholderAreKept) {
+  EXPECT_EQ(platf::pa::host_sink_name("auto_null.monitor"), "auto_null.monitor");
+  EXPECT_EQ(platf::pa::host_sink_name("my_auto_null"), "my_auto_null");
+  EXPECT_EQ(platf::pa::host_sink_name("AUTO_NULL"), "AUTO_NULL");
 }
 
 #endif  // __linux__
