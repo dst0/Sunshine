@@ -13,6 +13,7 @@
 #include <vector>
 
 // lib includes
+#include <openssl/evp.h>
 #include <openssl/x509.h>
 
 // local includes
@@ -149,7 +150,41 @@ TEST(CryptoTest, Aes256GcmRoundTripAndFailClosedKeySizes) {
   EXPECT_LT(cbc.encrypt(plaintext, cbc_out.data(), &iv), 0);
 }
 
+namespace {
+  /**
+   * @brief Whether the OpenSSL in use provides ML-KEM-1024, ML-DSA-87 and SLH-DSA (OpenSSL 3.5+).
+   */
+  bool openssl_has_pqc() {
+    bool available = true;
+    for (const char *name : {"ML-KEM-1024", "ML-DSA-87", "SLH-DSA-SHA2-256f"}) {
+      EVP_KEYMGMT *keymgmt = EVP_KEYMGMT_fetch(nullptr, name, nullptr);
+      available = available && keymgmt != nullptr;
+      EVP_KEYMGMT_free(keymgmt);
+    }
+    return available;
+  }
+}  // namespace
+
+TEST(CryptoTest, PostQuantumPrimitivesFailClosedWithoutOpenSslSupport) {
+  if (openssl_has_pqc()) {
+    // Covered by HybridKemMlKem1024X25519AndHybridSigAndSlhDsa on this OpenSSL.
+    EXPECT_TRUE(crypto::gen_hybrid_kem().has_value());
+    return;
+  }
+  // OpenSSL older than 3.5 (for example Ubuntu 22.04): nothing may fall back to a weaker scheme.
+  EXPECT_FALSE(crypto::gen_hybrid_kem().has_value());
+  EXPECT_FALSE(crypto::gen_hybrid_sig().has_value());
+  EXPECT_FALSE(crypto::gen_slh_dsa().has_value());
+  EXPECT_FALSE(crypto::slh_dsa_verify(std::vector<std::uint8_t>(64, 1), "manifest", std::vector<std::uint8_t>(64, 2)));
+  EXPECT_FALSE(crypto::hybrid_kem_encapsulate(std::vector<std::uint8_t>(1568, 1), std::vector<std::uint8_t>(32, 2)).has_value());
+}
+
 TEST(CryptoTest, HybridKemMlKem1024X25519AndHybridSigAndSlhDsa) {
+  if (!openssl_has_pqc()) {
+    // Checked by PostQuantumPrimitivesFailClosedWithoutOpenSslSupport on this OpenSSL.
+    EXPECT_FALSE(crypto::gen_hybrid_kem().has_value());
+    return;
+  }
   const auto kem_keys = crypto::gen_hybrid_kem();
   ASSERT_TRUE(kem_keys.has_value());
   const auto encap = crypto::hybrid_kem_encapsulate(kem_keys->ml_kem_1024.public_key, kem_keys->x25519.public_key);
@@ -233,5 +268,16 @@ TEST(CryptoTest, HkdfSha384MatchesReferenceAndFailsClosed) {
   EXPECT_EQ(bytes_of(no_salt), from_hex("4ced1b72a825f39f787953da71ddbf4e9b726a6285f70f9a6e9823496c84c9e0"));
 
   EXPECT_TRUE(crypto::hkdf_sha384("sds-ikm", "salt", "info", 0).empty());
+
+  crypto::aes_t master;
+  master.assign(32, 0x42);
+  const auto keys = crypto::derive_session_stream_keys(master, "salt-01");
+  ASSERT_TRUE(keys.has_value());
+  EXPECT_EQ(keys->rtsp_key.size(), 32u);
+  EXPECT_NE(bytes_of(keys->control_key), bytes_of(keys->video_key));
+  EXPECT_NE(bytes_of(keys->audio_key), bytes_of(keys->mic_key));
+  crypto::aes_t short_master;
+  short_master.assign(16, 0x42);
+  EXPECT_FALSE(crypto::derive_session_stream_keys(short_master, "salt-01").has_value());
   EXPECT_NE(bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-a", 32)), bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-b", 32)));
 }
