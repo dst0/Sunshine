@@ -163,8 +163,9 @@ TEST(ConstructorContracts, SharedPointersSupportExplicitBooleanChecks) {
 }
 
 TEST(ConstructorContracts, ExplicitCipherConstructionKeepsEncryptionWorking) {
-  const crypto::aes_t key {16};
-  crypto::aes_t iv {16};
+  // Parentheses: braces would build a one-byte buffer holding the value 16.
+  const crypto::aes_t key(16, 0x01);
+  crypto::aes_t iv(16, 0x02);
   constexpr std::string_view plaintext = "0123456789abcdef";
   crypto::cipher::ecb_t ecb {key, false};
   crypto::cipher::cbc_t cbc {key, false};
@@ -180,6 +181,10 @@ TEST(ConstructorContracts, ExplicitCipherConstructionKeepsEncryptionWorking) {
   EXPECT_EQ((std::string {decrypted.begin(), decrypted.end()}), plaintext);
   EXPECT_EQ(cbc.encrypt(plaintext, cipher.data(), &iv), plaintext.size());
   EXPECT_EQ(gcm.encrypt(plaintext, tag.data(), cipher.data(), &iv), plaintext.size());
+
+  // A key of the wrong length is refused instead of being read past its end.
+  crypto::cipher::cbc_t short_key_cbc {crypto::aes_t(1, 0x10), false};
+  EXPECT_EQ(short_key_cbc.encrypt(plaintext, cipher.data(), &iv), -1);
 }
 
 #ifdef _WIN32
