@@ -522,11 +522,7 @@ namespace crypto {
     keys.audio_key = hkdf_sha384(ikm, session_salt, "sds-stream-audio-v2", 32);
     keys.mic_key = hkdf_sha384(ikm, session_salt, "sds-stream-mic-v2", 32);
     keys.rtsp_key = hkdf_sha384(ikm, session_salt, "sds-stream-rtsp-v2", 32);
-    if (keys.control_key.size() != 32 ||
-        keys.video_key.size() != 32 ||
-        keys.audio_key.size() != 32 ||
-        keys.mic_key.size() != 32 ||
-        keys.rtsp_key.size() != 32) {
+    if (keys.control_key.size() != 32 || keys.video_key.size() != 32 || keys.audio_key.size() != 32 || keys.mic_key.size() != 32 || keys.rtsp_key.size() != 32) {
       return std::nullopt;
     }
     return keys;
@@ -721,11 +717,7 @@ namespace crypto {
     constexpr auto year = 60 * 60 * 24 * 365;
     asn1_string_t not_before {ASN1_STRING_dup(X509_get0_notBefore(x509.get()))};
     asn1_string_t not_after {ASN1_STRING_dup(X509_get0_notAfter(x509.get()))};
-    if (!not_before || !not_after ||
-        X509_gmtime_adj(not_before.get(), 0) == nullptr ||
-        X509_gmtime_adj(not_after.get(), 20 * year) == nullptr ||
-        X509_set1_notBefore(x509.get(), not_before.get()) != 1 ||
-        X509_set1_notAfter(x509.get(), not_after.get()) != 1) {
+    if (!not_before || !not_after || X509_gmtime_adj(not_before.get(), 0) == nullptr || X509_gmtime_adj(not_after.get(), 20 * year) == nullptr || X509_set1_notBefore(x509.get(), not_before.get()) != 1 || X509_set1_notAfter(x509.get(), not_after.get()) != 1) {
       return {};
     }
 
@@ -733,9 +725,7 @@ namespace crypto {
       return {};
     }
 
-    if (X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const std::uint8_t *>(cn.data()), (int) cn.size(), -1, 0) != 1 ||
-        X509_set_subject_name(x509.get(), name.get()) != 1 ||
-        X509_set_issuer_name(x509.get(), name.get()) != 1) {
+    if (X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const std::uint8_t *>(cn.data()), (int) cn.size(), -1, 0) != 1 || X509_set_subject_name(x509.get(), name.get()) != 1 || X509_set_issuer_name(x509.get(), name.get()) != 1) {
       return {};
     }
 

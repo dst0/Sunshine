@@ -85,6 +85,7 @@ namespace crypto {
       }
     }
   };
+
   /**
    * @brief Owning pointer for an OpenSSL X.509 certificate.
    */
@@ -253,10 +254,12 @@ namespace crypto {
     std::vector<std::uint8_t> secret_key;
 
     raw_keypair_t() = default;
+
     raw_keypair_t(std::vector<std::uint8_t> pub, std::vector<std::uint8_t> sec):
         public_key(std::move(pub)),
         secret_key(std::move(sec)) {
     }
+
     raw_keypair_t(const raw_keypair_t &) = default;
     raw_keypair_t(raw_keypair_t &&) noexcept = default;
 

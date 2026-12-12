@@ -737,8 +737,9 @@ namespace nvhttp {
     launch_session->id = ++session_id_counter;
 
     const auto rikey_arg = get_arg(args, "rikey");
-    if ((rikey_arg.size() != 32 && rikey_arg.size() != 64) ||
-        !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+    if ((rikey_arg.size() != 32 && rikey_arg.size() != 64) || !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) {
+          return std::isxdigit(ch) != 0;
+        })) {
       return nullptr;
     }
     auto rikey = util::from_hex_vec(rikey_arg, true);
@@ -834,8 +835,7 @@ namespace nvhttp {
     auto prepend_iv_p = (uint8_t *) &prepend_iv;
     std::copy(prepend_iv_p, prepend_iv_p + sizeof(prepend_iv), std::begin(launch_session->iv));
 
-    if (launch_session->gcm_key.size() == 32 &&
-        (get_arg(args, "sdsChannelKdf", "0") == "1" || args.contains("sdsKemCt"))) {
+    if (launch_session->gcm_key.size() == 32 && (get_arg(args, "sdsChannelKdf", "0") == "1" || args.contains("sdsKemCt"))) {
       launch_session->channel_keys = crypto::derive_session_stream_keys(
         launch_session->gcm_key,
         std::string_view {reinterpret_cast<const char *>(launch_session->iv.data()), sizeof(prepend_iv)}
@@ -2359,9 +2359,9 @@ namespace nvhttp {
       return;
     }
 
-    if (const auto rikey_arg = get_arg(args, "rikey");
-        (rikey_arg.size() != 32 && rikey_arg.size() != 64) ||
-        !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+    if (const auto rikey_arg = get_arg(args, "rikey"); (rikey_arg.size() != 32 && rikey_arg.size() != 64) || !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) {
+                                                         return std::isxdigit(ch) != 0;
+                                                       })) {
       tree.put("root.gamesession", 0);
       tree.put("root.<xmlattr>.status_code", 400);
       tree.put("root.<xmlattr>.status_message", "Invalid rikey parameter length");
@@ -2500,8 +2500,7 @@ namespace nvhttp {
     }
 
     auto encryption_mode = net::encryption_mode_for_address(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
-    if ((!launch_session->rtsp_cipher && (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2)) ||
-        (config::nvhttp.require_cnsa2 && launch_session->gcm_key.size() != 32)) {
+    if ((!launch_session->rtsp_cipher && (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2)) || (config::nvhttp.require_cnsa2 && launch_session->gcm_key.size() != 32)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory/CNSA 2.0 encryption requirement"sv;
 
       tree.put("root.<xmlattr>.status_code", 403);
@@ -2600,9 +2599,9 @@ namespace nvhttp {
       return;
     }
 
-    if (const auto rikey_arg = get_arg(args, "rikey");
-        (rikey_arg.size() != 32 && rikey_arg.size() != 64) ||
-        !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+    if (const auto rikey_arg = get_arg(args, "rikey"); (rikey_arg.size() != 32 && rikey_arg.size() != 64) || !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) {
+                                                         return std::isxdigit(ch) != 0;
+                                                       })) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
       tree.put("root.<xmlattr>.status_message", "Invalid rikey parameter length");
@@ -2733,8 +2732,7 @@ namespace nvhttp {
     }
 
     auto encryption_mode = net::encryption_mode_for_address(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
-    if ((!launch_session->rtsp_cipher && (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2)) ||
-        (config::nvhttp.require_cnsa2 && launch_session->gcm_key.size() != 32)) {
+    if ((!launch_session->rtsp_cipher && (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2)) || (config::nvhttp.require_cnsa2 && launch_session->gcm_key.size() != 32)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory/CNSA 2.0 encryption requirement"sv;
 
       tree.put("root.<xmlattr>.status_code", 403);

@@ -171,7 +171,9 @@ namespace http {
     const auto x_hex = ct_hex.substr(sep + 1);
     auto is_even_hex = [](std::string_view s) {
       return !s.empty() && (s.size() % 2 == 0) &&
-             std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
+             std::all_of(s.begin(), s.end(), [](unsigned char c) {
+               return std::isxdigit(c) != 0;
+             });
     };
     if (!is_even_hex(ml_hex) || !is_even_hex(x_hex)) {
       return std::nullopt;

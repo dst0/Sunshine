@@ -1480,8 +1480,7 @@ namespace rtsp_stream {
 
     constexpr std::uint32_t cnsa2_required_flags =
       SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_AES_256_GCM | SS_ENC_AUDIO_GCM;
-    if ((session.gcm_key.size() == 32 || config::nvhttp.require_cnsa2) &&
-        (config.encryptionFlagsEnabled & cnsa2_required_flags) != cnsa2_required_flags) {
+    if ((session.gcm_key.size() == 32 || config::nvhttp.require_cnsa2) && (config.encryptionFlagsEnabled & cnsa2_required_flags) != cnsa2_required_flags) {
       BOOST_LOG(error) << "Rejecting downgrade of 256-bit CNSA 2.0 session without full AES-256-GCM encryption flags"sv;
 
       if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
