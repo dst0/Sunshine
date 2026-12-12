@@ -168,6 +168,14 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
       <div class="form-text">{{ $t('config.wan_encryption_mode_desc') }}</div>
     </div>
 
+    <!-- Require CNSA 2.0 -->
+    <Checkbox class="mb-3"
+              id="require_cnsa2"
+              locale-prefix="config"
+              v-model="config.require_cnsa2"
+              default="false"
+    ></Checkbox>
+
     <!-- Ping Timeout -->
     <div class="mb-3">
       <label for="ping_timeout" class="form-label">{{ $t('config.ping_timeout') }}</label>

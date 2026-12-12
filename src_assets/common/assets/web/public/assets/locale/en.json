@@ -463,6 +463,8 @@
     "qsv_preset_veryfast": "fastest (lowest quality)",
     "qsv_slow_hevc": "Allow Slow HEVC Encoding",
     "qsv_slow_hevc_desc": "This can enable HEVC encoding on older Intel GPUs, at the cost of higher GPU usage and worse performance.",
+    "require_cnsa2": "Require CNSA 2.0 Clients",
+    "require_cnsa2_desc": "Refuse clients that do not meet the CNSA 2.0 floor: 32-byte session keys, encrypted RTSP, and no host certificate weaker than ECDSA P-384 or RSA-3072. Clients that cannot meet it are disconnected; an older host certificate stops Sunshine from starting until it is regenerated and clients are paired again.",
     "restart_note": "Sunshine is restarting to apply changes.",
     "search_options": "Search configuration options...",
     "stream_audio": "Stream Audio",

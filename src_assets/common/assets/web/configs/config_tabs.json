@@ -83,6 +83,7 @@
       "external_ip": "",
       "lan_encryption_mode": 2,
       "wan_encryption_mode": 2,
+      "require_cnsa2": "disabled",
       "ping_timeout": 10000,
       "packetsize": 0,
       "dscp_tagging": "enabled"
