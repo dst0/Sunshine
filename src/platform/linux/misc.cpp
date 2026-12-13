@@ -1242,8 +1242,8 @@ namespace platf {
       if (env == nullptr || *env == '\0') {
         return {};
       }
-      if (!validate_display_switch_cmd(env)) {
-        BOOST_LOG(warning) << "Ignoring unsafe SUNSHINE_DISPLAY_SWITCH_CMD path [" << env << ']';
+      if (const auto problem = display_switch_cmd_problem(env); !problem.empty()) {
+        BOOST_LOG(warning) << "Ignoring unsafe SUNSHINE_DISPLAY_SWITCH_CMD path [" << env << "]: " << problem;
         return {};
       }
       return std::string {env};
@@ -1254,7 +1254,15 @@ namespace platf {
       if (env == nullptr || *env == '\0') {
         return false;
       }
-      return validate_display_switch_cmd(env);
+      const auto problem = display_switch_cmd_problem(env);
+      if (!problem.empty()) {
+        // Hosts call this for every serverinfo request; say once why only one backend is offered.
+        static std::once_flag logged;
+        std::call_once(logged, [&]() {
+          BOOST_LOG(warning) << "Display backend switching is disabled: SUNSHINE_DISPLAY_SWITCH_CMD [" << env << "] is unusable: " << problem;
+        });
+      }
+      return problem.empty();
     }
 
     void reload_x11_env_from_env_var() {
@@ -1295,39 +1303,81 @@ namespace platf {
     return true;
   }
 
-  bool validate_display_switch_cmd_metadata(const struct stat &lst, const struct stat &st) {
+  std::string display_switch_cmd_file_problem(const struct stat &lst, const struct stat &st, uid_t service_uid) {
     if (S_ISLNK(lst.st_mode)) {
-      return false;
+      return "it is a symlink";
     }
     if (!S_ISREG(st.st_mode)) {
-      return false;
+      return "it is not a regular file";
     }
-    if (st.st_uid != 0) {
-      return false;
+    if (st.st_uid != 0 && st.st_uid != service_uid) {
+      std::string problem = "it is owned by uid " + std::to_string(st.st_uid) + ", not by root or by the service user (uid " +
+                            std::to_string(service_uid) + ")";
+      // 65534 is the kernel's default overflow uid: an owner that is not mapped into this user namespace.
+      if (st.st_uid == 65534) {
+        problem +=
+          "; Sunshine probably runs in a user namespace (a systemd user unit with InaccessiblePaths= or "
+          "PrivateUsers=), where root-owned files appear as nobody, so install the script owned by uid " +
+          std::to_string(service_uid);
+      }
+      return problem;
     }
     if ((st.st_mode & 0022) != 0) {
-      return false;
+      return "it is group or world writable";
     }
     if ((st.st_mode & 0111) == 0) {
-      return false;
+      return "it is not executable";
     }
-    return true;
+    return {};
   }
 
-  bool validate_display_switch_cmd(std::string_view cmd) {
+  bool validate_display_switch_cmd_metadata(const struct stat &lst, const struct stat &st, uid_t service_uid) {
+    return display_switch_cmd_file_problem(lst, st, service_uid).empty();
+  }
+
+  std::string display_switch_cmd_dir_problem(const std::string &dir, const struct stat &st) {
+    if (!S_ISDIR(st.st_mode)) {
+      return dir + " is not a directory";
+    }
+    if ((st.st_mode & 0022) != 0) {
+      return "directory " + dir + " is group or world writable, so others could replace the script";
+    }
+    return {};
+  }
+
+  std::string display_switch_cmd_problem(std::string_view cmd) {
     if (!validate_display_switch_cmd_path_syntax(cmd)) {
-      return false;
+      return "the path must be absolute, without \"..\", whitespace, control characters or backslashes";
     }
     const std::string path {cmd};
     struct stat lst {};
     if (::lstat(path.c_str(), &lst) != 0) {
-      return false;
+      return std::string {"lstat failed: "} + std::strerror(errno);
     }
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) {
-      return false;
+      return std::string {"stat failed: "} + std::strerror(errno);
     }
-    return validate_display_switch_cmd_metadata(lst, st);
+    if (auto problem = display_switch_cmd_file_problem(lst, st, ::geteuid()); !problem.empty()) {
+      return problem;
+    }
+    for (auto dir = std::filesystem::path {path}.parent_path();; dir = dir.parent_path()) {
+      struct stat dir_st {};
+      if (::stat(dir.c_str(), &dir_st) != 0) {
+        return "stat failed for directory " + dir.string() + ": " + std::strerror(errno);
+      }
+      if (auto problem = display_switch_cmd_dir_problem(dir.string(), dir_st); !problem.empty()) {
+        return problem;
+      }
+      if (dir == dir.root_path() || dir.parent_path() == dir) {
+        break;
+      }
+    }
+    return {};
+  }
+
+  bool validate_display_switch_cmd(std::string_view cmd) {
+    return display_switch_cmd_problem(cmd).empty();
   }
 
   x11_env_vars_t parse_x11_env_content(std::string_view content) {
