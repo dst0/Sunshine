@@ -1,5 +1,6 @@
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
@@ -31,7 +32,7 @@ pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to open certificate file '{}': {e}", path.display()))?;
     let mut reader = BufReader::new(file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse certificate PEM '{}': {e}", path.display()))?;
     if certs.is_empty() {
@@ -44,9 +45,10 @@ pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to open private key file '{}': {e}", path.display()))?;
     let mut reader = BufReader::new(file);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| format!("failed to parse private key PEM '{}': {e}", path.display()))?
-        .ok_or_else(|| format!("no private key found in '{}'", path.display()))
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| match e {
+        PemError::NoItemsFound => format!("no private key found in '{}'", path.display()),
+        e => format!("failed to parse private key PEM '{}': {e}", path.display()),
+    })
 }
 
 /// Mandatory client-certificate verifier for Sunshine GameStream mTLS.
@@ -267,4 +269,94 @@ pub fn build_client_config(
 
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod pem_loading_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_file(name: &str, contents: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sds-http-rs-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn generated() -> (String, String) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        (ck.cert.pem(), ck.key_pair.serialize_pem())
+    }
+
+    #[test]
+    fn load_certs_reads_every_certificate_and_skips_other_blocks() {
+        let (cert, key) = generated();
+        let path = temp_file("chain.pem", &format!("{key}{cert}{cert}"));
+        assert_eq!(load_certs(&path).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn load_certs_rejects_a_file_without_certificates() {
+        let (_, key) = generated();
+        let path = temp_file("only-key.pem", &key);
+        assert!(load_certs(&path)
+            .unwrap_err()
+            .contains("no certificates found"));
+    }
+
+    #[test]
+    fn load_certs_rejects_malformed_pem() {
+        let path = temp_file(
+            "bad-cert.pem",
+            "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n",
+        );
+        assert!(load_certs(&path)
+            .unwrap_err()
+            .contains("failed to parse certificate PEM"));
+    }
+
+    #[test]
+    fn load_certs_reports_a_missing_file() {
+        let path = std::env::temp_dir().join("sds-http-rs-pem-missing.pem");
+        assert!(load_certs(&path)
+            .unwrap_err()
+            .contains("failed to open certificate file"));
+    }
+
+    #[test]
+    fn load_private_key_reads_a_key_after_a_certificate() {
+        let (cert, key) = generated();
+        let path = temp_file("cert-then-key.pem", &format!("{cert}{key}"));
+        assert!(load_private_key(&path).is_ok());
+    }
+
+    #[test]
+    fn load_private_key_rejects_a_file_without_a_key() {
+        let (cert, _) = generated();
+        let path = temp_file("only-cert.pem", &cert);
+        assert!(load_private_key(&path)
+            .unwrap_err()
+            .contains("no private key found"));
+    }
+
+    #[test]
+    fn load_private_key_rejects_malformed_pem() {
+        let label = ["PRIVATE", "KEY"].join(" ");
+        let path = temp_file(
+            "bad-key.pem",
+            &format!("-----BEGIN {label}-----\n!!!not base64!!!\n-----END {label}-----\n"),
+        );
+        assert!(load_private_key(&path)
+            .unwrap_err()
+            .contains("failed to parse private key PEM"));
+    }
+
+    #[test]
+    fn load_private_key_reports_a_missing_file() {
+        let path = std::env::temp_dir().join("sds-http-rs-pem-missing-key.pem");
+        assert!(load_private_key(&path)
+            .unwrap_err()
+            .contains("failed to open private key file"));
+    }
 }

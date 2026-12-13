@@ -166,7 +166,7 @@ describe('Web UI is compatible with the strict Content-Security-Policy', () => {
   const indexHtml = readFileSync(resolve(webRoot, 'index.html'), 'utf8')
 
   it('has no inline scripts or inline event handlers in the entry page', () => {
-    const scripts = [...indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+    const scripts = [...indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]
     expect(scripts.length).toBeGreaterThan(0)
     for (const [, attributes, body] of scripts) {
       expect(attributes).toMatch(/\bsrc\s*=\s*["']\/[^/]/)

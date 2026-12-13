@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -270,6 +272,19 @@ struct argument_type<T(U)> {
   auto &a = std::get<b>(expr)
 
 namespace util {
+  /**
+   * @brief Multiply non-negative integer factors in std::size_t.
+   *
+   * Every factor is widened before the first multiplication, so a buffer size
+   * computed from 32-bit operands cannot wrap in the narrow type.
+   *
+   * @param factors Non-negative integer factors.
+   * @return The product as std::size_t.
+   */
+  template<std::integral... Ts>
+  constexpr std::size_t wide_product(Ts... factors) {
+    return (std::size_t {1} * ... * static_cast<std::size_t>(factors));
+  }
 
   template<template<typename...> class X, class... Y>
   struct __instantiation_of: public std::false_type {};
@@ -444,18 +459,12 @@ namespace util {
      * @param rev Whether bytes should be emitted in reverse order.
      */
     Hex(const elem_type &elem, bool rev) {
-      if (!rev) {
-        const auto *data = reinterpret_cast<const std::byte *>(&elem) + sizeof(elem_type) - 1;
-        for (auto it = begin(); it < cend();) {
-          *it++ = _bits[std::to_integer<unsigned>(*data) / 16];
-          *it++ = _bits[std::to_integer<unsigned>(*data--) % 16];
-        }
-      } else {
-        const auto *data = reinterpret_cast<const std::byte *>(&elem);
-        for (auto it = begin(); it < cend();) {
-          *it++ = _bits[std::to_integer<unsigned>(*data) / 16];
-          *it++ = _bits[std::to_integer<unsigned>(*data++) % 16];
-        }
+      const auto bytes = std::as_bytes(std::span<const elem_type, 1> {&elem, 1});
+      auto it = begin();
+      for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const auto byte = std::to_integer<unsigned>(bytes[rev ? i : bytes.size() - 1 - i]);
+        *it++ = _bits[byte / 16];
+        *it++ = _bits[byte % 16];
       }
     }
 
