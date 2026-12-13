@@ -205,22 +205,57 @@ namespace platf {
   bool validate_display_switch_cmd_path_syntax(std::string_view cmd);
 
   /**
-   * @brief Validate `lstat` and `stat` metadata for a display switcher executable.
+   * @brief Explain why `lstat`/`stat` metadata disqualifies a display switcher executable.
    *
-   * Requires a non-symlink regular file owned by root (`st_uid == 0`), not group/world
-   * writable (`(st_mode & 0022) == 0`), and executable (`(st_mode & 0111) != 0`).
+   * Requires a non-symlink regular file owned by root or by @p service_uid (the user Sunshine
+   * runs as, as OpenSSH accepts files owned by root or the user), not group/world writable
+   * (`(st_mode & 0022) == 0`), and executable (`(st_mode & 0111) != 0`). A systemd user unit that
+   * needs a mount namespace (`InaccessiblePaths=`, `PrivateUsers=`) runs in a user namespace where
+   * root-owned files appear as the overflow uid, so only a script owned by the service user can be
+   * verified there.
    *
    * @param lst Result from `lstat`.
    * @param st Result from `stat`.
-   * @return True when ownership and permission checks pass.
+   * @param service_uid Effective uid of the Sunshine process.
+   * @return Empty when the checks pass, otherwise the reason.
    */
-  bool validate_display_switch_cmd_metadata(const struct stat &lst, const struct stat &st);
+  std::string display_switch_cmd_file_problem(const struct stat &lst, const struct stat &st, uid_t service_uid);
+
+  /**
+   * @brief Validate `lstat` and `stat` metadata for a display switcher executable.
+   *
+   * @param lst Result from `lstat`.
+   * @param st Result from `stat`.
+   * @param service_uid Effective uid of the Sunshine process.
+   * @return True when display_switch_cmd_file_problem() finds nothing.
+   */
+  bool validate_display_switch_cmd_metadata(const struct stat &lst, const struct stat &st, uid_t service_uid);
+
+  /**
+   * @brief Explain why a directory on the switcher's path disqualifies it.
+   *
+   * Anyone who can write a directory above the script can replace the script, whoever owns it, so
+   * group- or world-writable directories (sticky or not) are rejected.
+   *
+   * @param dir Directory path, for the message.
+   * @param st Result from `stat` on @p dir.
+   * @return Empty when the directory is acceptable, otherwise the reason.
+   */
+  std::string display_switch_cmd_dir_problem(const std::string &dir, const struct stat &st);
+
+  /**
+   * @brief Explain why `SUNSHINE_DISPLAY_SWITCH_CMD` path syntax or on-disk permissions are unsafe.
+   *
+   * @param cmd Candidate executable path.
+   * @return Empty when @p cmd is safe to execute directly via `execv`, otherwise the reason.
+   */
+  std::string display_switch_cmd_problem(std::string_view cmd);
 
   /**
    * @brief Validate `SUNSHINE_DISPLAY_SWITCH_CMD` path syntax and on-disk permissions.
    *
    * @param cmd Candidate executable path.
-   * @return True when @p cmd is safe to execute directly via `execv`.
+   * @return True when display_switch_cmd_problem() finds nothing.
    */
   bool validate_display_switch_cmd(std::string_view cmd);
 
