@@ -7,10 +7,13 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
 // lib includes
+#include <openssl/evp.h>
 #include <openssl/x509.h>
 
 // local includes
@@ -100,4 +103,181 @@ TEST(CryptoTest, CertificateChainRequiresExactPairedIdentity) {
 
   EXPECT_EQ(certificate_chain.verify(paired_certificate.get()), nullptr);
   EXPECT_NE(certificate_chain.verify(derived_certificate.get()), nullptr);
+}
+
+TEST(CryptoTest, Cnsa2TlsCredsAndSha384SignVerify) {
+  const auto creds = crypto::gen_cnsa2_tls_creds("Sunshine CNSA2 Host");
+  const auto cert = crypto::x509(creds.x509);
+  const auto pkey = crypto::pkey(creds.pkey);
+  ASSERT_NE(cert.get(), nullptr);
+  ASSERT_NE(pkey.get(), nullptr);
+
+  const std::string_view msg = "cnsa2-ecdsa-p384-sha384-payload";
+  const auto sig = crypto::sign384(pkey, msg);
+  ASSERT_FALSE(sig.empty());
+  const std::string_view sig_view {reinterpret_cast<const char *>(sig.data()), sig.size()};
+  EXPECT_TRUE(crypto::verify384(cert, msg, sig_view));
+  EXPECT_FALSE(crypto::verify384(cert, "tampered", sig_view));
+}
+
+TEST(CryptoTest, Aes256GcmRoundTripAndFailClosedKeySizes) {
+  crypto::aes_t key256(32);
+  for (std::size_t i = 0; i < key256.size(); ++i) {
+    key256[i] = static_cast<std::uint8_t>(0xA0 + i);
+  }
+  crypto::aes_t iv(12, 0x07);
+  crypto::cipher::gcm_t gcm {key256, false};
+
+  const std::string_view plaintext = "secure-desktop-stream-aes256-gcm-payload";
+  const std::string_view aad = "header-aad";
+  std::vector<std::uint8_t> tagged(crypto::cipher::tag_size + plaintext.size());
+  ASSERT_EQ(
+    gcm.encrypt(plaintext, tagged.data(), tagged.data() + crypto::cipher::tag_size, &iv, aad),
+    static_cast<int>(plaintext.size())
+  );
+
+  std::vector<std::uint8_t> recovered;
+  ASSERT_EQ(gcm.decrypt(std::string_view {reinterpret_cast<const char *>(tagged.data()), tagged.size()}, recovered, &iv, aad), 0);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(recovered.data()), recovered.size()), plaintext);
+
+  // Tamper tag -> must fail authentication
+  tagged[0] ^= 0xFF;
+  EXPECT_NE(gcm.decrypt(std::string_view {reinterpret_cast<const char *>(tagged.data()), tagged.size()}, recovered, &iv, aad), 0);
+
+  // CBC must refuse 32-byte keys (legacy 128-bit only)
+  crypto::cipher::cbc_t cbc {key256, true};
+  std::vector<std::uint8_t> cbc_out(plaintext.size() + 32);
+  EXPECT_LT(cbc.encrypt(plaintext, cbc_out.data(), &iv), 0);
+}
+
+namespace {
+  /**
+   * @brief Whether the OpenSSL in use provides ML-KEM-1024, ML-DSA-87 and SLH-DSA (OpenSSL 3.5+).
+   */
+  bool openssl_has_pqc() {
+    bool available = true;
+    for (const char *name : {"ML-KEM-1024", "ML-DSA-87", "SLH-DSA-SHA2-256f"}) {
+      EVP_KEYMGMT *keymgmt = EVP_KEYMGMT_fetch(nullptr, name, nullptr);
+      available = available && keymgmt != nullptr;
+      EVP_KEYMGMT_free(keymgmt);
+    }
+    return available;
+  }
+}  // namespace
+
+TEST(CryptoTest, PostQuantumPrimitivesFailClosedWithoutOpenSslSupport) {
+  if (openssl_has_pqc()) {
+    // Covered by HybridKemMlKem1024X25519AndHybridSigAndSlhDsa on this OpenSSL.
+    EXPECT_TRUE(crypto::gen_hybrid_kem().has_value());
+    return;
+  }
+  // OpenSSL older than 3.5 (for example Ubuntu 22.04): nothing may fall back to a weaker scheme.
+  EXPECT_FALSE(crypto::gen_hybrid_kem().has_value());
+  EXPECT_FALSE(crypto::gen_hybrid_sig().has_value());
+  EXPECT_FALSE(crypto::gen_slh_dsa().has_value());
+  EXPECT_FALSE(crypto::slh_dsa_verify(std::vector<std::uint8_t>(64, 1), "manifest", std::vector<std::uint8_t>(64, 2)));
+  EXPECT_FALSE(crypto::hybrid_kem_encapsulate(std::vector<std::uint8_t>(1568, 1), std::vector<std::uint8_t>(32, 2)).has_value());
+}
+
+TEST(CryptoTest, HybridKemMlKem1024X25519AndHybridSigAndSlhDsa) {
+  if (!openssl_has_pqc()) {
+    // Checked by PostQuantumPrimitivesFailClosedWithoutOpenSslSupport on this OpenSSL.
+    EXPECT_FALSE(crypto::gen_hybrid_kem().has_value());
+    return;
+  }
+  const auto kem_keys = crypto::gen_hybrid_kem();
+  ASSERT_TRUE(kem_keys.has_value());
+  const auto encap = crypto::hybrid_kem_encapsulate(kem_keys->ml_kem_1024.public_key, kem_keys->x25519.public_key);
+  ASSERT_TRUE(encap.has_value());
+  EXPECT_EQ(encap->shared_secret.size(), 32u);
+
+  const auto decap = crypto::hybrid_kem_decapsulate(*kem_keys, encap->ciphertext);
+  ASSERT_TRUE(decap.has_value());
+  EXPECT_EQ(*decap, encap->shared_secret);
+
+  // Corrupted X25519 ephemeral key must change derived shared secret (ML-KEM-1024 + X25519 binding)
+  auto bad_ct = encap->ciphertext;
+  bad_ct.x25519_eph_pub[0] ^= 0x55;
+  const auto bad_decap = crypto::hybrid_kem_decapsulate(*kem_keys, bad_ct);
+  if (bad_decap.has_value()) {
+    EXPECT_NE(*bad_decap, encap->shared_secret);
+  }
+
+  // Hybrid signature (ML-DSA-87 + Ed25519): both components must verify
+  const auto sig_keys = crypto::gen_hybrid_sig();
+  ASSERT_TRUE(sig_keys.has_value());
+  const std::string_view msg = "cnsa2-pairing-manifest-v2";
+  const auto sig = crypto::hybrid_sign(*sig_keys, msg);
+  ASSERT_TRUE(sig.has_value());
+  EXPECT_TRUE(crypto::hybrid_verify(sig_keys->ml_dsa_87.public_key, sig_keys->ed25519.public_key, msg, *sig));
+
+  auto bad_ed = *sig;
+  bad_ed.ed25519_sig[0] ^= 0x01;
+  EXPECT_FALSE(crypto::hybrid_verify(sig_keys->ml_dsa_87.public_key, sig_keys->ed25519.public_key, msg, bad_ed));
+
+  auto bad_ml = *sig;
+  bad_ml.ml_dsa_sig[0] ^= 0x01;
+  EXPECT_FALSE(crypto::hybrid_verify(sig_keys->ml_dsa_87.public_key, sig_keys->ed25519.public_key, msg, bad_ml));
+
+  // SLH-DSA (FIPS 205) stateless root redundancy
+  const auto slh = crypto::gen_slh_dsa();
+  ASSERT_TRUE(slh.has_value());
+  const auto slh_sig = crypto::slh_dsa_sign(slh->secret_key, msg);
+  ASSERT_TRUE(slh_sig.has_value());
+  EXPECT_TRUE(crypto::slh_dsa_verify(slh->public_key, msg, *slh_sig));
+  EXPECT_FALSE(crypto::slh_dsa_verify(slh->public_key, "tampered-manifest", *slh_sig));
+
+  // Per-channel HKDF-SHA384 key derivation (domain separation across channels)
+  const auto channel_keys = crypto::derive_session_stream_keys(*decap, "salt-01");
+  ASSERT_TRUE(channel_keys.has_value());
+  EXPECT_EQ(channel_keys->control_key.size(), 32u);
+  EXPECT_NE(channel_keys->control_key, channel_keys->video_key);
+  EXPECT_NE(channel_keys->video_key, channel_keys->audio_key);
+  EXPECT_NE(channel_keys->audio_key, channel_keys->mic_key);
+  EXPECT_NE(channel_keys->mic_key, channel_keys->rtsp_key);
+}
+
+namespace {
+  std::string bytes_from(int first, int count) {
+    std::string out;
+    for (int i = 0; i < count; ++i) {
+      out.push_back(static_cast<char>(first + i));
+    }
+    return out;
+  }
+
+  std::vector<std::uint8_t> from_hex(std::string_view hex) {
+    std::vector<std::uint8_t> out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+      out.push_back(static_cast<std::uint8_t>(std::stoi(std::string {hex.substr(i, 2)}, nullptr, 16)));
+    }
+    return out;
+  }
+
+  std::vector<std::uint8_t> bytes_of(const crypto::aes_t &key) {
+    return {key.begin(), key.end()};
+  }
+}  // namespace
+
+TEST(CryptoTest, HkdfSha384MatchesReferenceAndFailsClosed) {
+  // Reference values from an independent RFC 5869 HKDF implementation over HMAC-SHA384.
+  const auto okm = crypto::hkdf_sha384(bytes_from(0x00, 22), bytes_from(0x00, 13), bytes_from(0xf0, 10), 42);
+  EXPECT_EQ(bytes_of(okm), from_hex("3013dab1c29108038a86a8f75fc96317cdee1fed005487310c8575e9f2c1e0d07d047ab84d0e8332e13f"));
+
+  const auto no_salt = crypto::hkdf_sha384("sds-ikm", "", "sds-info", 32);
+  EXPECT_EQ(bytes_of(no_salt), from_hex("4ced1b72a825f39f787953da71ddbf4e9b726a6285f70f9a6e9823496c84c9e0"));
+
+  EXPECT_TRUE(crypto::hkdf_sha384("sds-ikm", "salt", "info", 0).empty());
+
+  crypto::aes_t master;
+  master.assign(32, 0x42);
+  const auto keys = crypto::derive_session_stream_keys(master, "salt-01");
+  ASSERT_TRUE(keys.has_value());
+  EXPECT_EQ(keys->rtsp_key.size(), 32u);
+  EXPECT_NE(bytes_of(keys->control_key), bytes_of(keys->video_key));
+  EXPECT_NE(bytes_of(keys->audio_key), bytes_of(keys->mic_key));
+  crypto::aes_t short_master;
+  short_master.assign(16, 0x42);
+  EXPECT_FALSE(crypto::derive_session_stream_keys(short_master, "salt-01").has_value());
+  EXPECT_NE(bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-a", 32)), bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-b", 32)));
 }

@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -735,8 +736,40 @@ namespace nvhttp {
 
     launch_session->id = ++session_id_counter;
 
-    auto rikey = util::from_hex_vec(get_arg(args, "rikey"), true);
+    const auto rikey_arg = get_arg(args, "rikey");
+    if ((rikey_arg.size() != 32 && rikey_arg.size() != 64) || !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) {
+          return std::isxdigit(ch) != 0;
+        })) {
+      return nullptr;
+    }
+    auto rikey = util::from_hex_vec(rikey_arg, true);
+    if (rikey.size() != 16 && rikey.size() != 32) {
+      return nullptr;
+    }
+    if (config::nvhttp.require_cnsa2 && rikey.size() != 32) {
+      BOOST_LOG(error) << "Rejecting 128-bit rikey while require_cnsa2 is enabled"sv;
+      return nullptr;
+    }
     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
+    OPENSSL_cleanse(rikey.data(), rikey.size());
+
+    if (const auto kem_ct_it = args.find("sdsKemCt"); kem_ct_it != args.end() && !kem_ct_it->second.empty()) {
+      auto kem_ss = http::decapsulate_cnsa2_session_kem(kem_ct_it->second);
+      if (!kem_ss || kem_ss->size() != 32) {
+        BOOST_LOG(error) << "Rejecting launch/resume with invalid sdsKemCt hybrid KEM ciphertext"sv;
+        return nullptr;
+      }
+      std::string ikm;
+      ikm.reserve(kem_ss->size() + launch_session->gcm_key.size());
+      ikm.append(reinterpret_cast<const char *>(kem_ss->data()), kem_ss->size());
+      ikm.append(reinterpret_cast<const char *>(launch_session->gcm_key.data()), launch_session->gcm_key.size());
+      auto combined = crypto::hkdf_sha384(ikm, "sds-cnsa2-session-kem-v2", rikey_arg, 32);
+      OPENSSL_cleanse(ikm.data(), ikm.size());
+      if (combined.size() != 32) {
+        return nullptr;
+      }
+      launch_session->gcm_key = std::move(combined);
+    }
 
     launch_session->host_audio = host_audio;
     auto mode = std::stringstream(get_arg(args, "mode", "0x0x0"));
@@ -776,6 +809,10 @@ namespace nvhttp {
 
     // Encrypted RTSP is enabled with client reported corever >= 1
     auto corever = util::from_view(get_arg(args, "corever", "0"));
+    if (config::nvhttp.require_cnsa2 && corever < 1) {
+      BOOST_LOG(error) << "Rejecting plaintext RTSP (corever < 1) while require_cnsa2 is enabled"sv;
+      return nullptr;
+    }
     if (corever >= 1) {
       launch_session->rtsp_cipher = crypto::cipher::gcm_t {
         launch_session->gcm_key,
@@ -797,6 +834,16 @@ namespace nvhttp {
     uint32_t prepend_iv = util::endian::big<uint32_t>((int) util::from_view(get_arg(args, "rikeyid")));
     auto prepend_iv_p = (uint8_t *) &prepend_iv;
     std::copy(prepend_iv_p, prepend_iv_p + sizeof(prepend_iv), std::begin(launch_session->iv));
+
+    if (launch_session->gcm_key.size() == 32 && (get_arg(args, "sdsChannelKdf", "0") == "1" || args.contains("sdsKemCt"))) {
+      launch_session->channel_keys = crypto::derive_session_stream_keys(
+        launch_session->gcm_key,
+        std::string_view {reinterpret_cast<const char *>(launch_session->iv.data()), sizeof(prepend_iv)}
+      );
+      if (!launch_session->channel_keys) {
+        return nullptr;
+      }
+    }
     return launch_session;
   }
 
@@ -2159,6 +2206,20 @@ namespace nvhttp {
         tree.put("root.sdsDisplayBackends", joined);
         tree.put("root.sdsDefaultDisplayBackend", platf::default_display_backend());
       }
+      tree.put("root.sdsCnsa2Suite", "CNSA-2.0-MLKEM1024-X25519-MLDSA87-ED25519-SLHDSA256F-AES256GCM-SHA384");
+      tree.put("root.sdsCnsa2Required", config::nvhttp.require_cnsa2 ? 1 : 0);
+
+      const auto sinfo_args = request->parse_query_string();
+      if (get_arg(sinfo_args, "sdsPqcManifest", "0") == "1") {
+        if (const auto manifest = http::build_cnsa2_signed_manifest(conf_intern.servercert)) {
+          tree.put("root.sdsPqcCertSha384", manifest->cert_sha384_hex);
+          tree.put("root.sdsPqcKemPk", manifest->kem_pk_hex);
+          tree.put("root.sdsPqcSigPk", manifest->sig_pk_hex);
+          tree.put("root.sdsSlhDsaPk", manifest->slh_pk_hex);
+          tree.put("root.sdsPqcHybridSig", manifest->hybrid_sig_hex);
+          tree.put("root.sdsPqcSlhSig", manifest->slh_sig_hex);
+        }
+      }
 
       pt::ptree adapters_tree;
       for (const auto &adapter : platf::enumerate_render_adapters()) {
@@ -2298,6 +2359,15 @@ namespace nvhttp {
       return;
     }
 
+    if (const auto rikey_arg = get_arg(args, "rikey"); (rikey_arg.size() != 32 && rikey_arg.size() != 64) || !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) {
+                                                         return std::isxdigit(ch) != 0;
+                                                       })) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid rikey parameter length");
+      return;
+    }
+
     if (const auto surround_it = args.find("surroundParams"); surround_it != args.end() && !surround_it->second.empty() && !is_valid_surround_params_value(surround_it->second)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -2339,6 +2409,12 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args, *client);
+    if (!launch_session) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid launch session parameters");
+      return;
+    }
 
     std::string_view chroma_error;
     if (!validate_pre_probe_packed_chroma(sds_chroma_mode, *launch_session, chroma_error)) {
@@ -2424,8 +2500,8 @@ namespace nvhttp {
     }
 
     auto encryption_mode = net::encryption_mode_for_address(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
-    if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
-      BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
+    if ((!launch_session->rtsp_cipher && (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2)) || (config::nvhttp.require_cnsa2 && launch_session->gcm_key.size() != 32)) {
+      BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory/CNSA 2.0 encryption requirement"sv;
 
       tree.put("root.<xmlattr>.status_code", 403);
       tree.put("root.<xmlattr>.status_message", "Encryption is mandatory for this host but unsupported by the client");
@@ -2523,6 +2599,15 @@ namespace nvhttp {
       return;
     }
 
+    if (const auto rikey_arg = get_arg(args, "rikey"); (rikey_arg.size() != 32 && rikey_arg.size() != 64) || !std::all_of(rikey_arg.begin(), rikey_arg.end(), [](unsigned char ch) {
+                                                         return std::isxdigit(ch) != 0;
+                                                       })) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid rikey parameter length");
+      return;
+    }
+
     if (const auto surround_it = args.find("surroundParams"); surround_it != args.end() && !surround_it->second.empty() && !is_valid_surround_params_value(surround_it->second)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -2559,6 +2644,12 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args, *client);
+    if (!launch_session) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid launch session parameters");
+      return;
+    }
 
     std::string_view chroma_error;
     if (!validate_pre_probe_packed_chroma(sds_chroma_mode, *launch_session, chroma_error)) {
@@ -2641,12 +2732,12 @@ namespace nvhttp {
     }
 
     auto encryption_mode = net::encryption_mode_for_address(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
-    if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
-      BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
+    if ((!launch_session->rtsp_cipher && (encryption_mode == config::ENCRYPTION_MODE_MANDATORY || config::nvhttp.require_cnsa2)) || (config::nvhttp.require_cnsa2 && launch_session->gcm_key.size() != 32)) {
+      BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory/CNSA 2.0 encryption requirement"sv;
 
       tree.put("root.<xmlattr>.status_code", 403);
       tree.put("root.<xmlattr>.status_message", "Encryption is mandatory for this host but unsupported by the client");
-      tree.put("root.gamesession", 0);
+      tree.put("root.resume", 0);
 
       return;
     }

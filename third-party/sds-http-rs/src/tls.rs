@@ -12,16 +12,18 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Build the hardened Post-Quantum crypto provider using `aws-lc-rs` ONLY.
-/// Strictly restricts key exchange to `X25519MLKEM768` and cipher suites to TLS 1.3.
+/// Build the hardened Post-Quantum / CNSA 2.0 crypto provider using `aws-lc-rs` ONLY.
+/// Strictly restricts cipher suites to `TLS13_AES_256_GCM_SHA384` (CNSA 2.0) and key exchange
+/// to post-quantum `MLKEM1024` (CNSA 2.0 primary) and `X25519MLKEM768` (hybrid PQ), rejecting
+/// TLS <= 1.2, classical-only KEX, AES-128-GCM, and ChaCha20-Poly1305.
 pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-    provider.cipher_suites = vec![
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
     ];
+    provider.cipher_suites =
+        vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
     Arc::new(provider)
 }
 

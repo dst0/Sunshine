@@ -2035,6 +2035,32 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### require_cnsa2
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Enforce the CNSA 2.0 floor for every client: 32-byte session keys, encrypted RTSP, and a host
+            certificate of at least ECDSA P-384 or RSA-3072. Clients that cannot meet it are refused.
+            @warning{With this enabled, Sunshine refuses to start with an older (for example RSA-2048) host
+            certificate. Delete the certificate and key so a P-384 one is generated, then pair clients again.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            disabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            require_cnsa2 = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### ping_timeout
 
 <table>

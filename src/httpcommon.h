@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -19,10 +20,48 @@
 #include <Simple-Web-Server/utility.hpp>
 
 // local includes
+#include "crypto.h"
 #include "network.h"
 #include "thread_safe.h"
 
 namespace http {
+
+  /**
+   * @brief Runtime CNSA 2.0 / PQC identity bundle (ML-KEM-1024+X25519, ML-DSA-87+Ed25519, SLH-DSA-SHA2-256f).
+   */
+  struct cnsa2_identity_t {
+    crypto::hybrid_kem_keypair_t kem;
+    crypto::hybrid_sig_keypair_t sig;
+    crypto::raw_keypair_t slh_root;
+  };
+
+  /**
+   * @brief Signed CNSA 2.0 host capability manifest fields exposed over paired HTTPS.
+   */
+  struct cnsa2_signed_manifest_t {
+    std::string suite_id;
+    std::string cert_sha384_hex;
+    std::string kem_pk_hex;
+    std::string sig_pk_hex;
+    std::string slh_pk_hex;
+    std::string hybrid_sig_hex;
+    std::string slh_sig_hex;
+  };
+
+  /**
+   * @brief Return the host's runtime CNSA 2.0 / PQC identity bundle (lazily generated).
+   */
+  const std::optional<cnsa2_identity_t> &cnsa2_host_identity();
+
+  /**
+   * @brief Sign the host TLS certificate SHA-384 + PQC public keys using Hybrid Sig + SLH-DSA.
+   */
+  std::optional<cnsa2_signed_manifest_t> build_cnsa2_signed_manifest(const std::string_view &cert_pem);
+
+  /**
+   * @brief Decapsulate a client's ML-KEM-1024 + X25519 ciphertext against the host runtime PQC identity.
+   */
+  std::optional<crypto::aes_t> decapsulate_cnsa2_session_kem(const std::string_view &ct_hex);
 
   /**
    * @brief Initialize shared HTTP client state.
