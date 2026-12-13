@@ -7,6 +7,8 @@
 #include <array>
 #include <bitset>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
 
 // lib includes
@@ -319,6 +321,28 @@ namespace platf {
     }
 
     /**
+     * @brief Name of the fallback sink the sound server shows while no real sink exists.
+     * @details WirePlumber ("Dummy Output") and PulseAudio's module-always-sink create it on
+     *          demand and remove it as soon as another sink, such as Sunshine's virtual sink,
+     *          appears. It can never be switched back to after Sunshine's sinks exist.
+     */
+    constexpr std::string_view placeholder_sink = "auto_null";
+
+    /**
+     * @brief Decide which host sink to restore when streaming ends.
+     *
+     * @param default_sink Default sink reported by the sound server before Sunshine switched it.
+     * @return The sink to restore, or an empty string when the default is only the fallback placeholder.
+     */
+    std::string host_sink_name(std::string_view default_sink) {
+      if (default_sink == placeholder_sink) {
+        return {};
+      }
+
+      return std::string {default_sink};
+    }
+
+    /**
      * @brief PulseAudio server controller that creates and removes Sunshine sinks.
      */
     class server_t: public audio_control_t {
@@ -517,7 +541,7 @@ namespace platf {
           return std::nullopt;
         }
 
-        auto sink_name = get_default_sink_name();
+        auto sink_name = host_sink_name(get_default_sink_name());
         sink.host = sink_name;
 
         if (index.stereo == PA_INVALID_INDEX) {
