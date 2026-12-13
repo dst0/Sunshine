@@ -162,38 +162,71 @@ TEST(DisplayBackendSwitcherTest, EnforcesArgumentAllowlistAndCommandValidation) 
   EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("/usr/bin/switch\nbackend.sh"));
   EXPECT_FALSE(platf::validate_display_switch_cmd_path_syntax("/usr/bin/switch\\backend.sh"));
 
+  constexpr uid_t service_uid = 1000;
   struct stat regular_lst {};
   regular_lst.st_mode = S_IFREG | 0755;
   regular_lst.st_uid = 0;
   struct stat regular_st = regular_lst;
-  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
 
   regular_st.st_mode = S_IFREG | 0700;
-  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
 
   regular_st.st_mode = S_IFREG | 0775;
-  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
 
   regular_st.st_mode = S_IFREG | 0757;
-  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
 
   regular_st.st_mode = S_IFREG | 0644;
-  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
 
+  // Owned by the service user itself: accepted (as OpenSSH accepts files owned by root or the user).
+  // A systemd user unit that needs a mount namespace (InaccessiblePaths=, PrivateUsers=) runs in a
+  // user namespace where root-owned files appear as the overflow uid, so a root-owned script there
+  // can never pass; the service user's own script is the only one it can verify.
   regular_st.st_mode = S_IFREG | 0755;
-  regular_st.st_uid = 1000;
-  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st));
+  regular_st.st_uid = service_uid;
+  EXPECT_TRUE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
+  EXPECT_EQ(platf::display_switch_cmd_file_problem(regular_lst, regular_st, service_uid), "");
+
+  // Owned by any other user: rejected.
+  regular_st.st_uid = 1001;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
+  EXPECT_NE(platf::display_switch_cmd_file_problem(regular_lst, regular_st, service_uid).find("uid 1001"), std::string::npos);
+
+  // Owned by the overflow uid (an unmapped owner inside a user namespace): rejected, with a hint.
+  regular_st.st_uid = 65534;
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(regular_lst, regular_st, service_uid));
+  const auto overflow_problem = platf::display_switch_cmd_file_problem(regular_lst, regular_st, service_uid);
+  EXPECT_NE(overflow_problem.find("user namespace"), std::string::npos) << overflow_problem;
+  EXPECT_NE(overflow_problem.find("uid 1000"), std::string::npos) << overflow_problem;
+
+  regular_st.st_uid = service_uid;
+  regular_st.st_mode = S_IFREG | 0775;
+  EXPECT_NE(platf::display_switch_cmd_file_problem(regular_lst, regular_st, service_uid).find("writable"), std::string::npos);
+  regular_st.st_mode = S_IFREG | 0644;
+  EXPECT_NE(platf::display_switch_cmd_file_problem(regular_lst, regular_st, service_uid).find("executable"), std::string::npos);
+  regular_st.st_mode = S_IFREG | 0755;
 
   struct stat symlink_lst {};
   symlink_lst.st_mode = S_IFLNK | 0777;
   symlink_lst.st_uid = 0;
   regular_st.st_uid = 0;
-  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(symlink_lst, regular_st));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(symlink_lst, regular_st, service_uid));
+  EXPECT_NE(platf::display_switch_cmd_file_problem(symlink_lst, regular_st, service_uid).find("symlink"), std::string::npos);
 
   struct stat dir_st {};
   dir_st.st_mode = S_IFDIR | 0755;
   dir_st.st_uid = 0;
-  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(dir_st, dir_st));
+  EXPECT_FALSE(platf::validate_display_switch_cmd_metadata(dir_st, dir_st, service_uid));
+
+  // Directories on the path: anyone who can write one can replace the script, whoever owns it.
+  EXPECT_EQ(platf::display_switch_cmd_dir_problem("/opt", dir_st), "");
+  dir_st.st_mode = S_IFDIR | 0775;
+  EXPECT_NE(platf::display_switch_cmd_dir_problem("/opt", dir_st).find("/opt"), std::string::npos);
+  dir_st.st_mode = S_IFDIR | 01777;
+  EXPECT_NE(platf::display_switch_cmd_dir_problem("/tmp", dir_st).find("writable"), std::string::npos);
 
   const auto tmp_dir = std::filesystem::temp_directory_path() / ("sds_switch_test_" + std::to_string(::getpid()));
   std::filesystem::create_directories(tmp_dir);
@@ -206,16 +239,24 @@ TEST(DisplayBackendSwitcherTest, EnforcesArgumentAllowlistAndCommandValidation) 
   std::filesystem::create_symlink("/usr/bin/true", link_path);
   EXPECT_FALSE(platf::validate_display_switch_cmd(link_path.string()));
 
-  const auto user_exec = tmp_dir / "user-exec.sh";
+  // A world-writable directory right above the script, whatever TMPDIR points at.
+  const auto open_dir = tmp_dir / "open";
+  std::filesystem::create_directories(open_dir);
+  ASSERT_EQ(::chmod(open_dir.c_str(), 0777), 0);
+  const auto user_exec = open_dir / "user-exec.sh";
   {
     std::ofstream ofs(user_exec);
     ofs << "#!/bin/sh\nexit 0\n";
   }
   ASSERT_EQ(::chmod(user_exec.c_str(), 0755), 0);
-  if (::geteuid() != 0) {
-    EXPECT_FALSE(platf::validate_display_switch_cmd(user_exec.string()));
-  }
+  // Owned by the test user and executable, but the directory above it is world-writable.
+  EXPECT_FALSE(platf::validate_display_switch_cmd(user_exec.string()));
+  const auto open_problem = platf::display_switch_cmd_problem(user_exec.string());
+  EXPECT_NE(open_problem.find(open_dir.string()), std::string::npos) << open_problem;
+  EXPECT_NE(open_problem.find("writable"), std::string::npos) << open_problem;
   EXPECT_FALSE(platf::validate_display_switch_cmd((tmp_dir / "missing").string()));
+  EXPECT_NE(platf::display_switch_cmd_problem((tmp_dir / "missing").string()), "");
+  EXPECT_NE(platf::display_switch_cmd_problem("relative/switch.sh"), "");
 }
 
 TEST(DisplayBackendSwitcherTest, ParsesAndValidatesX11EnvFileSafely) {
