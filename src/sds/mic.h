@@ -138,7 +138,7 @@ namespace sds::mic {
     void clear_key() noexcept;
 
   private:
-    crypto::cipher::gcm_t _cipher;  ///< AES-128-GCM context bound to the session key.
+    crypto::cipher::gcm_t _cipher;  ///< AES-GCM context (128 or 256-bit) bound to the session key.
   };
 
   /**
