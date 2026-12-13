@@ -453,7 +453,9 @@ namespace sds::mic {
   }
 
   int session_t::start() {
-    if (!_sink || !_decoder || _config.key.size() != 16 || _config.ping_payload.size() != PING_PAYLOAD_SIZE) {
+    // AES-128 (legacy sessions) or AES-256 (CNSA 2.0 sessions) key, matching packet_cipher_t
+    const bool key_ok = _config.key.size() == 16 || _config.key.size() == 32;
+    if (!_sink || !_decoder || !key_ok || _config.ping_payload.size() != PING_PAYLOAD_SIZE) {
       return -1;
     }
     if (_sink->start() != 0) {
