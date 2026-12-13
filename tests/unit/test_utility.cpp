@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -521,4 +522,21 @@ TEST(UtilityLogHexTests, Formats16Bit) {
   constexpr std::uint16_t val = 0x1234;
   const std::string result = util::log_hex(val);
   EXPECT_EQ(result, "0x1234");
+}
+
+TEST(UtilityWideProductTests, MultipliesInSizeTWithoutNarrowOverflow) {
+  if constexpr (sizeof(std::size_t) > sizeof(std::uint32_t)) {
+    // 65536 * 65536 wraps to 0 in 32 bits; the helper must keep the full value.
+    EXPECT_EQ(util::wide_product(std::uint32_t {65536}, std::uint32_t {65536}), std::size_t {1} << 32);
+    // The audio capture buffer shape: max(frames, frame_size) * 2 * channels.
+    EXPECT_EQ(util::wide_product(std::uint32_t {1} << 30, 2, std::uint32_t {8}), std::size_t {1} << 34);
+    // The CUDA background image shape: row pitch * height with int operands.
+    EXPECT_EQ(util::wide_product(std::numeric_limits<int>::max(), 4), static_cast<std::size_t>(std::numeric_limits<int>::max()) * 4);
+  }
+}
+
+TEST(UtilityWideProductTests, HandlesZeroAndSingleFactor) {
+  EXPECT_EQ(util::wide_product(0, 7), std::size_t {0});
+  EXPECT_EQ(util::wide_product(5), std::size_t {5});
+  EXPECT_EQ(util::wide_product(3, 4, 5), std::size_t {60});
 }
