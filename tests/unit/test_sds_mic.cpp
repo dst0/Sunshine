@@ -954,6 +954,35 @@ TEST_F(SdsMicTest, StartFailsForBadParametersOrSinkFailure) {
   EXPECT_EQ(sink_ptr->stops.load(), 0);  // never started, never stopped
 }
 
+TEST_F(SdsMicTest, StartsWithA32ByteCnsaSessionKeyAndAcceptsItsPackets) {
+  // A CNSA 2.0 session carries a 32-byte key, and the client encrypts microphone packets with it
+  // (AES-256-GCM). Before the fix start() accepted only 16-byte keys, so the microphone never ran.
+  crypto::aes_t key32;
+  for (std::uint8_t i = 0; i < 32; ++i) {
+    key32.push_back(static_cast<std::uint8_t>(0xa0 + i));
+  }
+  auto cfg = make_config();
+  cfg.key = key32;
+  auto h = make_session(std::move(cfg));
+  ASSERT_EQ(h.session->start(), 0);
+  ASSERT_EQ(h.session->handle_datagram(make_ping(test_ping_payload), client, t0), result_e::ping_bound);
+  sds::mic::packet_cipher_t encryptor {key32};
+  const std::vector<std::uint8_t> opus {0x10, 0x20, 0x30};
+  EXPECT_EQ(h.session->handle_datagram(encryptor.encrypt(0, 0, opus), client, t0), result_e::accepted);
+  // A packet sealed with the old 16-byte key does not authenticate in a 32-byte session.
+  sds::mic::packet_cipher_t wrong {test_key};
+  EXPECT_EQ(h.session->handle_datagram(wrong.encrypt(1, 960, opus), client, t0 + 1ms), result_e::dropped_auth);
+  h.session->shutdown();
+}
+
+TEST_F(SdsMicTest, StartRejectsKeysThatAreNeitherAes128NorAes256) {
+  for (const std::size_t size : {0U, 8U, 24U, 31U, 33U, 64U}) {
+    auto cfg = make_config();
+    cfg.key.resize(size, 0x5a);
+    EXPECT_NE(make_session(std::move(cfg)).session->start(), 0) << "key size " << size;
+  }
+}
+
 TEST_F(SdsMicTest, TickDecodesConcealsAndWritesToTheSink) {
   auto h = make_session();
   ASSERT_EQ(h.session->start(), 0);
