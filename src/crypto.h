@@ -6,7 +6,13 @@
 
 // standard includes
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -237,6 +243,115 @@ namespace crypto {
    * @return Parsed or generated OpenSSL object or PEM data.
    */
   creds_t gen_creds(const std::string_view &cn, std::uint32_t key_bits);
+
+  /**
+   * @brief Domain-separated non-empty GCM AAD byte length and protocol version.
+   */
+  inline constexpr std::size_t GCM_AAD_LEN = 22;
+  inline constexpr std::uint8_t GCM_AAD_VERSION = 2;
+
+  /**
+   * @brief Construct the 22-byte domain-separated AAD matching moonlight-common-c `PltBuildGcmAad`.
+   */
+  std::array<std::uint8_t, GCM_AAD_LEN> build_gcm_aad(
+    char direction,
+    char channel,
+    std::uint8_t hdr_type,
+    std::uint64_t seq,
+    std::uint32_t wire_len
+  ) noexcept;
+
+  /**
+   * @brief Replay window enforcing monotonic or 512-packet sliding-window sequence validation without wraparound.
+   */
+  class replay_window_t {
+  public:
+    static constexpr std::size_t WINDOW_SIZE = 512;
+
+    explicit replay_window_t(bool strict_monotonic = false) noexcept:
+        strict_monotonic_(strict_monotonic) {}
+
+    bool is_replayed(std::uint32_t seq) const noexcept;
+    void record(std::uint32_t seq) noexcept;
+
+  private:
+    bool strict_monotonic_ = false;
+    bool initialized_ = false;
+    std::uint32_t max_seq_ = 0;
+    std::array<std::uint64_t, WINDOW_SIZE / 64> bitmap_ {};
+  };
+
+  /**
+   * @brief Serialize an X.509 certificate to DER bytes.
+   */
+  std::optional<std::vector<std::uint8_t>> x509_der(const x509_t &cert);
+
+  /**
+   * @brief Compute the SHA-384 digest of an X.509 certificate in DER encoding.
+   */
+  std::optional<sha384_t> cert_sha384(const x509_t &cert);
+
+  /**
+   * @brief Return true if the X.509 public key satisfies CNSA 2.0 floor (EC>=384, RSA>=3072, ML-DSA, SLH-DSA).
+   */
+  bool is_cnsa2_compliant_cert(const x509_t &cert);
+
+  /**
+   * @brief Constant-time byte comparison.
+   */
+  bool constant_time_eq(std::string_view a, std::string_view b) noexcept;
+
+  /**
+   * @brief Seal plaintext with one-shot AES-256-GCM producing `[16B tag][ciphertext]`.
+   */
+  std::optional<std::vector<std::uint8_t>> seal_aes256_gcm(
+    const aes_t &key,
+    std::span<const std::uint8_t, 12> iv,
+    std::string_view aad,
+    std::string_view plaintext
+  );
+
+  /**
+   * @brief Open `[16B tag][ciphertext]` using one-shot AES-256-GCM.
+   */
+  std::optional<std::vector<std::uint8_t>> open_aes256_gcm(
+    const aes_t &key,
+    std::span<const std::uint8_t, 12> iv,
+    std::string_view aad,
+    std::string_view tagged_cipher
+  );
+
+  /**
+   * @brief HKDF-SHA384 subkeys derived for `/pair-v2`.
+   */
+  struct pair_v2_keys_t {
+    aes_t k_s2c;
+    aes_t k_c2s;
+    aes_t k_receipt;
+
+    void cleanse() noexcept {
+      k_s2c.cleanse();
+      k_c2s.cleanse();
+      k_receipt.cleanse();
+    }
+  };
+
+  /**
+   * @brief Compute transcript hash `H_t` binding TLS certificates, nonces, salt, and `uniqueid`.
+   */
+  sha384_t compute_pair_v2_transcript_hash(
+    std::span<const std::uint8_t, 32> salt,
+    std::span<const std::uint8_t, 32> client_nonce,
+    std::span<const std::uint8_t, 32> server_nonce,
+    std::span<const std::uint8_t, 48> client_fp,
+    std::span<const std::uint8_t, 48> server_fp,
+    std::string_view unique_id
+  );
+
+  /**
+   * @brief Derive directional AES-256-GCM pairing keys via HKDF-SHA384.
+   */
+  std::optional<pair_v2_keys_t> derive_pair_v2_keys(std::string_view pin, const sha384_t &transcript_hash);
 
   /**
    * @brief Generate a CNSA-aligned ECDSA P-384 + SHA-384 TLS certificate and private key pair.
@@ -627,6 +742,11 @@ namespace crypto {
        * @return The ciphertext length, or -1 in case of an error.
        */
       int encrypt(const std::string_view &plaintext, std::uint8_t *tag, std::uint8_t *ciphertext, aes_t *iv, const std::string_view &aad);
+
+      /**
+       * @brief Encrypt with AAD writing `[16-byte tag][ciphertext]` into `tagged_cipher`.
+       */
+      int encrypt(const std::string_view &plaintext, std::uint8_t *tagged_cipher, aes_t *iv, const std::string_view &aad);
 
       /**
        * @brief Authenticate and decrypt `[tag][ciphertext]` with additional authenticated data (AAD).

@@ -86,6 +86,7 @@ typedef struct {
   const char *key_file;
   const char *verify_file;
   bool require_client_cert;
+  bool allow_unverified_pairing_path;
   uint64_t timeout_handshake_ms;  ///< TLS handshake and first-byte deadline; 0 uses timeout_request_secs.
   uint64_t pre_auth_lifetime_ms;  ///< Lifetime of a connection not yet marked authenticated; 0 disables the cap.
 } SdsHttpServerConfig;

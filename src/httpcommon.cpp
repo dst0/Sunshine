@@ -88,9 +88,7 @@ namespace http {
       const auto cert_pem = file_handler::read_file(config::nvhttp.cert.c_str());
       if (auto x509 = crypto::x509(cert_pem)) {
         if (auto *pk = X509_get0_pubkey(x509.get())) {
-          const bool is_ec384_plus = EVP_PKEY_is_a(pk, "EC") && EVP_PKEY_get_bits(pk) >= 384;
-          const bool is_rsa3072_plus = EVP_PKEY_is_a(pk, "RSA") && EVP_PKEY_get_bits(pk) >= 3072;
-          if (!is_ec384_plus && !is_rsa3072_plus) {
+          if (!crypto::is_cnsa2_compliant_cert(x509)) {
             BOOST_LOG(warning) << "Legacy non-CNSA-2.0 TLS certificate detected (" << EVP_PKEY_get_bits(pk)
                                << "-bit); delete cert/pkey and re-pair clients to migrate to ECDSA P-384."sv;
             if (config::nvhttp.require_cnsa2) {

@@ -25,6 +25,12 @@
 
 // lib includes
 #include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
+#include <filesystem>
+#include <fstream>
+#include <openssl/rand.h>
 #include <Simple-Web-Server/client_http.hpp>
 #include <Simple-Web-Server/server_http.hpp>
 
@@ -32,6 +38,7 @@
 #include <src/config.h>
 #include <src/httpcommon.h>
 #include <src/nvhttp.h>
+#include <src/rtsp.h>
 #include <src/sds/http.h>
 
 using namespace nvhttp;
@@ -1523,4 +1530,371 @@ TEST_F(PairingProtectedFloodTest, ProtectedFloodAndAConnectLoopNeverLockOutAPair
   ASSERT_EQ(response.wait_for(std::chrono::seconds {5}), std::future_status::ready);
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
   release_all();
+}
+
+namespace {
+  struct raw_http_reply_t {
+    int status_code = 0;
+    std::string body;
+  };
+
+  raw_http_reply_t send_https_request(
+    const unsigned short port,
+    const crypto::creds_t &client_creds,
+    const std::string &target
+  ) {
+    namespace ssl = boost::asio::ssl;
+    using boost::asio::ip::tcp;
+    boost::asio::io_context io;
+    ssl::context ctx {ssl::context::tls_client};
+    SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION);
+    ctx.set_verify_mode(ssl::verify_none);
+    ctx.use_certificate(boost::asio::buffer(client_creds.x509), ssl::context::pem);
+    ctx.use_private_key(boost::asio::buffer(client_creds.pkey), ssl::context::pem);
+
+    ssl::stream<tcp::socket> stream {io, ctx};
+    stream.lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
+    stream.handshake(ssl::stream_base::client);
+
+    const std::string req = std::format(
+      "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+      target,
+      port
+    );
+    boost::asio::write(stream, boost::asio::buffer(req));
+
+    std::string raw;
+    boost::system::error_code ec;
+    boost::asio::read(stream, boost::asio::dynamic_buffer(raw), ec);
+
+    const auto hdr_end = raw.find("\r\n\r\n");
+    EXPECT_NE(hdr_end, std::string::npos);
+    if (hdr_end == std::string::npos) {
+      return {};
+    }
+    const auto line_end = raw.find("\r\n");
+    const std::string status_line = raw.substr(0, line_end);
+    int code = 0;
+    const auto sp1 = status_line.find(' ');
+    if (sp1 != std::string::npos) {
+      code = std::stoi(status_line.substr(sp1 + 1));
+    }
+    return {code, raw.substr(hdr_end + 4)};
+  }
+
+  boost::property_tree::ptree parse_xml_body(const std::string &xml) {
+    boost::property_tree::ptree tree;
+    std::istringstream iss {xml};
+    boost::property_tree::read_xml(iss, tree);
+    return tree;
+  }
+}  // namespace
+
+TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
+  namespace fs = std::filesystem;
+  const bool prev_fresh = config::sunshine.flags[config::flag::FRESH_STATE];
+  const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+  const std::string prev_state = config::nvhttp.file_state;
+  const auto tmp_state = fs::path {SUNSHINE_TEST_BIN_DIR} / "pair_v2_test_state.json";
+  const auto srv_cert_file = fs::path {SUNSHINE_TEST_BIN_DIR} / "pair_v2_srv_cert.pem";
+  const auto srv_key_file = fs::path {SUNSHINE_TEST_BIN_DIR} / "pair_v2_srv_key.pem";
+
+  const auto cleanup = util::fail_guard([&]() {
+    nvhttp::test_support::reset_client_state();
+    std::error_code ec;
+    fs::remove(tmp_state, ec);
+    fs::remove(srv_cert_file, ec);
+    fs::remove(srv_key_file, ec);
+    config::sunshine.flags[config::flag::FRESH_STATE] = prev_fresh;
+    config::nvhttp.require_cnsa2 = prev_cnsa2;
+    config::nvhttp.file_state = prev_state;
+  });
+
+  config::nvhttp.file_state = tmp_state.string();
+  config::sunshine.flags[config::flag::FRESH_STATE] = true;
+  config::nvhttp.require_cnsa2 = true;
+  nvhttp::test_support::reset_client_state();
+
+  const auto srv_creds = crypto::gen_cnsa2_tls_creds("PairV2 Server");
+  const auto cli_creds = crypto::gen_cnsa2_tls_creds("PairV2 Client");
+  const auto rsa_creds = crypto::gen_creds("RSA Legacy Client", 2048);
+
+  {
+    std::ofstream {srv_cert_file} << srv_creds.x509;
+    std::ofstream {srv_key_file} << srv_creds.pkey;
+  }
+  nvhttp::setup(srv_creds.pkey, srv_creds.x509);
+
+  std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope;
+  auto https_server = nvhttp::test_support::make_https_server(
+    srv_cert_file.string(),
+    srv_key_file.string(),
+    handler_scope,
+    true,
+    true
+  );
+  https_server->config.address = "127.0.0.1";
+  https_server->config.port = 0;
+  https_server->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_https;
+  https_server->resource["^/pair$"]["GET"] = nvhttp::test_support::pair_https;
+  https_server->resource["^/pair-v2$"]["GET"] = nvhttp::test_support::pair_v2_https;
+
+  auto http_server = nvhttp::test_support::make_http_server();
+  http_server->config.address = "127.0.0.1";
+  http_server->config.port = 0;
+  http_server->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_http;
+  http_server->resource["^/pair$"]["GET"] = nvhttp::test_support::pair_http;
+
+  std::promise<unsigned short> https_port_promise;
+  auto https_port_future = https_port_promise.get_future();
+  std::jthread https_thread([&]() {
+    https_server->start([&https_port_promise](unsigned short assigned) {
+      https_port_promise.set_value(assigned);
+    });
+  });
+  std::promise<unsigned short> http_port_promise;
+  auto http_port_future = http_port_promise.get_future();
+  std::jthread http_thread([&]() {
+    http_server->start([&http_port_promise](unsigned short assigned) {
+      http_port_promise.set_value(assigned);
+    });
+  });
+
+  const auto shutdown_servers = util::fail_guard([&]() {
+    https_server->stop();
+    http_server->stop();
+    if (https_thread.joinable()) {
+      https_thread.join();
+    }
+    if (http_thread.joinable()) {
+      http_thread.join();
+    }
+  });
+
+  ASSERT_EQ(https_port_future.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  ASSERT_EQ(http_port_future.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+  const unsigned short https_port = https_port_future.get();
+  const unsigned short http_port = http_port_future.get();
+
+  // 1. Plain HTTP /pair fails closed when require_cnsa2=true, while /serverinfo omits sds* tags
+  {
+    SimpleWeb::Client<SimpleWeb::HTTP> plain_cli {std::format("127.0.0.1:{}", http_port)};
+    auto legacy_res = plain_cli.request("GET", "/pair?phrase=getservercert&uniqueid=legacy01");
+    const auto legacy_tree = parse_xml_body(legacy_res->content.string());
+    EXPECT_EQ(legacy_tree.get<int>("root.<xmlattr>.status_code"), 403);
+    EXPECT_EQ(legacy_tree.get<int>("root.paired"), 0);
+
+    auto sinfo_res = plain_cli.request("GET", "/serverinfo");
+    const std::string sinfo_body = sinfo_res->content.string();
+    const auto sinfo_tree = parse_xml_body(sinfo_body);
+    EXPECT_EQ(sinfo_tree.get<int>("root.PairingVersion"), 2);
+    EXPECT_EQ(sinfo_body.find("sdsPairingVersion"), std::string::npos);
+    EXPECT_EQ(sinfo_body.find("sdsGcmAad"), std::string::npos);
+  }
+
+  // 2. Unpaired client on TLS 1.3 cannot access /serverinfo or /pair
+  {
+    const auto unauth_info = send_https_request(https_port, cli_creds, "/serverinfo");
+    EXPECT_EQ(unauth_info.status_code, 401);
+
+    const auto unauth_pair = send_https_request(https_port, cli_creds, "/pair?uniqueid=x&phrase=getservercert");
+    EXPECT_EQ(unauth_pair.status_code, 401);
+  }
+
+  // 3. Non-CNSA2 RSA-2048 client is rejected on /pair-v2 when require_cnsa2=true
+  {
+    const auto rsa_fp = crypto::cert_sha384(crypto::x509(rsa_creds.x509));
+    ASSERT_TRUE(rsa_fp.has_value());
+    const std::array<std::uint8_t, 32> s {1};
+    const std::array<std::uint8_t, 32> n {2};
+    const std::string target = std::format(
+      "/pair-v2?phrase=init&uniqueid=rsaclient1&devicename=RsaBox&salt={}&clientnonce={}&clientfp={}&clientcert={}",
+      util::hex_vec(s, true),
+      util::hex_vec(n, true),
+      util::hex_vec(*rsa_fp, true),
+      util::hex_vec(rsa_creds.x509, true)
+    );
+    const auto r = send_https_request(https_port, rsa_creds, target);
+    const auto tree = parse_xml_body(r.body);
+    EXPECT_EQ(tree.get<int>("root.<xmlattr>.status_code"), 403);
+    EXPECT_EQ(tree.get<int>("root.paired"), 0);
+  }
+
+  // 4. Full TLS 1.3 /pair-v2 pairing handshake with P-384 client + operator PIN approval
+  {
+    std::array<std::uint8_t, 32> salt {};
+    std::array<std::uint8_t, 32> client_nonce {};
+    ASSERT_EQ(RAND_bytes(salt.data(), static_cast<int>(salt.size())), 1);
+    ASSERT_EQ(RAND_bytes(client_nonce.data(), static_cast<int>(client_nonce.size())), 1);
+
+    auto cli_x509 = crypto::x509(cli_creds.x509);
+    auto cli_pkey = crypto::pkey(cli_creds.pkey);
+    const auto cli_fp = crypto::cert_sha384(cli_x509);
+    ASSERT_TRUE(cli_x509 && cli_pkey && cli_fp);
+
+    const std::string init_target = std::format(
+      "/pair-v2?phrase=init&uniqueid=p384client01&devicename=MacBookPro&salt={}&clientnonce={}&clientfp={}&clientcert={}",
+      util::hex_vec(salt, true),
+      util::hex_vec(client_nonce, true),
+      util::hex_vec(*cli_fp, true),
+      util::hex_vec(cli_creds.x509, true)
+    );
+
+    auto init_future = std::async(std::launch::async, [&]() {
+      return send_https_request(https_port, cli_creds, init_target);
+    });
+
+    std::vector<nvhttp::pending_pairing_t> pending;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+    while (std::chrono::steady_clock::now() < deadline) {
+      pending = nvhttp::get_pending_pairings();
+      if (!pending.empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {20});
+    }
+    ASSERT_EQ(pending.size(), 1u);
+    const std::string pairing_id = pending[0].id;
+
+    auto pin_future = std::async(std::launch::async, [&]() {
+      return nvhttp::pin(pairing_id, "4829", "VerifiedMacClient");
+    });
+
+    ASSERT_EQ(init_future.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+    const auto init_reply = init_future.get();
+    ASSERT_EQ(init_reply.status_code, 200);
+    const auto init_tree = parse_xml_body(init_reply.body);
+    ASSERT_EQ(init_tree.get<int>("root.paired"), 1);
+    ASSERT_EQ(init_tree.get<int>("root.pairingversion"), 2);
+
+    const auto server_nonce = util::from_hex<std::array<std::uint8_t, 32>>(init_tree.get<std::string>("root.servernonce"), true);
+    const auto server_fp = util::from_hex<std::array<std::uint8_t, 48>>(init_tree.get<std::string>("root.serverfp"), true);
+    const auto iv_s2c = util::from_hex<std::array<std::uint8_t, 12>>(init_tree.get<std::string>("root.iv"), true);
+    const auto payload_s2c = util::from_hex_vec(init_tree.get<std::string>("root.payload"), true);
+
+    const auto srv_fp_expected = crypto::cert_sha384(crypto::x509(srv_creds.x509));
+    ASSERT_TRUE(srv_fp_expected.has_value());
+    EXPECT_EQ(server_fp, *srv_fp_expected);
+
+    const auto h_t = crypto::compute_pair_v2_transcript_hash(
+      salt,
+      client_nonce,
+      server_nonce,
+      *cli_fp,
+      server_fp,
+      "p384client01"
+    );
+    auto keys = crypto::derive_pair_v2_keys("4829", h_t);
+    ASSERT_TRUE(keys.has_value());
+
+    constexpr std::string_view s2c_aad_label = "SDS-PAIR-V2-S2C\0"sv;
+    std::string aad_s2c;
+    aad_s2c.append(s2c_aad_label);
+    aad_s2c.append(reinterpret_cast<const char *>(h_t.data()), h_t.size());
+    const auto opened_s2c = crypto::open_aes256_gcm(keys->k_s2c, iv_s2c, aad_s2c, payload_s2c);
+    ASSERT_TRUE(opened_s2c.has_value());
+
+    // Wrong PIN fails decryption fail-closed
+    auto wrong_keys = crypto::derive_pair_v2_keys("0000", h_t);
+    ASSERT_TRUE(wrong_keys.has_value());
+    EXPECT_FALSE(crypto::open_aes256_gcm(wrong_keys->k_s2c, iv_s2c, aad_s2c, payload_s2c).has_value());
+
+    // Verify embedded server cert DER + SHA384 server signature
+    const std::uint16_t der_len = static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>((*opened_s2c)[48]) << 8) | static_cast<std::uint16_t>((*opened_s2c)[49])
+    );
+    const std::uint16_t sig_len = static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>((*opened_s2c)[50 + der_len]) << 8) | static_cast<std::uint16_t>((*opened_s2c)[51 + der_len])
+    );
+    ASSERT_EQ(opened_s2c->size(), 52u + der_len + sig_len);
+    const unsigned char *pder = opened_s2c->data() + 50;
+    crypto::x509_t peer_srv_x509 {d2i_X509(nullptr, &pder, der_len)};
+    ASSERT_TRUE(peer_srv_x509 != nullptr);
+    constexpr std::string_view srv_sig_label = "SDS-PAIR-V2-SERVER-SIG\0"sv;
+    std::string srv_sig_msg;
+    srv_sig_msg.append(srv_sig_label);
+    srv_sig_msg.append(reinterpret_cast<const char *>(h_t.data()), h_t.size());
+    const std::string_view srv_sig_view {reinterpret_cast<const char *>(opened_s2c->data() + 52 + der_len), sig_len};
+    EXPECT_TRUE(crypto::verify384(peer_srv_x509, srv_sig_msg, srv_sig_view));
+
+    // Client constructs Stage 2 proof
+    constexpr std::string_view cli_sig_label = "SDS-PAIR-V2-CLIENT-SIG\0"sv;
+    std::string cli_sig_msg;
+    cli_sig_msg.append(cli_sig_label);
+    cli_sig_msg.append(reinterpret_cast<const char *>(h_t.data()), h_t.size());
+    const auto cli_sig = crypto::sign384(cli_pkey, cli_sig_msg);
+    ASSERT_FALSE(cli_sig.empty());
+
+    std::string pt_c2s;
+    pt_c2s.append(reinterpret_cast<const char *>(cli_fp->data()), cli_fp->size());
+    pt_c2s.push_back(static_cast<char>((cli_sig.size() >> 8) & 0xFFu));
+    pt_c2s.push_back(static_cast<char>(cli_sig.size() & 0xFFu));
+    pt_c2s.append(reinterpret_cast<const char *>(cli_sig.data()), cli_sig.size());
+
+    std::array<std::uint8_t, 12> iv_c2s {};
+    ASSERT_EQ(RAND_bytes(iv_c2s.data(), static_cast<int>(iv_c2s.size())), 1);
+    constexpr std::string_view c2s_aad_label = "SDS-PAIR-V2-C2S\0"sv;
+    std::string aad_c2s;
+    aad_c2s.append(c2s_aad_label);
+    aad_c2s.append(reinterpret_cast<const char *>(h_t.data()), h_t.size());
+    const auto sealed_proof = crypto::seal_aes256_gcm(keys->k_c2s, iv_c2s, aad_c2s, pt_c2s);
+    ASSERT_TRUE(sealed_proof.has_value());
+
+    const std::string confirm_target = std::format(
+      "/pair-v2?phrase=confirm&uniqueid=p384client01&iv={}&proof={}",
+      util::hex_vec(iv_c2s, true),
+      util::hex_vec(*sealed_proof, true)
+    );
+    const auto confirm_reply = send_https_request(https_port, cli_creds, confirm_target);
+    ASSERT_EQ(confirm_reply.status_code, 200);
+    const auto confirm_tree = parse_xml_body(confirm_reply.body);
+    ASSERT_EQ(confirm_tree.get<int>("root.paired"), 1);
+
+    const auto iv_r = util::from_hex<std::array<std::uint8_t, 12>>(confirm_tree.get<std::string>("root.iv"), true);
+    const auto receipt = util::from_hex_vec(confirm_tree.get<std::string>("root.receipt"), true);
+    constexpr std::string_view r_aad_label = "SDS-PAIR-V2-RECEIPT\0"sv;
+    std::string aad_r;
+    aad_r.append(r_aad_label);
+    aad_r.append(reinterpret_cast<const char *>(h_t.data()), h_t.size());
+    const auto opened_r = crypto::open_aes256_gcm(keys->k_receipt, iv_r, aad_r, receipt);
+    ASSERT_TRUE(opened_r.has_value());
+
+    constexpr std::string_view r_pt_label = "SDS-PAIRED-V2\0"sv;
+    std::string expected_r_pt;
+    expected_r_pt.append(r_pt_label);
+    expected_r_pt.append(reinterpret_cast<const char *>(h_t.data()), h_t.size());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(opened_r->data()), opened_r->size()), expected_r_pt);
+
+    ASSERT_EQ(pin_future.wait_for(std::chrono::seconds {5}), std::future_status::ready);
+    EXPECT_TRUE(pin_future.get());
+
+    // Subsequent authenticated HTTPS /serverinfo succeeds and emits sdsPairingVersion=2 & sdsGcmAad=1
+    const auto authed_info = send_https_request(https_port, cli_creds, "/serverinfo?uniqueid=p384client01");
+    ASSERT_EQ(authed_info.status_code, 200);
+    const auto authed_tree = parse_xml_body(authed_info.body);
+    EXPECT_EQ(authed_tree.get<int>("root.sdsPairingVersion"), 2);
+    EXPECT_EQ(authed_tree.get<int>("root.sdsGcmAad"), 1);
+
+    // Paired client still gets 403 on legacy /pair when require_cnsa2=true
+    const auto paired_legacy = send_https_request(https_port, cli_creds, "/pair?uniqueid=p384client01&phrase=getservercert");
+    EXPECT_EQ(parse_xml_body(paired_legacy.body).get<int>("root.<xmlattr>.status_code"), 403);
+  }
+
+  // 5. Launch session sdsGcmAad gating
+  {
+    const nvhttp::verified_client_t vc {cli_creds.x509, "VerifiedMacClient"};
+    SimpleWeb::CaseInsensitiveMultimap no_aad_args {
+      {"rikey", std::string(64, '1')},
+      {"rikeyid", "123"},
+      {"corever", "1"},
+      {"mode", "1920x1080x60"},
+    };
+    EXPECT_EQ(nvhttp::test_support::make_launch_session_for_test(false, no_aad_args, vc), nullptr);
+
+    SimpleWeb::CaseInsensitiveMultimap aad_args = no_aad_args;
+    aad_args.emplace("sdsGcmAad", "1");
+    const auto ls = nvhttp::test_support::make_launch_session_for_test(false, aad_args, vc);
+    ASSERT_NE(ls, nullptr);
+    EXPECT_TRUE(ls->rtsp_gcm_aad);
+  }
 }

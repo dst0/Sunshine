@@ -419,6 +419,8 @@ pub struct ServerSettings {
     pub key_file: Option<String>,
     pub verify_file: Option<String>,
     pub require_client_cert: bool,
+    /// When true, failed `on_verify_client` keeps the socket open (in the pre-auth pool) ONLY for `GET /pair-v2`; any other request triggers `on_verify_failed` and closes.
+    pub allow_unverified_pairing_path: bool,
     /// Deadline for the TLS handshake and for the first byte of the first request, in
     /// milliseconds, so silent unauthenticated sockets release their admission slot quickly.
     /// Zero falls back to `timeout_request_secs`.
@@ -908,6 +910,7 @@ async fn serve_connection(
             }
         };
 
+        let mut tls_client_verified = true;
         if let Some(on_verify) = callbacks.on_verify_client {
             let leaf_der = tls_stream
                 .get_ref()
@@ -928,49 +931,33 @@ async fn serve_connection(
             };
 
             if !verified {
-                if let Some(on_verify_failed) = callbacks.on_verify_failed {
-                    let (tx, rx) = oneshot::channel();
-                    let sender_addr =
-                        Box::into_raw(Box::new(ResponseSenderHandle::new(tx))) as usize;
-                    let ud = callbacks.user_data;
-                    let g = conn_guard.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        on_verify_failed(
-                            ud as *mut c_void,
-                            g.ptr,
-                            sender_addr as *mut ResponseSenderHandle,
-                        );
-                    })
+                if settings.allow_unverified_pairing_path {
+                    tls_client_verified = false;
+                } else {
+                    send_verify_failed_and_close(
+                        &mut tls_stream,
+                        &callbacks,
+                        &conn_guard,
+                        timeout_duration(settings.timeout_content_secs),
+                        &mut shutdown_rx,
+                    )
                     .await;
-
-                    let content_timeout = timeout_duration(settings.timeout_content_secs);
-                    let action = tokio::select! {
-                        biased;
-                        _ = wait_shutdown(&mut shutdown_rx) => None,
-                        res = run_with_timeout(content_timeout, rx) => res.ok().and_then(|r| r.ok()),
-                    };
-                    if let Some(ResponseAction::Send { bytes, .. }) = action {
-                        let out = inject_connection_close(bytes);
-                        let _ = run_with_timeout(content_timeout, async {
-                            let _ = tls_stream.write_all(&out).await;
-                            let _ = tls_stream.flush().await;
-                        })
-                        .await;
-                    }
+                    return;
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(1), tls_stream.shutdown()).await;
-                return;
             }
         }
 
-        if let Some(on_auth) = callbacks.on_connection_authenticated {
-            let ud = callbacks.user_data;
-            let g = conn_guard.clone();
-            let allowed = tokio::task::spawn_blocking(move || on_auth(ud as *mut c_void, g.ptr))
-                .await
-                .unwrap_or(false);
-            if !allowed {
-                return;
+        if tls_client_verified {
+            if let Some(on_auth) = callbacks.on_connection_authenticated {
+                let ud = callbacks.user_data;
+                let g = conn_guard.clone();
+                let allowed =
+                    tokio::task::spawn_blocking(move || on_auth(ud as *mut c_void, g.ptr))
+                        .await
+                        .unwrap_or(false);
+                if !allowed {
+                    return;
+                }
             }
         }
 
@@ -986,6 +973,7 @@ async fn serve_connection(
             &mut shutdown_rx,
             &control,
             pre_auth_deadline,
+            tls_client_verified,
         )
         .await;
     } else {
@@ -1012,9 +1000,50 @@ async fn serve_connection(
             &mut shutdown_rx,
             &control,
             pre_auth_deadline,
+            true,
         )
         .await;
     }
+}
+
+async fn send_verify_failed_and_close<S>(
+    stream: &mut S,
+    callbacks: &Arc<ServerCallbacks>,
+    conn_guard: &Arc<CxxConnectionGuard>,
+    content_timeout: Option<Duration>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) where
+    S: AsyncWrite + Unpin,
+{
+    if let Some(on_verify_failed) = callbacks.on_verify_failed {
+        let (tx, rx) = oneshot::channel();
+        let sender_addr = Box::into_raw(Box::new(ResponseSenderHandle::new(tx))) as usize;
+        let ud = callbacks.user_data;
+        let g = conn_guard.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            on_verify_failed(
+                ud as *mut c_void,
+                g.ptr,
+                sender_addr as *mut ResponseSenderHandle,
+            );
+        })
+        .await;
+
+        let action = tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown_rx) => None,
+            res = run_with_timeout(content_timeout, rx) => res.ok().and_then(|r| r.ok()),
+        };
+        if let Some(ResponseAction::Send { bytes, .. }) = action {
+            let out = inject_connection_close(bytes);
+            let _ = run_with_timeout(content_timeout, async {
+                let _ = stream.write_all(&out).await;
+                let _ = stream.flush().await;
+            })
+            .await;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1030,6 +1059,7 @@ async fn run_http_loop<S>(
     shutdown_rx: &mut watch::Receiver<bool>,
     control: &Arc<ConnectionControl>,
     pre_auth_deadline: Option<tokio::time::Instant>,
+    tls_client_verified: bool,
 ) where
     S: AsyncRead + AsyncWrite + StreamSockOpt + Unpin,
 {
@@ -1149,6 +1179,18 @@ async fn run_http_loop<S>(
                 return;
             }
         };
+
+        if !tls_client_verified && !(parsed.method == "GET" && parsed.path == "/pair-v2") {
+            send_verify_failed_and_close(
+                &mut stream,
+                callbacks,
+                conn_guard,
+                content_timeout,
+                shutdown_rx,
+            )
+            .await;
+            return;
+        }
 
         // 3. Construct C++ Request BEFORE reading body so on_request_header inspects head and
         // attaches per-request admission leases.

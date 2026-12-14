@@ -13,7 +13,9 @@ extern "C" {
 // standard includes
 #include <array>
 #include <cctype>
+#include <cstring>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -218,6 +220,13 @@ namespace rtsp_stream {
         return;
       }
 
+      if (socket->session->rtsp_rx_replay.is_replayed(seq)) {
+        BOOST_LOG(error) << "RTSP: Rejecting replayed or non-monotonic sequence number: "sv << seq;
+
+        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        return;
+      }
+
       // We use the deterministic IV construction algorithm specified in NIST SP 800-38D
       // Section 8.2.1. The sequence number is our "invocation" field and the 'RC' in the
       // high bytes is the "fixed" field. Because each client provides their own unique
@@ -232,12 +241,26 @@ namespace rtsp_stream {
       iv[11] = 'R';  // RTSP
 
       std::vector<uint8_t> plaintext;
-      if (socket->session->rtsp_cipher->decrypt(std::string_view {(const char *) header->tag.data(), sizeof(header->tag) + bytes}, plaintext, &iv)) {
+      const std::string_view tagged_cipher {
+        (const char *) header->tag.data(),
+        sizeof(header->tag) + bytes
+      };
+      int dec_res = -1;
+      if (socket->session->rtsp_gcm_aad) {
+        const auto wire_type_len = util::endian::big<std::uint32_t>(header->typeAndLength);
+        const auto aad = crypto::build_gcm_aad('C', 'R', 0, seq, wire_type_len);
+        const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+        dec_res = socket->session->rtsp_cipher->decrypt(tagged_cipher, plaintext, &iv, aad_view);
+      } else {
+        dec_res = socket->session->rtsp_cipher->decrypt(tagged_cipher, plaintext, &iv);
+      }
+      if (dec_res) {
         BOOST_LOG(error) << "Failed to verify RTSP message tag"sv;
 
         respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
+      socket->session->rtsp_rx_replay.record(seq);
 
       msg_t req {new msg_t::element_type {}};
       if (auto status = parseRtspMessage(req.get(), (char *) plaintext.data(), (int) plaintext.size())) {
@@ -965,6 +988,10 @@ namespace rtsp_stream {
       //
       // The sequence number is 32 bits long which allows for 2^32 RTSP messages to be
       // sent to each client before the IV repeats.
+      if (session.rtsp_iv_counter == std::numeric_limits<std::uint32_t>::max()) {
+        BOOST_LOG(error) << "RTSP: Sequence counter exhausted; refusing to reuse AES-GCM IV"sv;
+        return;
+      }
       crypto::aes_t iv(12);
       session.rtsp_iv_counter++;
       std::copy_n((uint8_t *) &session.rtsp_iv_counter, sizeof(session.rtsp_iv_counter), std::begin(iv));
@@ -982,11 +1009,25 @@ namespace rtsp_stream {
 
       // Initialize the message header
       auto header = (encrypted_rtsp_header_t *) message.data();
-      header->typeAndLength = util::endian::big<std::uint32_t>(encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + message_length);
+      const auto wire_type_len = static_cast<std::uint32_t>(encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + message_length);
+      header->typeAndLength = util::endian::big<std::uint32_t>(wire_type_len);
       header->sequenceNumber = util::endian::big<std::uint32_t>(session.rtsp_iv_counter);
 
       // Encrypt the RTSP message in place
-      session.rtsp_cipher->encrypt(std::string_view {(const char *) header->payload(), (std::size_t) message_length}, header->tag.data(), &iv);
+      const std::string_view pt_view {(const char *) header->payload(), (std::size_t) message_length};
+      if (session.rtsp_gcm_aad) {
+        const auto aad = crypto::build_gcm_aad('H', 'R', 0, session.rtsp_iv_counter, wire_type_len);
+        const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+        if (session.rtsp_cipher->encrypt(pt_view, header->tag.data(), header->payload(), &iv, aad_view) < 0) {
+          BOOST_LOG(error) << "RTSP: Failed to AEAD-encrypt response"sv;
+          return;
+        }
+      } else {
+        if (session.rtsp_cipher->encrypt(pt_view, header->tag.data(), header->payload(), &iv) < 0) {
+          BOOST_LOG(error) << "RTSP: Failed to encrypt response"sv;
+          return;
+        }
+      }
 
       // Send the full encrypted message
       send(sock, std::string_view {(char *) message.data(), message.size()});
@@ -1067,10 +1108,13 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.featureFlags:" << feature_flags << std::endl;
 
     // Always request new control stream encryption if the client supports it
-    uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO | SS_ENC_AUDIO_GCM | SS_ENC_AES_256_GCM;
+    uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO | SS_ENC_AUDIO_GCM | SS_ENC_AES_256_GCM | SS_ENC_GCM_AAD;
     uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO_GCM;
     if (session.gcm_key.size() == 32 || config::nvhttp.require_cnsa2) {
       encryption_flags_requested |= SS_ENC_AES_256_GCM;
+    }
+    if (session.rtsp_gcm_aad || config::nvhttp.require_cnsa2) {
+      encryption_flags_requested |= SS_ENC_GCM_AAD;
     }
 
     // Determine the encryption desired for this remote endpoint
@@ -1490,6 +1534,16 @@ namespace rtsp_stream {
       return;
     }
 
+    if ((config::nvhttp.require_cnsa2 || session.rtsp_gcm_aad) && !(config.encryptionFlagsEnabled & SS_ENC_GCM_AAD)) {
+      BOOST_LOG(error) << "Rejecting RTSP session without negotiated SS_ENC_GCM_AAD flag"sv;
+
+      if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
+        video::clear_session_packed_ycocgr_mode();
+      }
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+
     if ((config.encryptionFlagsEnabled & SS_ENC_AES_256_GCM) && session.gcm_key.size() != 32) {
       BOOST_LOG(error) << "Rejecting SS_ENC_AES_256_GCM without a 32-byte session key"sv;
 
@@ -1644,4 +1698,86 @@ namespace rtsp_stream {
                      << messageBuffer << std::endl
                      << "---End MessageBuffer---"sv << std::endl;
   }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    bool handle_encrypted_rtsp_frame_for_test(
+      launch_session_t &session,
+      std::uint32_t type_and_len_be,
+      std::uint32_t seq_be,
+      std::span<const std::uint8_t, 16> tag,
+      std::string_view ciphertext,
+      std::vector<std::uint8_t> &plaintext_out
+    ) {
+      if (!session.rtsp_cipher) {
+        return false;
+      }
+      const auto wire_type_len = util::endian::big<std::uint32_t>(type_and_len_be);
+      if (!(wire_type_len & encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT)) {
+        return false;
+      }
+      const auto payload_len = wire_type_len & ~encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT;
+      if (payload_len != ciphertext.size()) {
+        return false;
+      }
+      const auto seq = util::endian::big<std::uint32_t>(seq_be);
+      if (session.rtsp_rx_replay.is_replayed(seq)) {
+        return false;
+      }
+      crypto::aes_t iv(12, 0);
+      std::copy_n(reinterpret_cast<const std::uint8_t *>(&seq), sizeof(seq), iv.begin());
+      iv[10] = 'C';
+      iv[11] = 'R';
+      std::string combined;
+      combined.reserve(tag.size() + ciphertext.size());
+      combined.append(reinterpret_cast<const char *>(tag.data()), tag.size());
+      combined.append(ciphertext);
+      int dec_res = -1;
+      if (session.rtsp_gcm_aad) {
+        const auto aad = crypto::build_gcm_aad('C', 'R', 0, seq, wire_type_len);
+        const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+        dec_res = session.rtsp_cipher->decrypt(combined, plaintext_out, &iv, aad_view);
+      } else {
+        dec_res = session.rtsp_cipher->decrypt(combined, plaintext_out, &iv);
+      }
+      if (dec_res != 0) {
+        return false;
+      }
+      session.rtsp_rx_replay.record(seq);
+      return true;
+    }
+
+    std::optional<std::vector<std::uint8_t>> seal_rtsp_frame_for_test(
+      launch_session_t &session,
+      std::string_view plaintext
+    ) {
+      if (!session.rtsp_cipher || session.rtsp_iv_counter == std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+      }
+      session.rtsp_iv_counter++;
+      crypto::aes_t iv(12, 0);
+      std::copy_n(reinterpret_cast<const std::uint8_t *>(&session.rtsp_iv_counter), sizeof(session.rtsp_iv_counter), iv.begin());
+      iv[10] = 'H';
+      iv[11] = 'R';
+      std::vector<std::uint8_t> message(sizeof(encrypted_rtsp_header_t) + plaintext.size());
+      auto *hdr = reinterpret_cast<encrypted_rtsp_header_t *>(message.data());
+      const auto wire_type_len = static_cast<std::uint32_t>(encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + plaintext.size());
+      hdr->typeAndLength = util::endian::big<std::uint32_t>(wire_type_len);
+      hdr->sequenceNumber = util::endian::big<std::uint32_t>(session.rtsp_iv_counter);
+      std::memcpy(hdr->payload(), plaintext.data(), plaintext.size());
+      int enc_res = -1;
+      if (session.rtsp_gcm_aad) {
+        const auto aad = crypto::build_gcm_aad('H', 'R', 0, session.rtsp_iv_counter, wire_type_len);
+        const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+        enc_res = session.rtsp_cipher->encrypt(plaintext, hdr->tag.data(), hdr->payload(), &iv, aad_view);
+      } else {
+        enc_res = session.rtsp_cipher->encrypt(plaintext, hdr->tag.data(), hdr->payload(), &iv);
+      }
+      if (enc_res < 0) {
+        return std::nullopt;
+      }
+      return message;
+    }
+  }  // namespace test_support
+#endif
 }  // namespace rtsp_stream
