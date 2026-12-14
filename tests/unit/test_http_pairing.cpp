@@ -25,13 +25,13 @@
 
 // lib includes
 #include <boost/asio.hpp>
-#include <boost/asio/ssl.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <filesystem>
 #include <fstream>
 #include <openssl/rand.h>
 #include <Simple-Web-Server/client_http.hpp>
+#include <Simple-Web-Server/client_https.hpp>
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
@@ -1543,43 +1543,37 @@ namespace {
     const crypto::creds_t &client_creds,
     const std::string &target
   ) {
-    namespace ssl = boost::asio::ssl;
-    using boost::asio::ip::tcp;
-    boost::asio::io_context io;
-    ssl::context ctx {ssl::context::tls_client};
-    SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION);
-    ctx.set_verify_mode(ssl::verify_none);
-    ctx.use_certificate(boost::asio::buffer(client_creds.x509), ssl::context::pem);
-    ctx.use_private_key(boost::asio::buffer(client_creds.pkey), ssl::context::pem);
+    namespace fs = std::filesystem;
+    static std::atomic<unsigned> seq {0};
+    const unsigned id = seq.fetch_add(1, std::memory_order_relaxed);
+    const auto cert_file = fs::path {SUNSHINE_TEST_BIN_DIR} / std::format("pair_v2_cli_cert_{}.pem", id);
+    const auto key_file = fs::path {SUNSHINE_TEST_BIN_DIR} / std::format("pair_v2_cli_key_{}.pem", id);
+    const auto cleanup_creds = util::fail_guard([&]() {
+      std::error_code ec;
+      fs::remove(cert_file, ec);
+      fs::remove(key_file, ec);
+    });
+    {
+      std::ofstream {cert_file} << client_creds.x509;
+      std::ofstream {key_file} << client_creds.pkey;
+    }
 
-    ssl::stream<tcp::socket> stream {io, ctx};
-    stream.lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
-    stream.handshake(ssl::stream_base::client);
-
-    const std::string req = std::format(
-      "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-      target,
-      port
-    );
-    boost::asio::write(stream, boost::asio::buffer(req));
-
-    std::string raw;
-    boost::system::error_code ec;
-    boost::asio::read(stream, boost::asio::dynamic_buffer(raw), ec);
-
-    const auto hdr_end = raw.find("\r\n\r\n");
-    EXPECT_NE(hdr_end, std::string::npos);
-    if (hdr_end == std::string::npos) {
+    SimpleWeb::Client<SimpleWeb::HTTPS> cli {
+      std::format("127.0.0.1:{}", port),
+      false,
+      cert_file.string(),
+      key_file.string()
+    };
+    const auto resp = cli.request("GET", target);
+    EXPECT_NE(resp, nullptr);
+    if (!resp) {
       return {};
     }
-    const auto line_end = raw.find("\r\n");
-    const std::string status_line = raw.substr(0, line_end);
     int code = 0;
-    const auto sp1 = status_line.find(' ');
-    if (sp1 != std::string::npos) {
-      code = std::stoi(status_line.substr(sp1 + 1));
+    if (!resp->status_code.empty()) {
+      code = std::stoi(resp->status_code);
     }
-    return {code, raw.substr(hdr_end + 4)};
+    return {code, resp->content.string()};
   }
 
   boost::property_tree::ptree parse_xml_body(const std::string &xml) {
