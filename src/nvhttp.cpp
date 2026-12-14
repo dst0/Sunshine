@@ -82,15 +82,24 @@ namespace nvhttp {
   }
 
   namespace {
+    struct tls_peer_cert_t {
+      std::string pem;
+      std::array<std::uint8_t, 48> sha384 {};
+      bool cnsa2_compliant = false;
+    };
+
     bool remember_verified_client(std::uint64_t connection_id, verified_client_t client);
     void forget_verified_client(std::uint64_t connection_id) noexcept;
+    void remember_tls_peer_cert(std::uint64_t connection_id, const std::uint8_t *cert_der, std::size_t cert_der_len);
+    std::optional<tls_peer_cert_t> lookup_tls_peer_cert(std::uint64_t connection_id);
+    void forget_tls_peer_cert(std::uint64_t connection_id) noexcept;
   }  // namespace
 
   bool handler_runs_outside_host_state_lock(const std::string_view path) {
     // `/sds` handlers only enqueue work and park long-polls. Pairing has its own locks
     // (pairing sessions, paired-client store) and waits for the Web UI PIN and the client's
     // next round trip, so holding the host lock there would stall every GameStream request.
-    return path == "/sds"sv || path.starts_with("/sds/"sv) || path == "/pair"sv;
+    return path == "/sds"sv || path.starts_with("/sds/"sv) || path == "/pair"sv || path == "/pair-v2"sv;
   }
 
   /**
@@ -134,6 +143,7 @@ namespace nvhttp {
       serialize_gamestream_handlers(*this);
       on_connection_closed = [](const std::uint64_t connection_id) {
         forget_verified_client(connection_id);
+        forget_tls_peer_cert(connection_id);
         forget_pairing_connection(connection_id);
       };
       on_request_header = [](const std::shared_ptr<Request> &request) {
@@ -155,6 +165,7 @@ namespace nvhttp {
       if (verify_) {
         config.require_client_cert = true;
         on_verify_client = [this](const std::uint64_t connection_id, const std::uint8_t *cert_der, const std::size_t cert_der_len) {
+          remember_tls_peer_cert(connection_id, cert_der, cert_der_len);
           auto client = verify_(cert_der, cert_der_len);
           if (!client) {
             return false;
@@ -293,6 +304,66 @@ namespace nvhttp {
         return;
       }
       auto &registry = verified_connections();
+      std::scoped_lock lock {registry.mutex};
+      registry.entries.erase(connection_id);
+    }
+
+    struct tls_peer_registry_t {
+      std::mutex mutex;
+      std::unordered_map<std::uint64_t, tls_peer_cert_t> entries;
+    };
+
+    tls_peer_registry_t &tls_peer_registry() {
+      static tls_peer_registry_t registry;
+      return registry;
+    }
+
+    void remember_tls_peer_cert(const std::uint64_t connection_id, const std::uint8_t *cert_der, const std::size_t cert_der_len) {
+      if (connection_id == 0) {
+        return;
+      }
+      if (!cert_der || cert_der_len == 0) {
+        forget_tls_peer_cert(connection_id);
+        return;
+      }
+      const unsigned char *der_ptr = cert_der;
+      crypto::x509_t x509 {d2i_X509(nullptr, &der_ptr, static_cast<long>(cert_der_len))};
+      if (!x509 || der_ptr != cert_der + cert_der_len) {
+        forget_tls_peer_cert(connection_id);
+        return;
+      }
+      const auto fp = crypto::cert_sha384(x509);
+      if (!fp) {
+        forget_tls_peer_cert(connection_id);
+        return;
+      }
+      tls_peer_cert_t info {
+        crypto::pem(x509),
+        *fp,
+        crypto::is_cnsa2_compliant_cert(x509),
+      };
+      auto &registry = tls_peer_registry();
+      std::scoped_lock lock {registry.mutex};
+      registry.entries.insert_or_assign(connection_id, std::move(info));
+    }
+
+    std::optional<tls_peer_cert_t> lookup_tls_peer_cert(const std::uint64_t connection_id) {
+      if (connection_id == 0) {
+        return std::nullopt;
+      }
+      auto &registry = tls_peer_registry();
+      std::scoped_lock lock {registry.mutex};
+      if (const auto it = registry.entries.find(connection_id); it != registry.entries.end()) {
+        return it->second;
+      }
+      return std::nullopt;
+    }
+
+    void forget_tls_peer_cert(const std::uint64_t connection_id) noexcept {
+      if (connection_id == 0) {
+        return;
+      }
+      auto &registry = tls_peer_registry();
       std::scoped_lock lock {registry.mutex};
       registry.entries.erase(connection_id);
     }
@@ -807,6 +878,18 @@ namespace nvhttp {
       launch_session->sds_revert_resolution = (revert_it->second == "1");
     }
 
+    // Negotiate 22-byte domain-separated GCM AAD (`sdsGcmAad=1`)
+    const auto sds_gcm_aad_arg = get_arg(args, "sdsGcmAad", "0");
+    if (sds_gcm_aad_arg != "0"sv && sds_gcm_aad_arg != "1"sv) {
+      BOOST_LOG(error) << "Rejecting launch/resume with invalid sdsGcmAad value"sv;
+      return nullptr;
+    }
+    if (config::nvhttp.require_cnsa2 && sds_gcm_aad_arg != "1"sv) {
+      BOOST_LOG(error) << "Rejecting launch/resume without sdsGcmAad=1 while require_cnsa2 is enabled"sv;
+      return nullptr;
+    }
+    launch_session->rtsp_gcm_aad = (sds_gcm_aad_arg == "1"sv);
+
     // Encrypted RTSP is enabled with client reported corever >= 1
     auto corever = util::from_view(get_arg(args, "corever", "0"));
     if (config::nvhttp.require_cnsa2 && corever < 1) {
@@ -1218,12 +1301,143 @@ namespace nvhttp {
    * @param tree XML property tree used for the response body.
    * @param pin PIN supplied by the client during pairing.
    */
+  namespace {
+    void complete_pair_v2_init(pair_session_t &sess, pt::ptree &tree, const std::string &pin) {
+      auto &v2 = *sess.v2_state;
+      auto server_x509 = crypto::x509(conf_intern.servercert);
+      auto server_pkey = crypto::pkey(conf_intern.pkey);
+      const auto server_der = crypto::x509_der(server_x509);
+      if (!server_x509 || !server_pkey || !server_der || server_der->size() > 65535) {
+        fail_pair(sess, tree, "Server pairing credentials unavailable");
+        return;
+      }
+      if (config::nvhttp.require_cnsa2 && !crypto::is_cnsa2_compliant_cert(server_x509)) {
+        fail_pair(sess, tree, "Server certificate does not satisfy CNSA 2.0");
+        return;
+      }
+
+      auto keys = crypto::derive_pair_v2_keys(pin, v2.transcript_hash);
+      if (!keys) {
+        fail_pair(sess, tree, "Failed to derive pairing keys");
+        return;
+      }
+      auto cleanse_keys = util::fail_guard([&keys]() {
+        keys->cleanse();
+      });
+
+      constexpr std::string_view server_sig_label = "SDS-PAIR-V2-SERVER-SIG\0"sv;
+      std::string sig_msg;
+      sig_msg.reserve(server_sig_label.size() + v2.transcript_hash.size());
+      sig_msg.append(server_sig_label);
+      sig_msg.append(reinterpret_cast<const char *>(v2.transcript_hash.data()), v2.transcript_hash.size());
+      const auto server_sig = crypto::sign384(server_pkey, sig_msg);
+      if (server_sig.empty() || server_sig.size() > 65535) {
+        fail_pair(sess, tree, "Failed to sign pairing transcript");
+        return;
+      }
+
+      std::string pt_s2c;
+      pt_s2c.reserve(v2.server_fp.size() + 2 + server_der->size() + 2 + server_sig.size());
+      pt_s2c.append(reinterpret_cast<const char *>(v2.server_fp.data()), v2.server_fp.size());
+      const auto der_len = static_cast<std::uint16_t>(server_der->size());
+      pt_s2c.push_back(static_cast<char>((der_len >> 8) & 0xFFu));
+      pt_s2c.push_back(static_cast<char>(der_len & 0xFFu));
+      pt_s2c.append(reinterpret_cast<const char *>(server_der->data()), server_der->size());
+      const auto sig_len = static_cast<std::uint16_t>(server_sig.size());
+      pt_s2c.push_back(static_cast<char>((sig_len >> 8) & 0xFFu));
+      pt_s2c.push_back(static_cast<char>(sig_len & 0xFFu));
+      pt_s2c.append(reinterpret_cast<const char *>(server_sig.data()), server_sig.size());
+
+      std::array<std::uint8_t, 12> iv_s2c {};
+      if (RAND_bytes(iv_s2c.data(), static_cast<int>(iv_s2c.size())) != 1) {
+        fail_pair(sess, tree, "Failed to generate pairing nonce");
+        return;
+      }
+
+      constexpr std::string_view s2c_aad_label = "SDS-PAIR-V2-S2C\0"sv;
+      std::string aad_s2c;
+      aad_s2c.reserve(s2c_aad_label.size() + v2.transcript_hash.size());
+      aad_s2c.append(s2c_aad_label);
+      aad_s2c.append(reinterpret_cast<const char *>(v2.transcript_hash.data()), v2.transcript_hash.size());
+
+      const auto sealed = crypto::seal_aes256_gcm(keys->k_s2c, iv_s2c, aad_s2c, pt_s2c);
+      if (!sealed) {
+        fail_pair(sess, tree, "Failed to seal pairing payload");
+        return;
+      }
+
+      v2.k_c2s = std::move(keys->k_c2s);
+      v2.k_receipt = std::move(keys->k_receipt);
+
+      tree.put("root.<xmlattr>.status_code", 200);
+      tree.put("root.paired", 1);
+      tree.put("root.pairingversion", 2);
+      tree.put("root.servernonce", util::hex_vec(v2.server_nonce, true));
+      tree.put("root.serverfp", util::hex_vec(v2.server_fp, true));
+      tree.put("root.iv", util::hex_vec(iv_s2c, true));
+      tree.put("root.payload", util::hex_vec(*sealed, true));
+    }
+
+    bool is_valid_unique_id(const std::string_view unique_id) {
+      if (unique_id.empty() || unique_id.size() > 64) {
+        return false;
+      }
+      return std::ranges::all_of(unique_id, [](const char ch) {
+        return (ch >= '0' && ch <= '9') ||
+               (ch >= 'a' && ch <= 'z') ||
+               (ch >= 'A' && ch <= 'Z') ||
+               ch == '_' || ch == '-' || ch == '.';
+      });
+    }
+
+    bool is_hex_bytes(const std::string_view s, const std::size_t expected_bytes) {
+      if (s.size() != expected_bytes * 2) {
+        return false;
+      }
+      return std::ranges::all_of(s, [](const unsigned char ch) {
+        return std::isxdigit(ch) != 0;
+      });
+    }
+
+    bool is_hex_min_bytes(const std::string_view s, const std::size_t min_bytes) {
+      if (s.size() < min_bytes * 2 || (s.size() % 2) != 0) {
+        return false;
+      }
+      return std::ranges::all_of(s, [](const unsigned char ch) {
+        return std::isxdigit(ch) != 0;
+      });
+    }
+
+    bool is_client_cert_disabled_unlocked(const X509 *peer_x509) {
+      if (!peer_x509) {
+        return false;
+      }
+      for (const auto &existing : client_root.named_devices) {
+        auto existing_x509 = crypto::x509(existing.cert);
+        if (existing_x509 && X509_cmp(existing_x509.get(), peer_x509) == 0 && !existing.enabled) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }  // namespace
+
   void getservercert(pair_session_t &sess, pt::ptree &tree, const std::string &pin) {
     if (sess.last_phase != PAIR_PHASE::NONE) {
       fail_pair(sess, tree, "Out of order call to getservercert");
       return;
     }
     sess.last_phase = PAIR_PHASE::GETSERVERCERT;
+
+    if (sess.v2_state) {
+      complete_pair_v2_init(sess, tree, pin);
+      return;
+    }
+
+    if (config::nvhttp.require_cnsa2) {
+      fail_pair(sess, tree, "CNSA 2.0 requires TLS 1.3 pairing via /pair-v2");
+      return;
+    }
 
     if (sess.async_insert_pin.salt.size() < 32) {
       fail_pair(sess, tree, "Salt too short");
@@ -1563,6 +1777,18 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
+    if (config::nvhttp.require_cnsa2) {
+      if constexpr (std::is_same_v<SimpleWeb::HTTP, T>) {
+        BOOST_LOG(warning) << "Rejecting plain HTTP /pair request while require_cnsa2 is enabled"sv;
+      } else {
+        BOOST_LOG(warning) << "Rejecting legacy AES-ECB /pair request while require_cnsa2 is enabled"sv;
+      }
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "CNSA 2.0 requires TLS 1.3 pairing via /pair-v2");
+      return;
+    }
+
     auto args = request->parse_query_string();
     if (args.find("uniqueid"s) == std::end(args)) {
       tree.put("root.<xmlattr>.status_code", 400);
@@ -1669,6 +1895,305 @@ namespace nvhttp {
       map_id_sess.erase(sess_it);
     }
     return false;
+  }
+
+  void pair_v2(const resp_https_t response, const req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    const auto tls_peer = lookup_tls_peer_cert(request->connection_id());
+    if (!tls_peer) {
+      write_unauthorized(response);
+      return;
+    }
+
+    pt::ptree tree;
+    auto fg = util::fail_guard([&tree, &response]() {
+      std::ostringstream data;
+      pt::write_xml(data, tree);
+      response->write(data.str());
+      response->close_connection_after_response = true;
+    });
+
+    auto fail_v2 = [&](const int status_code, const std::string &msg) {
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", status_code);
+      tree.put("root.<xmlattr>.status_message", msg);
+    };
+
+    const auto peer_x509 = crypto::x509(tls_peer->pem);
+    if (!peer_x509) {
+      fail_v2(401, "Invalid TLS client certificate");
+      return;
+    }
+
+    if (config::nvhttp.require_cnsa2 && !tls_peer->cnsa2_compliant) {
+      fail_v2(403, "Client certificate does not meet CNSA 2.0 requirements");
+      return;
+    }
+
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      if (is_client_cert_disabled_unlocked(peer_x509.get())) {
+        fail_v2(403, "Client certificate is disabled");
+        return;
+      }
+    }
+
+    const auto server_x509 = crypto::x509(conf_intern.servercert);
+    const auto server_fp = crypto::cert_sha384(server_x509);
+    if (!server_x509 || !server_fp) {
+      fail_v2(500, "Server pairing credentials unavailable");
+      return;
+    }
+    if (config::nvhttp.require_cnsa2 && !crypto::is_cnsa2_compliant_cert(server_x509)) {
+      fail_v2(403, "Server certificate does not satisfy CNSA 2.0");
+      return;
+    }
+
+    auto args = request->parse_query_string();
+    const auto uniqID = get_arg(args, "uniqueid");
+    if (!is_valid_unique_id(uniqID)) {
+      fail_v2(400, "Invalid uniqueid parameter");
+      return;
+    }
+
+    const auto phrase = get_arg(args, "phrase");
+    if (phrase == "init"sv) {
+      const auto devicename = get_arg(args, "devicename");
+      const auto salt_hex = get_arg(args, "salt");
+      const auto client_nonce_hex = get_arg(args, "clientnonce");
+      const auto client_fp_hex = get_arg(args, "clientfp");
+      const auto client_cert_hex = get_arg(args, "clientcert");
+
+      if (!is_valid_pairing_name(devicename)) {
+        fail_v2(400, "Invalid devicename parameter");
+        return;
+      }
+      if (!is_hex_bytes(salt_hex, 32) || !is_hex_bytes(client_nonce_hex, 32) || !is_hex_bytes(client_fp_hex, 48) || !is_hex_min_bytes(client_cert_hex, 1)) {
+        fail_v2(400, "Invalid pairing parameters");
+        return;
+      }
+
+      const auto salt = util::from_hex<std::array<std::uint8_t, 32>>(salt_hex, true);
+      const auto client_nonce = util::from_hex<std::array<std::uint8_t, 32>>(client_nonce_hex, true);
+      const auto client_fp = util::from_hex<std::array<std::uint8_t, 48>>(client_fp_hex, true);
+      const auto client_cert_pem = util::from_hex_vec(client_cert_hex, true);
+      const auto param_x509 = crypto::x509(client_cert_pem);
+
+      if (!param_x509 || X509_cmp(param_x509.get(), peer_x509.get()) != 0 || !crypto::constant_time_eq(std::string_view {reinterpret_cast<const char *>(client_fp.data()), client_fp.size()}, std::string_view {reinterpret_cast<const char *>(tls_peer->sha384.data()), tls_peer->sha384.size()})) {
+        fail_v2(403, "Client certificate fingerprint mismatch");
+        return;
+      }
+
+      std::array<std::uint8_t, 32> server_nonce {};
+      if (RAND_bytes(server_nonce.data(), static_cast<int>(server_nonce.size())) != 1) {
+        fail_v2(500, "Failed to generate server nonce");
+        return;
+      }
+
+      const auto transcript_hash = crypto::compute_pair_v2_transcript_hash(
+        salt,
+        client_nonce,
+        server_nonce,
+        tls_peer->sha384,
+        *server_fp,
+        uniqID
+      );
+
+      const bool pin_stdin = config::sunshine.flags[config::flag::PIN_STDIN];
+      auto make_v2_session = [&]() {
+        pair_session_t fresh_sess;
+        fresh_sess.client.uniqueID = uniqID;
+        fresh_sess.client.cert = tls_peer->pem;
+        fresh_sess.async_insert_pin.device_name = devicename;
+        fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(boost::asio::ip::make_address(request->remote_endpoint().address().to_string()));
+        fresh_sess.async_insert_pin.local_address = request->local_endpoint().address().to_string();
+        if (!pin_stdin) {
+          fresh_sess.async_insert_pin.response = response;
+          fresh_sess.async_insert_pin.connection_id = request->connection_id();
+        }
+        pair_session_t::v2_state_t st;
+        st.salt = salt;
+        st.client_nonce = client_nonce;
+        st.server_nonce = server_nonce;
+        st.client_fp = tls_peer->sha384;
+        st.server_fp = *server_fp;
+        st.transcript_hash = transcript_hash;
+        fresh_sess.v2_state.emplace(std::move(st));
+        return fresh_sess;
+      };
+
+      std::string pairing_id;
+      auto insert_result = insert_pair_session(make_v2_session(), pairing_id);
+      if (insert_result == pair_session_insert_e::ALREADY_EXISTS && evict_abandoned_pair_session(uniqID)) {
+        insert_result = insert_pair_session(make_v2_session(), pairing_id);
+      }
+      switch (insert_result) {
+        using enum pair_session_insert_e;
+        case ALREADY_EXISTS:
+          fail_v2(409, "A pairing session with this uniqueid already exists");
+          return;
+        case FULL:
+          fail_v2(503, "Too many pending pairing sessions");
+          return;
+        case ADDED:
+          break;
+        default:
+          std::unreachable();
+      }
+
+      if (!pin_stdin) {
+        response->set_wait_limit(PAIRING_SESSION_TIMEOUT);
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+        system_tray::update_tray_require_pin();
+#endif
+        fg.disable();
+        return;
+      }
+
+      std::string pin_str;
+      std::cout << "Please insert pin: "sv;
+      std::getline(std::cin, pin_str);
+
+      std::scoped_lock lock {map_id_sess_mutex()};
+      expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+      const auto sess_it = map_id_sess.find(uniqID);
+      if (sess_it == map_id_sess.end() || sess_it->second.async_insert_pin.id != pairing_id) {
+        fail_v2(408, "Pairing session expired");
+        return;
+      }
+      getservercert(sess_it->second, tree, pin_str);
+      if (sess_it->second.failed) {
+        map_id_sess.erase(sess_it);
+      }
+      return;
+    }
+
+    if (phrase == "confirm"sv) {
+      const auto iv_hex = get_arg(args, "iv");
+      const auto proof_hex = get_arg(args, "proof");
+      if (!is_hex_bytes(iv_hex, 12) || !is_hex_min_bytes(proof_hex, crypto::cipher::tag_size)) {
+        fail_v2(400, "Invalid pairing proof format");
+        return;
+      }
+      const auto iv_c2s = util::from_hex<std::array<std::uint8_t, 12>>(iv_hex, true);
+      const auto proof_bytes = util::from_hex_vec(proof_hex, true);
+
+      std::optional<pair_session_t> sess_holder;
+      {
+        std::scoped_lock lock {map_id_sess_mutex()};
+        expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+        const auto sess_it = map_id_sess.find(uniqID);
+        if (sess_it == map_id_sess.end() || !sess_it->second.v2_state || sess_it->second.last_phase != PAIR_PHASE::GETSERVERCERT) {
+          fail_v2(400, "Invalid or out-of-order pairing session");
+          return;
+        }
+        sess_holder.emplace(std::move(sess_it->second));
+        map_id_sess.erase(sess_it);
+      }
+
+      auto &sess = *sess_holder;
+      const auto &v2 = *sess.v2_state;
+      const auto sess_x509 = crypto::x509(sess.client.cert);
+      if (!sess_x509 || X509_cmp(sess_x509.get(), peer_x509.get()) != 0 || !crypto::constant_time_eq(std::string_view {reinterpret_cast<const char *>(tls_peer->sha384.data()), tls_peer->sha384.size()}, std::string_view {reinterpret_cast<const char *>(v2.client_fp.data()), v2.client_fp.size()})) {
+        complete_pairing(sess, false);
+        fail_v2(403, "TLS client identity changed mid-pairing");
+        return;
+      }
+
+      constexpr std::string_view c2s_aad_label = "SDS-PAIR-V2-C2S\0"sv;
+      std::string aad_c2s;
+      aad_c2s.reserve(c2s_aad_label.size() + v2.transcript_hash.size());
+      aad_c2s.append(c2s_aad_label);
+      aad_c2s.append(reinterpret_cast<const char *>(v2.transcript_hash.data()), v2.transcript_hash.size());
+
+      const auto opened = crypto::open_aes256_gcm(v2.k_c2s, iv_c2s, aad_c2s, proof_bytes);
+      if (!opened || opened->size() < v2.client_fp.size() + 2) {
+        complete_pairing(sess, false);
+        fail_v2(403, "Pairing proof verification failed");
+        return;
+      }
+
+      const std::size_t fp_len = v2.client_fp.size();
+      const std::uint16_t sig_len = static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>((*opened)[fp_len]) << 8) | static_cast<std::uint16_t>((*opened)[fp_len + 1])
+      );
+      if (opened->size() != fp_len + 2 + sig_len || sig_len == 0) {
+        complete_pairing(sess, false);
+        fail_v2(400, "Malformed pairing proof");
+        return;
+      }
+
+      if (!crypto::constant_time_eq(
+            std::string_view {reinterpret_cast<const char *>(opened->data()), fp_len},
+            std::string_view {reinterpret_cast<const char *>(v2.client_fp.data()), fp_len}
+          )) {
+        complete_pairing(sess, false);
+        fail_v2(403, "Client fingerprint mismatch in proof");
+        return;
+      }
+
+      constexpr std::string_view client_sig_label = "SDS-PAIR-V2-CLIENT-SIG\0"sv;
+      std::string client_sig_msg;
+      client_sig_msg.reserve(client_sig_label.size() + v2.transcript_hash.size());
+      client_sig_msg.append(client_sig_label);
+      client_sig_msg.append(reinterpret_cast<const char *>(v2.transcript_hash.data()), v2.transcript_hash.size());
+      const std::string_view client_sig_view {
+        reinterpret_cast<const char *>(opened->data() + fp_len + 2),
+        sig_len
+      };
+      if (!crypto::verify384(peer_x509, client_sig_msg, client_sig_view)) {
+        complete_pairing(sess, false);
+        fail_v2(403, "Client signature verification failed");
+        return;
+      }
+
+      const std::string client_name = !sess.client.name.empty() ?
+                                        sess.client.name :
+                                        (!sess.async_insert_pin.device_name.empty() ? sess.async_insert_pin.device_name : "Moonlight Client"s);
+      std::string cert_copy = tls_peer->pem;
+      if (add_authorized_client(client_name, std::move(cert_copy)).empty()) {
+        complete_pairing(sess, false);
+        fail_v2(500, "Failed to persist authorized client");
+        return;
+      }
+
+      std::array<std::uint8_t, 12> iv_r {};
+      if (RAND_bytes(iv_r.data(), static_cast<int>(iv_r.size())) != 1) {
+        complete_pairing(sess, false);
+        fail_v2(500, "Failed to generate receipt nonce");
+        return;
+      }
+
+      constexpr std::string_view receipt_pt_label = "SDS-PAIRED-V2\0"sv;
+      std::string receipt_pt;
+      receipt_pt.reserve(receipt_pt_label.size() + v2.transcript_hash.size());
+      receipt_pt.append(receipt_pt_label);
+      receipt_pt.append(reinterpret_cast<const char *>(v2.transcript_hash.data()), v2.transcript_hash.size());
+
+      constexpr std::string_view receipt_aad_label = "SDS-PAIR-V2-RECEIPT\0"sv;
+      std::string aad_r;
+      aad_r.reserve(receipt_aad_label.size() + v2.transcript_hash.size());
+      aad_r.append(receipt_aad_label);
+      aad_r.append(reinterpret_cast<const char *>(v2.transcript_hash.data()), v2.transcript_hash.size());
+
+      const auto sealed_receipt = crypto::seal_aes256_gcm(v2.k_receipt, iv_r, aad_r, receipt_pt);
+      if (!sealed_receipt) {
+        complete_pairing(sess, false);
+        fail_v2(500, "Failed to seal pairing receipt");
+        return;
+      }
+
+      tree.put("root.<xmlattr>.status_code", 200);
+      tree.put("root.paired", 1);
+      tree.put("root.pairingversion", 2);
+      tree.put("root.iv", util::hex_vec(iv_r, true));
+      tree.put("root.receipt", util::hex_vec(*sealed_receipt, true));
+      complete_pairing(sess, true);
+      return;
+    }
+
+    fail_v2(400, "Unsupported pairing phrase");
   }
 
   namespace {
@@ -2170,11 +2695,14 @@ namespace nvhttp {
 
     auto current_appid = proc::proc.running();
     tree.put("root.PairStatus", pair_status);
+    tree.put("root.PairingVersion", 2);
     tree.put("root.currentgame", current_appid);
     tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
 
     // secure-desktop-stream feature discovery (DESIGN 3.1), only for paired HTTPS clients.
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      tree.put("root.sdsPairingVersion", 2);
+      tree.put("root.sdsGcmAad", 1);
       if (video::is_vaapi_hevc_10bit_supported()) {
         tree.put(
           "root.sdsPacked444MaxSize",
@@ -2532,6 +3060,7 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
+    tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);
@@ -2753,6 +3282,7 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
+    tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);
@@ -2862,6 +3392,11 @@ namespace nvhttp {
       BOOST_LOG(debug) << subject_name.data() << " -- "sv << (verified ? "verified"sv : "denied"sv);
     });
 
+    if (config::nvhttp.require_cnsa2 && !crypto::is_cnsa2_compliant_cert(x509)) {
+      BOOST_LOG(warning) << "Rejecting non-CNSA-2.0 client certificate while require_cnsa2 is enabled"sv;
+      return std::nullopt;
+    }
+
     std::lock_guard lock {client_auth_mutex()};
     auto err_str = verify_client_certificate(x509.get());
     if (err_str) {
@@ -2927,9 +3462,11 @@ namespace nvhttp {
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
+    https_server.config.allow_unverified_pairing_path = true;
     https_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
       pair<SunshineHTTPS>(resp, req);
     };
+    https_server.resource["^/pair-v2$"]["GET"] = pair_v2;
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
     https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
@@ -3090,7 +3627,8 @@ namespace nvhttp {
       const std::string &certificate_file,
       const std::string &private_key_file,
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
-      const bool verify_paired_clients
+      const bool verify_paired_clients,
+      const bool allow_unverified_pairing_path
     ) {
       /**
        * @brief Expose the production HTTPS handler scope to lifetime regression tests.
@@ -3102,6 +3640,7 @@ namespace nvhttp {
       };
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
+      server->config.allow_unverified_pairing_path = allow_unverified_pairing_path;
       handler_scope = server->handler_runner;
       if (verify_paired_clients) {
         server->set_verify_callback(verify_client_connection);
@@ -3156,6 +3695,25 @@ namespace nvhttp {
       pair<SunshineHTTPS>(std::move(response), std::move(request));
     }
 
+    void pair_v2_https(resp_https_t response, req_https_t request) {
+      pair_v2(std::move(response), std::move(request));
+    }
+
+    void pair_http(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
+    ) {
+      pair<SimpleWeb::HTTP>(std::move(response), std::move(request));
+    }
+
+    std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_for_test(
+      const bool host_audio,
+      const SimpleWeb::CaseInsensitiveMultimap &args,
+      const verified_client_t &client
+    ) {
+      return make_launch_session(host_audio, args, client);
+    }
+
     std::pair<bool, std::string> get_client_status(const std::string_view cert_pem) {
       std::lock_guard lock {client_auth_mutex()};
       return nvhttp::get_client_status(cert_pem);
@@ -3177,13 +3735,6 @@ namespace nvhttp {
       auto &registry = verified_connections();
       std::scoped_lock lock {registry.mutex};
       return registry.entries.size();
-    }
-
-    void pair_http(
-      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
-      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
-    ) {
-      pair<SimpleWeb::HTTP>(std::move(response), std::move(request));
     }
 
     void reset_client_state() {

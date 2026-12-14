@@ -656,6 +656,7 @@ namespace SimpleWeb {
       std::string key_file;
       std::string verify_file;
       bool require_client_cert {false};
+      bool allow_unverified_pairing_path {false};
     };
 
     Config config;
@@ -1021,6 +1022,7 @@ namespace SimpleWeb {
         cfg.key_file = config.key_file.empty() ? nullptr : config.key_file.c_str();
         cfg.verify_file = config.verify_file.empty() ? nullptr : config.verify_file.c_str();
         cfg.require_client_cert = config.require_client_cert || static_cast<bool>(on_verify_client);
+        cfg.allow_unverified_pairing_path = config.allow_unverified_pairing_path;
         cfg.timeout_handshake_ms = config.timeout_handshake_ms > 0 ? static_cast<std::uint64_t>(config.timeout_handshake_ms) : 0;
         cfg.pre_auth_lifetime_ms = config.pre_auth_lifetime_ms > 0 ? static_cast<std::uint64_t>(config.pre_auth_lifetime_ms) : 0;
 

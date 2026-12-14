@@ -20,10 +20,23 @@
 #include <rs.h>
 
 // local includes
+#include <src/crypto.h>
 #include <src/network.h>
 
 namespace stream {
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
+  bool test_control_seal_and_unseal_aad(
+    const crypto::aes_t &key,
+    bool use_v2_iv,
+    bool use_gcm_aad,
+    std::uint32_t seq,
+    std::uint16_t type,
+    std::string_view payload,
+    crypto::replay_window_t &rx_window,
+    bool corrupt_aad_before_decrypt,
+    std::uint16_t &out_type,
+    std::vector<std::uint8_t> &out_plain
+  );
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
 
@@ -137,4 +150,26 @@ TEST(ControlPacketTests, AcceptsTypeAndPayload) {
   ASSERT_TRUE(message);
   EXPECT_EQ(message->first, 0x0206);
   EXPECT_EQ(message->second, "abc");
+}
+
+TEST(ControlSecurityTests, EnforcesAadAnd512WindowAntiReplay) {
+  crypto::aes_t key(32, 0x7E);
+  crypto::replay_window_t rx_window {false};
+  std::uint16_t out_type = 0;
+  std::vector<std::uint8_t> out_plain;
+
+  // 1. AAD tamper fails before recording sequence number
+  EXPECT_FALSE(stream::test_control_seal_and_unseal_aad(key, true, true, 1, 0x0206, "input", rx_window, true, out_type, out_plain));
+  EXPECT_FALSE(rx_window.is_replayed(1));
+
+  // 2. Valid AAD unseals seq=1 and blocks replay
+  EXPECT_TRUE(stream::test_control_seal_and_unseal_aad(key, true, true, 1, 0x0206, "input", rx_window, false, out_type, out_plain));
+  EXPECT_EQ(out_type, 0x0206);
+  EXPECT_FALSE(stream::test_control_seal_and_unseal_aad(key, true, true, 1, 0x0206, "input", rx_window, false, out_type, out_plain));
+
+  // 3. Advance window to 550; seq=40 passes once and then fails; seq=38 stale
+  EXPECT_TRUE(stream::test_control_seal_and_unseal_aad(key, true, true, 550, 0x0206, "hi", rx_window, false, out_type, out_plain));
+  EXPECT_TRUE(stream::test_control_seal_and_unseal_aad(key, true, true, 40, 0x0206, "ooo", rx_window, false, out_type, out_plain));
+  EXPECT_FALSE(stream::test_control_seal_and_unseal_aad(key, true, true, 40, 0x0206, "ooo", rx_window, false, out_type, out_plain));
+  EXPECT_FALSE(stream::test_control_seal_and_unseal_aad(key, true, true, 38, 0x0206, "old", rx_window, false, out_type, out_plain));
 }

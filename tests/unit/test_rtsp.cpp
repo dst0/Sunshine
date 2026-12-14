@@ -24,6 +24,7 @@ extern "C" {
 
 // local includes
 #include <src/audio.h>
+#include <src/config.h>
 #include <src/rtsp.h>
 
 /**
@@ -184,4 +185,107 @@ TEST(RtspDescribeTest, SurroundParamsCompensateClientRotationForEveryStreamConfi
   for (std::size_t x = 0; x < expected.size(); ++x) {
     EXPECT_EQ(advertised[x], expected[x].second) << "stream config " << expected[x].first;
   }
+}
+
+TEST(RtspSecurityTest, DescribeAdvertisesAndRequestsGcmAadWhenEnabled) {
+  using boost::asio::ip::tcp;
+  const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+  const auto restore = util::fail_guard([&]() {
+    config::nvhttp.require_cnsa2 = prev_cnsa2;
+  });
+  config::nvhttp.require_cnsa2 = true;
+
+  boost::asio::io_context io;
+  tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+  tcp::socket client {io};
+  client.connect(acceptor.local_endpoint());
+  auto server_socket = acceptor.accept();
+
+  rtsp_stream::launch_session_t session {};
+  session.rtsp_gcm_aad = true;
+  session.gcm_key.assign(32, 0x42);
+
+  rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+  request->sequenceNumber = 2;
+  rtsp_stream::cmd_describe(nullptr, server_socket, session, std::move(request));
+  server_socket.shutdown(tcp::socket::shutdown_send);
+
+  boost::asio::streambuf buf;
+  boost::system::error_code ec;
+  boost::asio::read(client, buf, ec);
+  const std::string resp {
+    boost::asio::buffers_begin(buf.data()),
+    boost::asio::buffers_end(buf.data())
+  };
+
+  auto extract_val = [&](std::string_view prefix) -> std::uint32_t {
+    const auto pos = resp.find(prefix);
+    if (pos == std::string::npos) {
+      return 0;
+    }
+    const auto start = pos + prefix.size();
+    const auto end = resp.find_first_of("\r\n", start);
+    return static_cast<std::uint32_t>(std::stoul(resp.substr(start, end - start)));
+  };
+
+  const std::uint32_t supported = extract_val("a=x-ss-general.encryptionSupported:");
+  const std::uint32_t requested = extract_val("a=x-ss-general.encryptionRequested:");
+  EXPECT_NE(supported & SS_ENC_GCM_AAD, 0u);
+  EXPECT_NE(requested & SS_ENC_GCM_AAD, 0u);
+  EXPECT_NE(requested & SS_ENC_AES_256_GCM, 0u);
+}
+
+TEST(RtspSecurityTest, EncryptedRtspRejectsReplayAndAadTamper) {
+  crypto::aes_t key(32, 0x24);
+  rtsp_stream::launch_session_t session {};
+  session.gcm_key = key;
+  session.rtsp_gcm_aad = true;
+  session.rtsp_cipher = crypto::cipher::gcm_t {key, false};
+
+  // Host seals outgoing frame and detects sequence counter wrap guard
+  const auto sealed_host = rtsp_stream::test_support::seal_rtsp_frame_for_test(session, "RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n");
+  ASSERT_TRUE(sealed_host.has_value());
+  EXPECT_EQ(session.rtsp_iv_counter, 1u);
+
+  session.rtsp_iv_counter = std::numeric_limits<std::uint32_t>::max();
+  EXPECT_FALSE(rtsp_stream::test_support::seal_rtsp_frame_for_test(session, "wrap").has_value());
+
+  // Build valid client-originated (C,R) encrypted frame with 22-byte AAD
+  auto make_client_frame = [&](std::uint32_t seq, std::string_view pt) {
+    crypto::cipher::gcm_t cli_gcm {key, false};
+    crypto::aes_t iv(12, 0);
+    std::copy_n(reinterpret_cast<const std::uint8_t *>(&seq), sizeof(seq), iv.begin());
+    iv[10] = 'C';
+    iv[11] = 'R';
+    const std::uint32_t wire_tl = rtsp_stream::encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + static_cast<std::uint32_t>(pt.size());
+    const auto aad = crypto::build_gcm_aad('C', 'R', 0, seq, wire_tl);
+    const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+    std::vector<std::uint8_t> ct(pt.size());
+    std::array<std::uint8_t, 16> tag {};
+    EXPECT_EQ(cli_gcm.encrypt(pt, tag.data(), ct.data(), &iv, aad_view), static_cast<int>(pt.size()));
+    return std::tuple {util::endian::big(wire_tl), util::endian::big(seq), tag, std::string(reinterpret_cast<const char *>(ct.data()), ct.size())};
+  };
+
+  auto [tl1, seq1, tag1, ct1] = make_client_frame(1, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+  std::vector<std::uint8_t> out;
+
+  // 1. Tampered ciphertext / wrong AAD fails and does NOT advance RX replay window
+  std::string bad_ct1 = ct1;
+  bad_ct1[0] ^= 0x01;
+  EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl1, seq1, tag1, bad_ct1, out));
+
+  // 2. Valid seq=1 decrypts cleanly, then replay of seq=1 fails
+  EXPECT_TRUE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl1, seq1, tag1, ct1, out));
+  EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl1, seq1, tag1, ct1, out));
+
+  // 3. Advancing to seq=3 then sending older seq=2 fails strict monotonic check
+  auto [tl3, seq3, tag3, ct3] = make_client_frame(3, "DESCRIBE rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 3\r\n\r\n");
+  auto [tl2, seq2, tag2, ct2] = make_client_frame(2, "DESCRIBE rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+  EXPECT_TRUE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl3, seq3, tag3, ct3, out));
+  EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl2, seq2, tag2, ct2, out));
+
+  // 4. AAD mismatch (session.rtsp_gcm_aad=false against AAD-sealed frame) fails
+  auto [tl4, seq4, tag4, ct4] = make_client_frame(4, "PLAY rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 4\r\n\r\n");
+  session.rtsp_gcm_aad = false;
+  EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl4, seq4, tag4, ct4, out));
 }

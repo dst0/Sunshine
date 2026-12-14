@@ -28,6 +28,10 @@
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
+namespace rtsp_stream {
+  struct launch_session_t;
+}  // namespace rtsp_stream
+
 namespace nvhttp {
 
   /**
@@ -230,6 +234,30 @@ namespace nvhttp {
     /**
      * @brief used as a security measure to prevent out of order calls
      */
+    struct v2_state_t {
+      std::array<std::uint8_t, 32> salt {};
+      std::array<std::uint8_t, 32> client_nonce {};
+      std::array<std::uint8_t, 32> server_nonce {};
+      std::array<std::uint8_t, 48> client_fp {};
+      std::array<std::uint8_t, 48> server_fp {};
+      crypto::sha384_t transcript_hash {};
+      crypto::aes_t k_c2s;
+      crypto::aes_t k_receipt;
+
+      v2_state_t() = default;
+      v2_state_t(v2_state_t &&) noexcept = default;
+      v2_state_t &operator=(v2_state_t &&) noexcept = default;
+      v2_state_t(const v2_state_t &) = delete;
+      v2_state_t &operator=(const v2_state_t &) = delete;
+
+      ~v2_state_t() {
+        k_c2s.cleanse();
+        k_receipt.cleanse();
+      }
+    };
+
+    std::optional<v2_state_t> v2_state;  ///< Populated when this session uses TLS 1.3 `/pair-v2`.
+
     PAIR_PHASE last_phase = PAIR_PHASE::NONE;
     bool failed = false;  ///< Whether protocol validation failed and the session must be removed.
   };
@@ -518,7 +546,8 @@ namespace nvhttp {
       const std::string &certificate_file,
       const std::string &private_key_file,
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
-      bool verify_paired_clients = false
+      bool verify_paired_clients = false,
+      bool allow_unverified_pairing_path = false
     );
 
     /**
@@ -627,6 +656,22 @@ namespace nvhttp {
     void pair_https(
       std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response> response,
       std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Request> request
+    );
+
+    void pair_v2_https(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Request> request
+    );
+
+    void pair_http(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
+    );
+
+    std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_for_test(
+      bool host_audio,
+      const SimpleWeb::CaseInsensitiveMultimap &args,
+      const verified_client_t &client
     );
 
     /**

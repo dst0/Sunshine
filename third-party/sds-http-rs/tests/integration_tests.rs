@@ -474,6 +474,7 @@ fn pq_tls13_only_rejects_tls12_and_classical_kx() {
             cert_file: Some(srv_creds.cert_path.to_string_lossy().into_owned()),
             key_file: Some(srv_creds.key_path.to_string_lossy().into_owned()),
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: false,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 0,
@@ -724,6 +725,7 @@ fn mtls_rejects_missing_cert_mismatched_signature_and_calls_verify_failed() {
             cert_file: Some(srv_creds.cert_path.to_string_lossy().into_owned()),
             key_file: Some(srv_creds.key_path.to_string_lossy().into_owned()),
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: true,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 0,
@@ -848,6 +850,7 @@ fn http_framing_smuggling_timeout_and_lifecycle() {
             cert_file: None,
             key_file: None,
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: false,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 0,
@@ -1006,6 +1009,7 @@ fn slowloris_header_drip_times_out_within_single_deadline() {
             cert_file: None,
             key_file: None,
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: false,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 0,
@@ -1085,6 +1089,7 @@ fn silent_sockets_are_closed_by_the_handshake_and_first_byte_deadline() {
         cert_file: is_https.then(|| srv_creds.cert_path.to_string_lossy().into_owned()),
         key_file: is_https.then(|| srv_creds.key_path.to_string_lossy().into_owned()),
         verify_file: None,
+        allow_unverified_pairing_path: false,
         require_client_cert: false,
         timeout_handshake_ms: 300,
         pre_auth_lifetime_ms: 0,
@@ -1177,6 +1182,7 @@ fn unauthenticated_connections_hit_the_lifetime_cap_and_can_be_evicted() {
             cert_file: None,
             key_file: None,
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: false,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 600,
@@ -1258,6 +1264,7 @@ fn parked_responses_outlive_the_content_timeout_and_die_with_their_client() {
         cert_file: is_https.then(|| srv_creds.cert_path.to_string_lossy().into_owned()),
         key_file: is_https.then(|| srv_creds.key_path.to_string_lossy().into_owned()),
         verify_file: None,
+        allow_unverified_pairing_path: false,
         require_client_cert: false,
         timeout_handshake_ms: 0,
         pre_auth_lifetime_ms: 0,
@@ -1397,6 +1404,7 @@ fn rfc9112_host_header_enforcement_and_connection_close_rewrite() {
             cert_file: None,
             key_file: None,
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: false,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 0,
@@ -1478,6 +1486,7 @@ fn client_default_port_crlf_rejection_and_response_smuggling_rejection() {
             cert_file: None,
             key_file: None,
             verify_file: None,
+            allow_unverified_pairing_path: false,
             require_client_cert: false,
             timeout_handshake_ms: 0,
             pre_auth_lifetime_ms: 0,
@@ -1702,6 +1711,7 @@ fn pq_tls13_http_upgrade_raw_binary_stream_and_backpressure() {
                 cert_file: Some(srv_cert.cert_path.to_string_lossy().into_owned()),
                 key_file: Some(srv_cert.key_path.to_string_lossy().into_owned()),
                 verify_file: None,
+                allow_unverified_pairing_path: false,
                 require_client_cert: true,
                 timeout_handshake_ms: 0,
                 pre_auth_lifetime_ms: 0,
@@ -1915,6 +1925,7 @@ fn upgrade_stream_closes_cleanly_on_server_shutdown_and_fires_on_closed_once() {
                 cert_file: Some(srv_cert.cert_path.to_string_lossy().into_owned()),
                 key_file: Some(srv_cert.key_path.to_string_lossy().into_owned()),
                 verify_file: None,
+                allow_unverified_pairing_path: false,
                 require_client_cert: true,
                 timeout_handshake_ms: 0,
                 pre_auth_lifetime_ms: 0,
@@ -2006,4 +2017,112 @@ fn link_local_peers_keep_their_scope() {
         peer_address_string(&"192.0.2.1:4000".parse().unwrap()),
         "192.0.2.1"
     );
+}
+
+#[test]
+fn unverified_tls_client_only_reaches_get_pair_v2_and_is_rejected_everywhere_else() {
+    let srv_creds = generate_cert("pairv2_srv", "localhost");
+    let cli_creds = generate_cert("pairv2_cli", "client");
+    let srv = RunningTestServer::start(
+        ServerSettings {
+            port: 0,
+            thread_pool_size: 2,
+            timeout_request_secs: 5,
+            timeout_content_secs: 5,
+            max_request_streambuf_size: 64 * 1024,
+            max_request_header_size: 64 * 1024,
+            address: "127.0.0.1".into(),
+            reuse_address: true,
+            is_https: true,
+            cert_file: Some(srv_creds.cert_path.to_string_lossy().into_owned()),
+            key_file: Some(srv_creds.key_path.to_string_lossy().into_owned()),
+            verify_file: None,
+            allow_unverified_pairing_path: true,
+            require_client_cert: true,
+            timeout_handshake_ms: 0,
+            pre_auth_lifetime_ms: 0,
+        },
+        true,
+    );
+    srv.state.allow_client_verify.store(false, Ordering::SeqCst);
+
+    let client = HttpClientInstance::create(ClientSettings {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        default_port: 443,
+        is_https: true,
+        verify_certificate: false,
+        cert_file: Some(cli_creds.cert_path.to_string_lossy().into_owned()),
+        key_file: Some(cli_creds.key_path.to_string_lossy().into_owned()),
+        verify_file: None,
+    })
+    .unwrap();
+
+    // 1. Unverified client CAN reach GET /pair-v2
+    let r = client
+        .request("GET", "/pair-v2?phrase=init", &[], &[], 5, 5, 64 * 1024)
+        .unwrap();
+    assert_eq!(r.status_code, "200 OK");
+    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 0);
+
+    // 2. Unverified client is rejected on /serverinfo, legacy /pair, and POST /pair-v2
+    for (method, path) in [
+        ("GET", "/serverinfo"),
+        ("GET", "/pair?phrase=getservercert"),
+        ("POST", "/pair-v2"),
+    ] {
+        let resp = client
+            .request(method, path, &[], &[], 5, 5, 64 * 1024)
+            .unwrap();
+        assert_eq!(resp.status_code, "401 Unauthorized");
+    }
+    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 3);
+
+    // 3. Keep-alive downgrade check: GET /pair-v2 followed by GET /serverinfo on same socket fails
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let srv_certs = sds_http_rs::tls::load_certs(&srv_creds.cert_path).unwrap();
+        let cli_certs = sds_http_rs::tls::load_certs(&cli_creds.cert_path).unwrap();
+        let cli_key = sds_http_rs::tls::load_private_key(&cli_creds.key_path).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in srv_certs {
+            roots.add(c).unwrap();
+        }
+        let cfg = rustls::ClientConfig::builder_with_provider(sds_http_rs::tls::pq_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cli_certs, cli_key)
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = TcpStream::connect(("127.0.0.1", srv.port)).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(sni, tcp).await.unwrap();
+
+        tls.write_all(b"GET /pair-v2?phrase=init HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tls.read(&mut buf).await.unwrap();
+        let first = String::from_utf8_lossy(&buf[..n]);
+        assert!(first.starts_with("HTTP/1.1 200 OK"), "unexpected first reply: {first}");
+
+        tls.write_all(b"GET /serverinfo HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut rest)).await;
+        let second = String::from_utf8_lossy(&rest);
+        assert!(second.starts_with("HTTP/1.1 401 Unauthorized"), "unexpected second reply: {second}");
+    });
+    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 4);
+
+    // 4. Once verified, /serverinfo succeeds
+    srv.state.allow_client_verify.store(true, Ordering::SeqCst);
+    let ok = client
+        .request("GET", "/serverinfo", &[], &[], 5, 5, 64 * 1024)
+        .unwrap();
+    assert_eq!(ok.status_code, "200 OK");
 }

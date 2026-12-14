@@ -281,3 +281,113 @@ TEST(CryptoTest, HkdfSha384MatchesReferenceAndFailsClosed) {
   EXPECT_FALSE(crypto::derive_session_stream_keys(short_master, "salt-01").has_value());
   EXPECT_NE(bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-a", 32)), bytes_of(crypto::hkdf_sha384("sds-ikm", "salt", "info-b", 32)));
 }
+
+TEST(CryptoTest, BuildGcmAadAndSealOpenRejectsTampering) {
+  const auto aad = crypto::build_gcm_aad('H', 'C', 1, 0x0102030405060708ULL, 0x11223344u);
+  const std::array<std::uint8_t, 22> expected {
+    'S',
+    'D',
+    'S',
+    'A',
+    'A',
+    'D',
+    crypto::GCM_AAD_VERSION,
+    'H',
+    'C',
+    1,
+    0x01,
+    0x02,
+    0x03,
+    0x04,
+    0x05,
+    0x06,
+    0x07,
+    0x08,
+    0x11,
+    0x22,
+    0x33,
+    0x44
+  };
+  EXPECT_EQ(aad, expected);
+
+  crypto::aes_t key(32, 0x3A);
+  const std::array<std::uint8_t, 12> iv {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+  const auto sealed = crypto::seal_aes256_gcm(key, iv, aad_view, "cnsa2-payload");
+  ASSERT_TRUE(sealed.has_value());
+
+  const std::string_view sealed_view {reinterpret_cast<const char *>(sealed->data()), sealed->size()};
+  const auto opened = crypto::open_aes256_gcm(key, iv, aad_view, sealed_view);
+  ASSERT_TRUE(opened.has_value());
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(opened->data()), opened->size()), "cnsa2-payload");
+
+  // Empty AAD rejected fail-closed
+  EXPECT_FALSE(crypto::seal_aes256_gcm(key, iv, "", "abc").has_value());
+  EXPECT_FALSE(crypto::open_aes256_gcm(key, iv, "", sealed_view).has_value());
+
+  // Any flipped AAD byte fails decryption
+  for (std::size_t i = 0; i < aad.size(); ++i) {
+    auto bad_aad = aad;
+    bad_aad[i] ^= 0x01;
+    const std::string_view bad_view {reinterpret_cast<const char *>(bad_aad.data()), bad_aad.size()};
+    EXPECT_FALSE(crypto::open_aes256_gcm(key, iv, bad_view, sealed_view).has_value());
+  }
+}
+
+TEST(CryptoTest, ReplayWindowEnforcesSlidingAndStrictMonotonicPolicies) {
+  crypto::replay_window_t win {false};
+  EXPECT_FALSE(win.is_replayed(1));
+  win.record(1);
+  EXPECT_TRUE(win.is_replayed(1));
+
+  EXPECT_FALSE(win.is_replayed(550));
+  win.record(550);
+  // 550 - 40 = 510 < 512 -> accepted once, then rejected
+  EXPECT_FALSE(win.is_replayed(40));
+  win.record(40);
+  EXPECT_TRUE(win.is_replayed(40));
+  // 550 - 38 = 512 >= 512 -> stale
+  EXPECT_TRUE(win.is_replayed(38));
+
+  // Non-wrapping check: seq=1 after 0xFFFFFFFC must be rejected
+  crypto::replay_window_t wrap_win {false};
+  wrap_win.record(0xFFFFFFFCu);
+  EXPECT_TRUE(wrap_win.is_replayed(1));
+
+  // Strict monotonic mode (RTSP)
+  crypto::replay_window_t mono {true};
+  EXPECT_FALSE(mono.is_replayed(1));
+  mono.record(1);
+  EXPECT_TRUE(mono.is_replayed(1));
+  EXPECT_FALSE(mono.is_replayed(3));
+  mono.record(3);
+  EXPECT_TRUE(mono.is_replayed(2));
+  EXPECT_TRUE(mono.is_replayed(3));
+  EXPECT_FALSE(mono.is_replayed(4));
+}
+
+TEST(CryptoTest, Cnsa2CertPolicyAndPairV2KdfBindPinAndTranscript) {
+  const auto p384 = crypto::gen_cnsa2_tls_creds("p384-test");
+  const auto rsa2048 = crypto::gen_creds("rsa2048-test", 2048);
+  EXPECT_TRUE(crypto::is_cnsa2_compliant_cert(crypto::x509(p384.x509)));
+  EXPECT_FALSE(crypto::is_cnsa2_compliant_cert(crypto::x509(rsa2048.x509)));
+
+  const std::array<std::uint8_t, 32> salt {1};
+  const std::array<std::uint8_t, 32> cnonce {2};
+  const std::array<std::uint8_t, 32> snonce {3};
+  const auto cfp = crypto::cert_sha384(crypto::x509(p384.x509));
+  const auto sfp = crypto::cert_sha384(crypto::x509(p384.x509));
+  ASSERT_TRUE(cfp && sfp);
+
+  const auto h1 = crypto::compute_pair_v2_transcript_hash(salt, cnonce, snonce, *cfp, *sfp, "uid-1");
+  const auto h2 = crypto::compute_pair_v2_transcript_hash(salt, cnonce, snonce, *cfp, *sfp, "uid-2");
+  EXPECT_NE(h1, h2);
+
+  const auto k1 = crypto::derive_pair_v2_keys("1234", h1);
+  const auto k2 = crypto::derive_pair_v2_keys("1235", h1);
+  const auto k3 = crypto::derive_pair_v2_keys("1234", h2);
+  ASSERT_TRUE(k1 && k2 && k3);
+  EXPECT_NE(k1->k_s2c, k1->k_c2s);
+  EXPECT_NE(k1->k_s2c, k2->k_s2c);
+  EXPECT_NE(k1->k_c2s, k3->k_c2s);
+}

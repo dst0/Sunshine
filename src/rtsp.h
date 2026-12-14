@@ -106,7 +106,9 @@ namespace rtsp_stream {
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;  ///< AES-GCM cipher used once encrypted RTSP is negotiated.
     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
-    uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
+    uint32_t rtsp_iv_counter = 0;  ///< Counter value mixed into encrypted RTSP IVs.
+    bool rtsp_gcm_aad = false;  ///< Whether 22-byte domain-separated GCM AAD is active for this session.
+    crypto::replay_window_t rtsp_rx_replay {true};  ///< Strict monotonic RX replay check on encrypted RTSP.
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
 
     // secure-desktop-stream microphone passthrough (set by RTSP SETUP streamid=mic)
@@ -153,6 +155,13 @@ namespace rtsp_stream {
    * @return Count of active sessions.
    */
   int session_count();
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    bool handle_encrypted_rtsp_frame_for_test(launch_session_t &session, std::uint32_t type_and_len_be, std::uint32_t seq_be, std::span<const std::uint8_t, 16> tag, std::string_view ciphertext, std::vector<std::uint8_t> &plaintext_out);
+    std::optional<std::vector<std::uint8_t>> seal_rtsp_frame_for_test(launch_session_t &session, std::string_view plaintext);
+  }  // namespace test_support
+#endif
 
   /**
    * @brief Terminates all running streaming sessions.

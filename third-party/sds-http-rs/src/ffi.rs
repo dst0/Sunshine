@@ -93,6 +93,7 @@ pub struct SdsHttpServerConfig {
     pub key_file: *const c_char,
     pub verify_file: *const c_char,
     pub require_client_cert: bool,
+    pub allow_unverified_pairing_path: bool,
     pub timeout_handshake_ms: u64,
     pub pre_auth_lifetime_ms: u64,
 }
@@ -418,6 +419,7 @@ pub unsafe extern "C" fn sds_http_server_create(
             key_file: unsafe { cstr_to_opt_nonempty(cfg.key_file) },
             verify_file: unsafe { cstr_to_opt_nonempty(cfg.verify_file) },
             require_client_cert: cfg.require_client_cert,
+            allow_unverified_pairing_path: cfg.allow_unverified_pairing_path,
             timeout_handshake_ms: cfg.timeout_handshake_ms,
             pre_auth_lifetime_ms: cfg.pre_auth_lifetime_ms,
         };

@@ -282,6 +282,10 @@ namespace crypto {
       return update_outlen + final_outlen;
     }
 
+    int gcm_t::encrypt(const std::string_view &plaintext, std::uint8_t *tagged_cipher, aes_t *iv, const std::string_view &aad) {
+      return encrypt(plaintext, tagged_cipher, tagged_cipher + tag_size, iv, aad);
+    }
+
     int gcm_t::decrypt(const std::string_view &tagged_cipher, std::vector<std::uint8_t> &plaintext, aes_t *iv, const std::string_view &aad) {
       if (tagged_cipher.size() < tag_size) {
         return -1;
@@ -691,6 +695,235 @@ namespace crypto {
     X509_sign(x509.get(), pkey.get(), EVP_sha256());
 
     return {pem(x509), pem(pkey)};
+  }
+
+  std::array<std::uint8_t, GCM_AAD_LEN> build_gcm_aad(
+    char direction,
+    char channel,
+    std::uint8_t hdr_type,
+    std::uint64_t seq,
+    std::uint32_t wire_len
+  ) noexcept {
+    std::array<std::uint8_t, GCM_AAD_LEN> out {
+      static_cast<std::uint8_t>('S'),
+      static_cast<std::uint8_t>('D'),
+      static_cast<std::uint8_t>('S'),
+      static_cast<std::uint8_t>('A'),
+      static_cast<std::uint8_t>('A'),
+      static_cast<std::uint8_t>('D'),
+      GCM_AAD_VERSION,
+      static_cast<std::uint8_t>(direction),
+      static_cast<std::uint8_t>(channel),
+      hdr_type,
+    };
+    for (std::size_t i = 0; i < 8; ++i) {
+      out[10 + i] = static_cast<std::uint8_t>((seq >> (56 - i * 8)) & 0xFFu);
+    }
+    out[18] = static_cast<std::uint8_t>((wire_len >> 24) & 0xFFu);
+    out[19] = static_cast<std::uint8_t>((wire_len >> 16) & 0xFFu);
+    out[20] = static_cast<std::uint8_t>((wire_len >> 8) & 0xFFu);
+    out[21] = static_cast<std::uint8_t>((wire_len >> 0) & 0xFFu);
+    return out;
+  }
+
+  bool replay_window_t::is_replayed(std::uint32_t seq) const noexcept {
+    if (!initialized_) {
+      return false;
+    }
+    if (strict_monotonic_) {
+      return seq <= max_seq_;
+    }
+    if (seq > max_seq_) {
+      return false;
+    }
+    const std::uint32_t offset = max_seq_ - seq;
+    if (offset >= WINDOW_SIZE) {
+      return true;
+    }
+    return (bitmap_[offset / 64] & (std::uint64_t {1} << (offset % 64))) != 0;
+  }
+
+  void replay_window_t::record(std::uint32_t seq) noexcept {
+    if (!initialized_) {
+      initialized_ = true;
+      max_seq_ = seq;
+      bitmap_.fill(0);
+      bitmap_[0] = 1;
+      return;
+    }
+    if (seq > max_seq_) {
+      const std::uint32_t shift = seq - max_seq_;
+      if (shift >= WINDOW_SIZE) {
+        bitmap_.fill(0);
+        bitmap_[0] = 1;
+      } else {
+        const std::size_t word_shift = shift / 64;
+        const std::size_t bit_shift = shift % 64;
+        for (std::size_t i = bitmap_.size(); i-- > 0;) {
+          std::uint64_t val = 0;
+          if (i >= word_shift) {
+            val = bitmap_[i - word_shift] << bit_shift;
+            if (bit_shift > 0 && i > word_shift) {
+              val |= bitmap_[i - word_shift - 1] >> (64 - bit_shift);
+            }
+          }
+          bitmap_[i] = val;
+        }
+        bitmap_[0] |= 1;
+      }
+      max_seq_ = seq;
+      return;
+    }
+    if (!strict_monotonic_) {
+      const std::uint32_t offset = max_seq_ - seq;
+      if (offset < WINDOW_SIZE) {
+        bitmap_[offset / 64] |= (std::uint64_t {1} << (offset % 64));
+      }
+    }
+  }
+
+  std::optional<std::vector<std::uint8_t>> x509_der(const x509_t &cert) {
+    if (!cert) {
+      return std::nullopt;
+    }
+    const int len = i2d_X509(cert.get(), nullptr);
+    if (len <= 0) {
+      return std::nullopt;
+    }
+    std::vector<std::uint8_t> der(static_cast<std::size_t>(len));
+    unsigned char *out = der.data();
+    if (i2d_X509(cert.get(), &out) != len) {
+      return std::nullopt;
+    }
+    return der;
+  }
+
+  std::optional<sha384_t> cert_sha384(const x509_t &cert) {
+    const auto der = x509_der(cert);
+    if (!der || der->empty()) {
+      return std::nullopt;
+    }
+    return hash384(std::string_view {reinterpret_cast<const char *>(der->data()), der->size()});
+  }
+
+  bool is_cnsa2_compliant_cert(const x509_t &cert) {
+    if (!cert) {
+      return false;
+    }
+    auto *pk = X509_get0_pubkey(cert.get());
+    if (!pk) {
+      return false;
+    }
+    const bool is_ec384_plus = EVP_PKEY_is_a(pk, "EC") && EVP_PKEY_get_bits(pk) >= 384;
+    const bool is_rsa3072_plus = EVP_PKEY_is_a(pk, "RSA") && EVP_PKEY_get_bits(pk) >= 3072;
+    const bool is_pqc_sig = EVP_PKEY_is_a(pk, "ML-DSA-65") ||
+                            EVP_PKEY_is_a(pk, "ML-DSA-87") ||
+                            EVP_PKEY_is_a(pk, "SLH-DSA-SHAKE-256f");
+    return is_ec384_plus || is_rsa3072_plus || is_pqc_sig;
+  }
+
+  bool constant_time_eq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    if (a.empty()) {
+      return true;
+    }
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+  }
+
+  std::optional<std::vector<std::uint8_t>> seal_aes256_gcm(
+    const aes_t &key,
+    std::span<const std::uint8_t, 12> iv,
+    std::string_view aad,
+    std::string_view plaintext
+  ) {
+    if (key.size() != 32 || aad.empty()) {
+      return std::nullopt;
+    }
+    cipher::gcm_t gcm {key, false};
+    aes_t iv_vec(iv.begin(), iv.end());
+    std::vector<std::uint8_t> out(cipher::tag_size + plaintext.size());
+    const int ct_len = gcm.encrypt(plaintext, out.data(), &iv_vec, aad);
+    if (ct_len < 0 || static_cast<std::size_t>(ct_len) != plaintext.size()) {
+      return std::nullopt;
+    }
+    return out;
+  }
+
+  std::optional<std::vector<std::uint8_t>> open_aes256_gcm(
+    const aes_t &key,
+    std::span<const std::uint8_t, 12> iv,
+    std::string_view aad,
+    std::string_view tagged_cipher
+  ) {
+    if (key.size() != 32 || aad.empty() || tagged_cipher.size() < cipher::tag_size) {
+      return std::nullopt;
+    }
+    cipher::gcm_t gcm {key, false};
+    aes_t iv_vec(iv.begin(), iv.end());
+    std::vector<std::uint8_t> pt;
+    if (gcm.decrypt(tagged_cipher, pt, &iv_vec, aad) != 0) {
+      return std::nullopt;
+    }
+    return pt;
+  }
+
+  sha384_t compute_pair_v2_transcript_hash(
+    std::span<const std::uint8_t, 32> salt,
+    std::span<const std::uint8_t, 32> client_nonce,
+    std::span<const std::uint8_t, 32> server_nonce,
+    std::span<const std::uint8_t, 48> client_fp,
+    std::span<const std::uint8_t, 48> server_fp,
+    std::string_view unique_id
+  ) {
+    using namespace std::literals;
+    constexpr std::string_view label = "SDS-PAIR-V2\0"sv;
+    std::string buf;
+    buf.reserve(label.size() + 32 + 32 + 32 + 48 + 48 + 4 + unique_id.size());
+    buf.append(label);
+    buf.append(reinterpret_cast<const char *>(salt.data()), salt.size());
+    buf.append(reinterpret_cast<const char *>(client_nonce.data()), client_nonce.size());
+    buf.append(reinterpret_cast<const char *>(server_nonce.data()), server_nonce.size());
+    buf.append(reinterpret_cast<const char *>(client_fp.data()), client_fp.size());
+    buf.append(reinterpret_cast<const char *>(server_fp.data()), server_fp.size());
+    const auto uid_len = static_cast<std::uint32_t>(unique_id.size());
+    const std::array<std::uint8_t, 4> len_be {
+      static_cast<std::uint8_t>((uid_len >> 24) & 0xFFu),
+      static_cast<std::uint8_t>((uid_len >> 16) & 0xFFu),
+      static_cast<std::uint8_t>((uid_len >> 8) & 0xFFu),
+      static_cast<std::uint8_t>((uid_len >> 0) & 0xFFu),
+    };
+    buf.append(reinterpret_cast<const char *>(len_be.data()), len_be.size());
+    buf.append(unique_id);
+    return hash384(buf);
+  }
+
+  std::optional<pair_v2_keys_t> derive_pair_v2_keys(std::string_view pin, const sha384_t &transcript_hash) {
+    if (pin.empty()) {
+      return std::nullopt;
+    }
+    const std::string_view salt_view {
+      reinterpret_cast<const char *>(transcript_hash.data()),
+      transcript_hash.size()
+    };
+    auto build_info = [&](std::string_view label) {
+      std::string info;
+      info.reserve(label.size() + transcript_hash.size());
+      info.append(label);
+      info.append(salt_view);
+      return info;
+    };
+    pair_v2_keys_t keys;
+    using namespace std::literals;
+    keys.k_s2c = hkdf_sha384(pin, salt_view, build_info("SDS-PAIR-V2-S2C\0"sv), 32);
+    keys.k_c2s = hkdf_sha384(pin, salt_view, build_info("SDS-PAIR-V2-C2S\0"sv), 32);
+    keys.k_receipt = hkdf_sha384(pin, salt_view, build_info("SDS-PAIR-V2-RECEIPT\0"sv), 32);
+    if (keys.k_s2c.size() != 32 || keys.k_c2s.size() != 32 || keys.k_receipt.size() != 32) {
+      keys.cleanse();
+      return std::nullopt;
+    }
+    return keys;
   }
 
   creds_t gen_cnsa2_tls_creds(const std::string_view &cn) {
