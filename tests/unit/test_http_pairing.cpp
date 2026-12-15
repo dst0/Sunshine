@@ -1556,10 +1556,12 @@ namespace {
     std::string body;
   };
 
-  raw_http_reply_t send_https_request(
+  raw_http_reply_t try_send_https_request(
     const unsigned short port,
     const crypto::creds_t &client_creds,
-    const std::string &target
+    const std::string &method,
+    const std::string &target,
+    const std::string &body = {}
   ) {
     namespace fs = std::filesystem;
     static std::atomic<unsigned> seq {0};
@@ -1582,16 +1584,30 @@ namespace {
       cert_file.string(),
       key_file.string()
     };
-    const auto resp = cli.request("GET", target);
-    EXPECT_NE(resp, nullptr);
-    if (!resp) {
+    cli.config.timeout = 5;
+    try {
+      const auto resp = cli.request(method, target, body);
+      if (!resp) {
+        return {};
+      }
+      int code = 0;
+      if (!resp->status_code.empty()) {
+        code = std::stoi(resp->status_code);
+      }
+      return {code, resp->content.string()};
+    } catch (const std::exception &) {
       return {};
     }
-    int code = 0;
-    if (!resp->status_code.empty()) {
-      code = std::stoi(resp->status_code);
-    }
-    return {code, resp->content.string()};
+  }
+
+  raw_http_reply_t send_https_request(
+    const unsigned short port,
+    const crypto::creds_t &client_creds,
+    const std::string &target
+  ) {
+    auto reply = try_send_https_request(port, client_creds, "GET", target);
+    EXPECT_NE(reply.status_code, 0);
+    return reply;
   }
 
   boost::property_tree::ptree parse_xml_body(const std::string &xml) {
@@ -1650,6 +1666,8 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
   https_server->resource["^/serverinfo$"]["GET"] = nvhttp::test_support::serverinfo_https;
   https_server->resource["^/pair$"]["GET"] = nvhttp::test_support::pair_https;
   https_server->resource["^/pair-v2$"]["GET"] = nvhttp::test_support::pair_v2_https;
+  https_server->resource["^/applist$"]["GET"] = nvhttp::test_support::applist_https;
+  const auto transport = sds::http::register_routes(*https_server);
 
   auto http_server = nvhttp::test_support::make_http_server();
   http_server->config.address = "127.0.0.1";
@@ -1725,6 +1743,26 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
 
     const auto unauth_pair = send_https_request(https_port, cli_creds, "/pair?uniqueid=x&phrase=getservercert");
     EXPECT_EQ(unauth_pair.status_code, 401);
+
+    // Unpaired P-384 client reaches /pair-v2 handler (valid HTTP response, not 0-byte EOF)
+    const auto unauth_pair_v2 = send_https_request(https_port, cli_creds, "/pair-v2?uniqueid=probe01");
+    EXPECT_EQ(unauth_pair_v2.status_code, 200);
+    const auto unauth_pair_v2_tree = parse_xml_body(unauth_pair_v2.body);
+    EXPECT_EQ(unauth_pair_v2_tree.get<int>("root.paired"), 0);
+    EXPECT_EQ(unauth_pair_v2_tree.get<int>("root.<xmlattr>.status_code"), 400);
+
+    // Unpaired P-384 client is rejected fail-closed on non-pairing routes, non-GET methods, and non-zero bodies
+    for (const auto &[method, target, body] : std::vector<std::tuple<std::string, std::string, std::string>> {
+           {"GET", "/sds/status", {}},
+           {"GET", "/applist", {}},
+           {"POST", "/pair-v2", {}},
+           {"GET", "/serverinfo", "hello"},
+           {"GET", "/pair-v2?uniqueid=probe01", "hello"},
+         }) {
+      const auto rejected = try_send_https_request(https_port, cli_creds, method, target, body);
+      EXPECT_NE(rejected.status_code, 200) << method << ' ' << target;
+      EXPECT_TRUE(rejected.status_code == 401 || rejected.status_code == 0) << method << ' ' << target << " -> " << rejected.status_code;
+    }
   }
 
   // 3. Non-CNSA2 RSA-2048 client is rejected on /pair-v2 when require_cnsa2=true
@@ -1905,6 +1943,22 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
     // Paired client still gets 403 on legacy /pair when require_cnsa2=true
     const auto paired_legacy = send_https_request(https_port, cli_creds, "/pair?uniqueid=p384client01&phrase=getservercert");
     EXPECT_EQ(parse_xml_body(paired_legacy.body).get<int>("root.<xmlattr>.status_code"), 403);
+  }
+
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {3};
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto usage = transport->usage();
+      if (usage.requests == 0 && usage.bytes == 0 && usage.connections == 0 && usage.pre_auth_connections == 0) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    }
+    const auto final_usage = transport->usage();
+    EXPECT_EQ(final_usage.requests, 0u);
+    EXPECT_EQ(final_usage.bytes, 0u);
+    EXPECT_EQ(final_usage.connections, 0u);
+    EXPECT_EQ(final_usage.pre_auth_connections, 0u);
   }
 
   // 5. Launch session sdsGcmAad gating

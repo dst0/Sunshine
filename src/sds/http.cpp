@@ -56,7 +56,7 @@ namespace sds::http {
     /** @brief Body/output lease retained by the Request through asynchronous socket completion. */
     struct request_t {
       std::shared_ptr<state_t> state;  ///< Accounting owner.
-      std::string cert;  ///< Verified identity.
+      std::string cert;  ///< Verified identity, empty for unverified pairing-path requests.
       std::size_t bytes = 0;  ///< Current input and output reservation.
       bool counted = false;  ///< Reservation was acquired.
 
@@ -65,12 +65,14 @@ namespace sds::http {
           std::lock_guard lock {state->mutex};
           --state->current.requests;
           state->current.bytes -= bytes;
-          if (auto it = state->clients.find(cert); it != state->clients.end()) {
-            auto &client = it->second;
-            --client.requests;
-            client.bytes -= bytes;
-            if (!client.connections && !client.requests && !client.bytes) {
-              state->clients.erase(it);
+          if (!cert.empty()) {
+            if (auto it = state->clients.find(cert); it != state->clients.end()) {
+              auto &client = it->second;
+              --client.requests;
+              client.bytes -= bytes;
+              if (!client.connections && !client.requests && !client.bytes) {
+                state->clients.erase(it);
+              }
             }
           }
         }
@@ -78,21 +80,26 @@ namespace sds::http {
 
       /** @brief Reserve both output copies before constructing the SWS output buffer. */
       bool response(std::size_t size) {
-        if (size > std::numeric_limits<std::size_t>::max() / 2) {
+        if (!counted || size > std::numeric_limits<std::size_t>::max() / 2) {
           return false;
         }
         const auto extra = size * 2;
         std::lock_guard lock {state->mutex};
-        const auto it = state->clients.find(cert);
-        if (it == state->clients.end()) {
+        if (extra > state->limits.bytes - state->current.bytes) {
           return false;
         }
-        auto &client = it->second;
-        if (extra > state->limits.bytes - state->current.bytes || extra > state->limits.client_bytes - client.bytes) {
-          return false;
+        if (!cert.empty()) {
+          const auto it = state->clients.find(cert);
+          if (it == state->clients.end()) {
+            return false;
+          }
+          auto &client = it->second;
+          if (extra > state->limits.client_bytes - client.bytes) {
+            return false;
+          }
+          client.bytes += extra;
         }
         state->current.bytes += extra;
-        client.bytes += extra;
         bytes += extra;
         return true;
       }
@@ -455,8 +462,17 @@ namespace sds::http {
         return false;
       }
       auto connection = std::static_pointer_cast<transport_budget_t::state_t::connection_t>(request->connection_context());
-      if (!connection || connection->cert.empty()) {
+      if (!connection || !connection->slot) {
         return false;
+      }
+      const bool unverified = connection->cert.empty();
+      if (unverified) {
+        if (request->method != "GET" || (request->path != "/serverinfo" && request->path != "/pair-v2") || length != 0) {
+          return false;
+        }
+        if (!connection->slot->admit_request()) {
+          return false;
+        }
       }
       auto lease = std::make_shared<transport_budget_t::state_t::request_t>();
       lease->state = state;
@@ -464,14 +480,23 @@ namespace sds::http {
       lease->bytes = length * 2;
       {
         std::lock_guard lock {state->mutex};
-        auto &client = state->clients.at(lease->cert);
-        if (state->current.requests >= state->limits.connections || client.requests >= state->limits.client_connections || lease->bytes > state->limits.bytes - state->current.bytes || lease->bytes > state->limits.client_bytes - client.bytes) {
+        if (state->current.requests >= state->limits.connections || lease->bytes > state->limits.bytes - state->current.bytes) {
           return false;
         }
+        if (!unverified) {
+          const auto it = state->clients.find(lease->cert);
+          if (it == state->clients.end()) {
+            return false;
+          }
+          auto &client = it->second;
+          if (client.requests >= state->limits.client_connections || lease->bytes > state->limits.client_bytes - client.bytes) {
+            return false;
+          }
+          ++client.requests;
+          client.bytes += lease->bytes;
+        }
         ++state->current.requests;
-        ++client.requests;
         state->current.bytes += lease->bytes;
-        client.bytes += lease->bytes;
         lease->counted = true;
       }
       request->admission_context = lease;

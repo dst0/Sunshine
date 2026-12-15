@@ -919,9 +919,10 @@ namespace SimpleWeb {
 
       auto req = *req_ptr;
       auto resp = std::make_shared<Response>(resp_sender);
+      const auto abort_resp = resp;
       auto lock = self->handler_runner->continue_lock();
       if (!lock) {
-        resp->abort();
+        abort_resp->abort();
         return;
       }
 
@@ -947,9 +948,11 @@ namespace SimpleWeb {
           it_def->second(std::move(resp), std::move(req));
           return;
         }
-        resp->abort();
+        abort_resp->abort();
       } catch (...) {
-        resp->abort();
+        if (abort_resp) {
+          abort_resp->abort();
+        }
       }
     }
 
