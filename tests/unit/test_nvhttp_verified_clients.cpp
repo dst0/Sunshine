@@ -139,15 +139,15 @@ namespace {
       config::sunshine.flags[config::flag::FRESH_STATE] = true;
       nvhttp::test_support::reset_client_state();
 
-      const auto server_credentials = crypto::gen_creds("Sunshine verified client test", 2048);
+      const auto server_credentials = crypto::gen_cnsa2_tls_creds("Sunshine verified client test");
       certificate_file = fs::path {SUNSHINE_TEST_BIN_DIR} / "verified_clients_cert.pem";
       private_key_file = fs::path {SUNSHINE_TEST_BIN_DIR} / "verified_clients_key.pem";
       std::ofstream {certificate_file} << server_credentials.x509;
       std::ofstream {private_key_file} << server_credentials.pkey;
 
-      client_a = crypto::gen_creds("Sunshine client A", 2048);
-      client_b = crypto::gen_creds("Sunshine client B", 2048);
-      unpaired = crypto::gen_creds("Sunshine unpaired client", 2048);
+      client_a = crypto::gen_cnsa2_tls_creds("Sunshine client A");
+      client_b = crypto::gen_cnsa2_tls_creds("Sunshine client B");
+      unpaired = crypto::gen_cnsa2_tls_creds("Sunshine unpaired client");
       client_a_uuid = nvhttp::test_support::add_client("client-a", client_a.x509, true);
       ASSERT_FALSE(client_a_uuid.empty());
       ASSERT_FALSE(nvhttp::test_support::add_client("client-b", client_b.x509, true).empty());

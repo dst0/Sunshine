@@ -66,8 +66,9 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_ENCRYPTED_JUMBO = 17;  ///< Control-stream message index for jumbo encrypted packets (0x0002).
 
-static const std::array<short, 17> packetTypes = {
+static const std::array<short, 18> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
@@ -85,6 +86,7 @@ static const std::array<short, 17> packetTypes = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x0002,  // fully encrypted jumbo
 };
 
 namespace asio = boost::asio;
@@ -187,6 +189,19 @@ namespace stream {
   /**
    * @brief Packed control-channel header used before control payloads.
    */
+  struct control_header_v1 {
+    std::uint16_t type;  ///< Control message type.
+
+    /**
+     * @brief Return a pointer to the protocol payload following the packet header.
+     *
+     * @return Parsed or serialized payload data.
+     */
+    uint8_t *payload() {
+      return (uint8_t *) (this + 1);
+    }
+  };
+
   struct control_header_v2 {
     std::uint16_t type;  ///< Control message type.
     std::uint16_t payloadLength;  ///< Payload length.
@@ -318,6 +333,26 @@ namespace stream {
     }
 
     // encrypted control_header_v2 and payload data follow
+  };
+
+  /**
+   * @brief Packed jumbo encrypted control-channel envelope (`0x0002`).
+   */
+  struct control_encrypted_jumbo_t {
+    std::uint16_t encryptedHeaderType;  ///< Always LE 0x0002.
+    std::uint32_t length;  ///< Size of seq, tag, control_header_v1, and data.
+    std::uint32_t seq;  ///< Monotonically increasing sequence number used as the AES-GCM IV.
+
+    /**
+     * @brief Return a pointer to the protocol payload following the packet header.
+     *
+     * @return Parsed or serialized payload data.
+     */
+    uint8_t *payload() {
+      return (uint8_t *) (this + 1);
+    }
+
+    // encrypted control_header_v1 and payload data follow
   };
 
   /**
@@ -673,8 +708,18 @@ namespace stream {
       "max_payload_size >= sizeof(control_encrypted_t) + sizeof(crypto::cipher::tag_size)"
     );
 
+    const bool require_encrypted_control =
+      config::nvhttp.require_cnsa2 || (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) != 0;
     if (session->config.controlProtocolType != 13) {
+      if (require_encrypted_control) {
+        BOOST_LOG(error) << "Control: Refusing plaintext control frame when control encryption or CNSA 2.0 is required"sv;
+        return {};
+      }
       return plaintext;
+    }
+    if (config::nvhttp.require_cnsa2 && (!(session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) || !(session->config.encryptionFlagsEnabled & SS_ENC_GCM_AAD))) {
+      BOOST_LOG(error) << "Control: Refusing outgoing frame without SS_ENC_CONTROL_V2 and SS_ENC_GCM_AAD"sv;
+      return {};
     }
 
     if (session->control.seq == std::numeric_limits<std::uint32_t>::max()) {
@@ -848,8 +893,12 @@ namespace stream {
    * @param reinjected `true` if this message is being reprocessed after decryption.
    */
   void control_server_t::call(std::uint16_t type, session_t *session, const std::string_view &payload, bool reinjected) {
-    // If we are using the encrypted control stream protocol, drop any messages that come off the wire unencrypted
-    if (session->config.controlProtocolType == 13 && !reinjected && type != packetTypes[IDX_ENCRYPTED]) {
+    // Drop any unencrypted message whenever encrypted control or CNSA 2.0 is active.
+    const bool require_encrypted_control =
+      config::nvhttp.require_cnsa2 ||
+      (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) != 0 ||
+      session->config.controlProtocolType == 13;
+    if (require_encrypted_control && !reinjected && type != packetTypes[IDX_ENCRYPTED] && type != packetTypes[IDX_ENCRYPTED_JUMBO]) {
       BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
       return;
     }
@@ -1247,7 +1296,7 @@ namespace stream {
       return -1;
     }
 
-    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+    if (payload.empty() || session->broadcast_ref->control_server.send(payload, session->control.peer)) {
       TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
       BOOST_LOG(warning) << "Couldn't send gamepad feedback to ["sv << addr << ':' << port << ']';
 
@@ -1282,7 +1331,7 @@ namespace stream {
       encrypted_payload;
 
     auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+    if (payload.empty() || session->broadcast_ref->control_server.send(payload, session->control.peer)) {
       TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
       BOOST_LOG(warning) << "Couldn't send HDR mode to ["sv << addr << ':' << port << ']';
 
@@ -1388,7 +1437,86 @@ namespace stream {
       input::passthrough(session->input, std::move(plaintext));
     });
 
-    server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
+    auto handle_encrypted_control = [server](
+                                      session_t *session,
+                                      const std::uint8_t hdr_type,
+                                      const std::uint32_t wire_len,
+                                      const std::uint32_t seq,
+                                      const std::string_view tagged_cipher,
+                                      const std::size_t min_inner_hdr_size
+                                    ) {
+      const bool use_v2 = (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) != 0;
+      const bool use_aad = (session->config.encryptionFlagsEnabled & SS_ENC_GCM_AAD) != 0;
+      if (config::nvhttp.require_cnsa2 && (!use_v2 || !use_aad)) {
+        BOOST_LOG(error) << "Control: Rejecting encrypted packet without SS_ENC_CONTROL_V2 and SS_ENC_GCM_AAD"sv;
+        session::stop(*session);
+        return;
+      }
+
+      if (use_v2 && session->control.rx_replay_window.is_replayed(seq)) {
+        BOOST_LOG(warning) << "Control: Rejecting replayed or out-of-window sequence number: "sv << seq;
+        return;
+      }
+
+      auto &cipher = session->control.cipher;
+      auto &iv = session->control.incoming_iv;
+      if (use_v2) {
+        iv.resize(12);
+        std::copy_n((uint8_t *) &seq, sizeof(seq), std::begin(iv));
+        iv[10] = 'C';  // Client originated
+        iv[11] = 'C';  // Control stream
+      } else {
+        iv.resize(16);
+        std::fill(iv.begin(), iv.end(), 0);
+        iv[0] = (std::uint8_t) seq;
+      }
+
+      std::vector<uint8_t> plaintext;
+      int dec_res = -1;
+      if (use_aad) {
+        const auto aad = crypto::build_gcm_aad('C', 'C', hdr_type, seq, wire_len);
+        const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+        dec_res = cipher.decrypt(tagged_cipher, plaintext, &iv, aad_view);
+      } else {
+        dec_res = cipher.decrypt(tagged_cipher, plaintext, &iv);
+      }
+      if (dec_res) {
+        BOOST_LOG(error) << "Failed to verify tag"sv;
+        session::stop(*session);
+        return;
+      }
+
+      if (plaintext.size() < min_inner_hdr_size) {
+        BOOST_LOG(error) << "Control: Decrypted packet smaller than inner header"sv;
+        session::stop(*session);
+        return;
+      }
+
+      if (use_v2) {
+        session->control.rx_replay_window.record(seq);
+      }
+
+      std::uint16_t type = 0;
+      std::memcpy(&type, plaintext.data(), sizeof(type));
+      type = util::endian::little(type);
+      std::string_view next_payload {(char *) plaintext.data() + min_inner_hdr_size, plaintext.size() - min_inner_hdr_size};
+
+      if (type == packetTypes[IDX_ENCRYPTED] || type == packetTypes[IDX_ENCRYPTED_JUMBO]) {
+        BOOST_LOG(error) << "Bad nested encrypted packet type found"sv;
+        session::stop(*session);
+        return;
+      }
+
+      // IDX_INPUT_DATA callback will attempt legacy unauthenticated decode; pass inner plaintext directly
+      if (type == packetTypes[IDX_INPUT_DATA]) {
+        plaintext.erase(std::begin(plaintext), std::begin(plaintext) + static_cast<std::ptrdiff_t>(min_inner_hdr_size));
+        input::passthrough(session->input, std::move(plaintext));
+      } else {
+        server->call(type, session, next_payload, true);
+      }
+    };
+
+    server->map(packetTypes[IDX_ENCRYPTED], [handle_encrypted_control](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_ENCRYPTED]"sv;
 
       if (payload.size() < sizeof(std::uint16_t) + sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v2)) {
@@ -1407,84 +1535,45 @@ namespace stream {
         return;
       }
 
-      if ((session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) && session->control.rx_replay_window.is_replayed(seq)) {
-        BOOST_LOG(warning) << "Control: Rejecting replayed or out-of-window sequence number: "sv << seq;
-        return;
-      }
-
-      auto tagged_cipher_length = length - sizeof(std::uint32_t);
-      std::string_view tagged_cipher {
+      const auto tagged_cipher_length = static_cast<std::size_t>(length) - sizeof(std::uint32_t);
+      const std::string_view tagged_cipher {
         payload.data() + sizeof(length_le) + sizeof(seq_le),
-        static_cast<std::size_t>(tagged_cipher_length)
+        tagged_cipher_length
       };
+      handle_encrypted_control(session, 1, length, seq, tagged_cipher, sizeof(control_header_v2));
+    });
 
-      auto &cipher = session->control.cipher;
-      auto &iv = session->control.incoming_iv;
-      if (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) {
-        // We use the deterministic IV construction algorithm specified in NIST SP 800-38D
-        // Section 8.2.1. The sequence number is our "invocation" field and the 'CC' in the
-        // high bytes is the "fixed" field. Because each client provides their own unique
-        // key, our values in the fixed field need only uniquely identify each independent
-        // use of the client's key with AES-GCM in our code.
-        //
-        // The sequence number is 32 bits long which allows for 2^32 control stream messages
-        // to be received from each client before the IV repeats.
-        iv.resize(12);
-        std::copy_n((uint8_t *) &seq, sizeof(seq), std::begin(iv));
-        iv[10] = 'C';  // Client originated
-        iv[11] = 'C';  // Control stream
-      } else {
-        // Nvidia's old style encryption uses a 16-byte IV
-        iv.resize(16);
+    server->map(packetTypes[IDX_ENCRYPTED_JUMBO], [handle_encrypted_control](session_t *session, const std::string_view &payload) {
+      BOOST_LOG(verbose) << "type [IDX_ENCRYPTED_JUMBO]"sv;
 
-        iv[0] = (std::uint8_t) seq;
-      }
-
-      std::vector<uint8_t> plaintext;
-      int dec_res = -1;
-      if (session->config.encryptionFlagsEnabled & SS_ENC_GCM_AAD) {
-        const auto aad = crypto::build_gcm_aad('C', 'C', 1, seq, length);
-        const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
-        dec_res = cipher.decrypt(tagged_cipher, plaintext, &iv, aad_view);
-      } else {
-        dec_res = cipher.decrypt(tagged_cipher, plaintext, &iv);
-      }
-      if (dec_res) {
-        // something went wrong :(
-
-        BOOST_LOG(error) << "Failed to verify tag"sv;
-
+      if (!(session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+        BOOST_LOG(warning) << "Control: Rejecting jumbo encrypted packet without SS_ENC_CONTROL_V2"sv;
         session::stop(*session);
         return;
       }
-
-      if (plaintext.size() < sizeof(control_header_v2)) {
-        BOOST_LOG(error) << "Control: Decrypted packet smaller than v2 header"sv;
-        session::stop(*session);
+      if (payload.size() < sizeof(std::uint32_t) + sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v1) || sizeof(std::uint16_t) + payload.size() > ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE) {
+        BOOST_LOG(warning) << "Control: Runt or oversized jumbo encrypted packet"sv;
         return;
       }
 
-      if (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) {
-        session->control.rx_replay_window.record(seq);
-      }
+      std::uint32_t length_le = 0;
+      std::uint32_t seq_le = 0;
+      std::memcpy(&length_le, payload.data(), sizeof(length_le));
+      std::memcpy(&seq_le, payload.data() + sizeof(length_le), sizeof(seq_le));
+      const auto length = util::endian::little(length_le);
+      const auto seq = util::endian::little(seq_le);
 
-      std::uint16_t type = 0;
-      std::memcpy(&type, plaintext.data(), sizeof(type));
-      std::string_view next_payload {(char *) plaintext.data() + sizeof(control_header_v2), plaintext.size() - sizeof(control_header_v2)};
-
-      if (type == packetTypes[IDX_ENCRYPTED]) {
-        BOOST_LOG(error) << "Bad packet type [IDX_ENCRYPTED] found"sv;
-        session::stop(*session);
+      if (length < sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v1) || static_cast<std::uint64_t>(sizeof(std::uint32_t)) + static_cast<std::uint64_t>(length) != payload.size()) {
+        BOOST_LOG(warning) << "Control: Invalid jumbo encrypted packet length"sv;
         return;
       }
 
-      // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
-      if (type == packetTypes[IDX_INPUT_DATA]) {
-        plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext));
-      } else {
-        server->call(type, session, next_payload, true);
-      }
+      const auto tagged_cipher_length = static_cast<std::size_t>(length) - sizeof(std::uint32_t);
+      const std::string_view tagged_cipher {
+        payload.data() + sizeof(length_le) + sizeof(seq_le),
+        tagged_cipher_length
+      };
+      handle_encrypted_control(session, 2, length, seq, tagged_cipher, sizeof(control_header_v1));
     });
 
     // This thread handles latency-sensitive control messages
@@ -1588,7 +1677,7 @@ namespace stream {
       if (session->control.peer) {
         auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
 
-        if (server->send(payload, session->control.peer)) {
+        if (payload.empty() || server->send(payload, session->control.peer)) {
           TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
           BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
         }
@@ -2672,6 +2761,16 @@ namespace stream {
      * @brief Allocate and initialize platform input state for a stream.
      */
     std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session) {
+      if ((config::nvhttp.require_cnsa2 || (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) && config.controlProtocolType != 13) {
+        BOOST_LOG(error) << "Refusing stream session allocation without encrypted controlProtocolType=13 (got "
+                         << config.controlProtocolType << ')';
+        return nullptr;
+      }
+      if (config::nvhttp.require_cnsa2 && (!(config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) || !(config.encryptionFlagsEnabled & SS_ENC_GCM_AAD))) {
+        BOOST_LOG(error) << "Refusing stream session allocation without SS_ENC_CONTROL_V2 and SS_ENC_GCM_AAD"sv;
+        return nullptr;
+      }
+
       auto session = std::make_shared<session_t>();
 
       auto mail = std::make_shared<safe::mail_raw_t>();
@@ -2693,6 +2792,10 @@ namespace stream {
       session->config.monitor.tile_refinement = launch_session.tile_refinement;
 
       const auto &control_key = launch_session.channel_keys ? launch_session.channel_keys->control_key : launch_session.gcm_key;
+      if (config::nvhttp.require_cnsa2 && control_key.size() != 32) {
+        BOOST_LOG(error) << "Refusing stream session allocation without 32-byte control key while require_cnsa2 is enabled"sv;
+        return nullptr;
+      }
       const auto &video_key = launch_session.channel_keys ? launch_session.channel_keys->video_key : launch_session.gcm_key;
       const auto &audio_key = launch_session.channel_keys ? launch_session.channel_keys->audio_key : launch_session.gcm_key;
       const auto &mic_key = launch_session.channel_keys ? launch_session.channel_keys->mic_key : launch_session.gcm_key;
@@ -2874,6 +2977,128 @@ namespace stream {
     std::memcpy(&out_type, out_plain.data(), sizeof(out_type));
     out_type = util::endian::little(out_type);
     return true;
+  }
+
+  bool test_jumbo_control_seal_and_unseal_aad(
+    const crypto::aes_t &key,
+    bool use_v2_iv,
+    bool use_gcm_aad,
+    std::uint32_t seq,
+    std::uint16_t type,
+    std::string_view payload,
+    crypto::replay_window_t &rx_window,
+    bool corrupt_aad_before_decrypt,
+    std::uint16_t &out_type,
+    std::vector<std::uint8_t> &out_plain
+  ) {
+    crypto::cipher::gcm_t enc {key, false};
+    crypto::cipher::gcm_t dec {key, false};
+    crypto::aes_t iv(use_v2_iv ? 12 : 16, 0);
+    if (use_v2_iv) {
+      std::copy_n(reinterpret_cast<const std::uint8_t *>(&seq), sizeof(seq), iv.begin());
+      iv[10] = 'C';
+      iv[11] = 'C';
+    } else {
+      iv[0] = static_cast<std::uint8_t>(seq);
+    }
+
+    std::vector<std::uint8_t> pt(sizeof(control_header_v1) + payload.size());
+    auto *hdr_v1 = reinterpret_cast<control_header_v1 *>(pt.data());
+    hdr_v1->type = util::endian::little(type);
+    if (!payload.empty()) {
+      std::memcpy(pt.data() + sizeof(control_header_v1), payload.data(), payload.size());
+    }
+
+    const std::uint32_t packet_length = static_cast<std::uint32_t>(
+      sizeof(std::uint32_t) + crypto::cipher::tag_size + pt.size()
+    );
+    std::vector<std::uint8_t> tagged(crypto::cipher::tag_size + pt.size());
+    const std::string_view pt_view {reinterpret_cast<const char *>(pt.data()), pt.size()};
+    int enc_res = -1;
+    if (use_gcm_aad) {
+      const auto aad = crypto::build_gcm_aad('C', 'C', 2, seq, packet_length);
+      const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+      enc_res = enc.encrypt(pt_view, tagged.data(), &iv, aad_view);
+    } else {
+      enc_res = enc.encrypt(pt_view, tagged.data(), &iv);
+    }
+    if (enc_res < 0) {
+      return false;
+    }
+
+    if (use_v2_iv && rx_window.is_replayed(seq)) {
+      return false;
+    }
+    int dec_res = -1;
+    const std::string_view tagged_view {reinterpret_cast<const char *>(tagged.data()), tagged.size()};
+    if (use_gcm_aad) {
+      auto aad = crypto::build_gcm_aad('C', 'C', 2, seq, packet_length);
+      if (corrupt_aad_before_decrypt) {
+        aad[18] ^= 0x01;
+      }
+      const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+      dec_res = dec.decrypt(tagged_view, out_plain, &iv, aad_view);
+    } else {
+      dec_res = dec.decrypt(tagged_view, out_plain, &iv);
+    }
+    if (dec_res != 0 || out_plain.size() < sizeof(control_header_v1)) {
+      return false;
+    }
+    if (use_v2_iv) {
+      rx_window.record(seq);
+    }
+    std::memcpy(&out_type, out_plain.data(), sizeof(out_type));
+    out_type = util::endian::little(out_type);
+    out_plain.erase(out_plain.begin(), out_plain.begin() + sizeof(control_header_v1));
+    return true;
+  }
+
+  bool test_encode_control_accepts_plaintext_without_proto13(
+    bool require_cnsa2,
+    std::uint32_t encryption_flags,
+    int control_protocol_type
+  ) {
+    const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+    const auto restore = util::fail_guard([&]() {
+      config::nvhttp.require_cnsa2 = prev_cnsa2;
+    });
+    config::nvhttp.require_cnsa2 = require_cnsa2;
+
+    session_t session;
+    session.config.controlProtocolType = control_protocol_type;
+    session.config.encryptionFlagsEnabled = encryption_flags;
+    session.control.cipher = crypto::cipher::gcm_t {crypto::aes_t(32, 0x11), false};
+    session.control.seq = 1;
+
+    std::array<std::uint8_t, 128> out {};
+    const std::string_view pt {"ABCD"};
+    const auto res = encode_control(&session, pt, out);
+    return !res.empty() && res.data() == pt.data();
+  }
+
+  bool test_control_server_accepts_plaintext_when_required(
+    bool require_cnsa2,
+    std::uint32_t encryption_flags,
+    int control_protocol_type,
+    std::uint16_t packet_type
+  ) {
+    const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+    const auto restore = util::fail_guard([&]() {
+      config::nvhttp.require_cnsa2 = prev_cnsa2;
+    });
+    config::nvhttp.require_cnsa2 = require_cnsa2;
+
+    control_server_t server;
+    bool called = false;
+    server.map(packet_type, [&](session_t *, const std::string_view &) {
+      called = true;
+    });
+
+    session_t session;
+    session.config.controlProtocolType = control_protocol_type;
+    session.config.encryptionFlagsEnabled = encryption_flags;
+    server.call(packet_type, &session, "payload"sv, false);
+    return called;
   }
 #endif
 }  // namespace stream

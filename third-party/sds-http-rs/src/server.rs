@@ -419,7 +419,7 @@ pub struct ServerSettings {
     pub key_file: Option<String>,
     pub verify_file: Option<String>,
     pub require_client_cert: bool,
-    /// When true, failed `on_verify_client` keeps the socket open (in the pre-auth pool) ONLY for `GET /pair-v2`; any other request triggers `on_verify_failed` and closes.
+    /// When true, failed `on_verify_client` keeps the socket open (in the pre-auth pool) ONLY for `GET /pair-v2` and `GET /serverinfo`; any other request triggers `on_verify_failed` and closes.
     pub allow_unverified_pairing_path: bool,
     /// Deadline for the TLS handshake and for the first byte of the first request, in
     /// milliseconds, so silent unauthenticated sockets release their admission slot quickly.
@@ -1180,7 +1180,10 @@ async fn run_http_loop<S>(
             }
         };
 
-        if !tls_client_verified && !(parsed.method == "GET" && parsed.path == "/pair-v2") {
+        if !tls_client_verified
+            && !(parsed.method == "GET"
+                && (parsed.path == "/pair-v2" || parsed.path == "/serverinfo"))
+        {
             send_verify_failed_and_close(
                 &mut stream,
                 callbacks,

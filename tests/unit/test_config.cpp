@@ -626,3 +626,7 @@ TEST(ConfigAssetsDirTest, ResolvesShaderAndAssetPathsUniformly) {
   EXPECT_EQ(config::assets_path("box.png"), config::join_assets_path(config::assets_dir(), "box.png"));
   EXPECT_EQ(config::web_dir(), config::assets_path("web/"));
 }
+
+TEST(ConfigDefaultsTest, RequireCnsa2DefaultsToEnabled) {
+  EXPECT_TRUE(config::nvhttp.require_cnsa2);
+}

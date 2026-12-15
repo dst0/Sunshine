@@ -824,7 +824,9 @@ namespace nvhttp {
     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
     OPENSSL_cleanse(rikey.data(), rikey.size());
 
-    if (const auto kem_ct_it = args.find("sdsKemCt"); kem_ct_it != args.end() && !kem_ct_it->second.empty()) {
+    const auto kem_ct_it = args.find("sdsKemCt");
+    const bool has_kem_ct = kem_ct_it != args.end() && !kem_ct_it->second.empty();
+    if (has_kem_ct) {
       auto kem_ss = http::decapsulate_cnsa2_session_kem(kem_ct_it->second);
       if (!kem_ss || kem_ss->size() != 32) {
         BOOST_LOG(error) << "Rejecting launch/resume with invalid sdsKemCt hybrid KEM ciphertext"sv;
@@ -890,20 +892,18 @@ namespace nvhttp {
     }
     launch_session->rtsp_gcm_aad = (sds_gcm_aad_arg == "1"sv);
 
+    const auto sds_channel_kdf_arg = get_arg(args, "sdsChannelKdf", "0");
+    if (sds_channel_kdf_arg != "0"sv && sds_channel_kdf_arg != "1"sv) {
+      BOOST_LOG(error) << "Rejecting launch/resume with invalid sdsChannelKdf value"sv;
+      return nullptr;
+    }
+
     // Encrypted RTSP is enabled with client reported corever >= 1
     auto corever = util::from_view(get_arg(args, "corever", "0"));
     if (config::nvhttp.require_cnsa2 && corever < 1) {
       BOOST_LOG(error) << "Rejecting plaintext RTSP (corever < 1) while require_cnsa2 is enabled"sv;
       return nullptr;
     }
-    if (corever >= 1) {
-      launch_session->rtsp_cipher = crypto::cipher::gcm_t {
-        launch_session->gcm_key,
-        false
-      };
-      launch_session->rtsp_iv_counter = 0;
-    }
-    launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
     launch_session->client_cert = client.cert;
     launch_session->client_name = client.name;
 
@@ -918,7 +918,7 @@ namespace nvhttp {
     auto prepend_iv_p = (uint8_t *) &prepend_iv;
     std::copy(prepend_iv_p, prepend_iv_p + sizeof(prepend_iv), std::begin(launch_session->iv));
 
-    if (launch_session->gcm_key.size() == 32 && (get_arg(args, "sdsChannelKdf", "0") == "1" || args.contains("sdsKemCt"))) {
+    if (launch_session->gcm_key.size() == 32 && (sds_channel_kdf_arg == "1"sv || has_kem_ct)) {
       launch_session->channel_keys = crypto::derive_session_stream_keys(
         launch_session->gcm_key,
         std::string_view {reinterpret_cast<const char *>(launch_session->iv.data()), sizeof(prepend_iv)}
@@ -927,6 +927,16 @@ namespace nvhttp {
         return nullptr;
       }
     }
+
+    if (corever >= 1) {
+      const auto &rtsp_key = launch_session->channel_keys ? launch_session->channel_keys->rtsp_key : launch_session->gcm_key;
+      launch_session->rtsp_cipher = crypto::cipher::gcm_t {
+        rtsp_key,
+        false
+      };
+      launch_session->rtsp_iv_counter = 0;
+    }
+    launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
     return launch_session;
   }
 
@@ -2634,18 +2644,54 @@ namespace nvhttp {
   void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
     print_req<T>(request);
 
-    int pair_status = 0;
-    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
-      if (!verified_client(request)) {
-        write_unauthorized(response);
+    if constexpr (std::is_same_v<SimpleWeb::HTTP, T>) {
+      if (config::nvhttp.require_cnsa2) {
+        pt::ptree tree;
+        tree.put("root.<xmlattr>.status_code", 403);
+        tree.put("root.<xmlattr>.status_message", "CNSA 2.0 requires HTTPS TLS 1.3");
+        std::ostringstream data;
+        pt::write_xml(data, tree);
+        response->write(SimpleWeb::StatusCode::client_error_forbidden, data.str());
+        response->close_connection_after_response = true;
         return;
       }
+    }
 
-      auto args = request->parse_query_string();
-      auto clientID = args.find("uniqueid"s);
+    int pair_status = 0;
+    bool is_verified_https_client = false;
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      if (verified_client(request)) {
+        is_verified_https_client = true;
+        auto args = request->parse_query_string();
+        auto clientID = args.find("uniqueid"s);
 
-      if (clientID != std::end(args)) {
-        pair_status = 1;
+        if (clientID != std::end(args)) {
+          pair_status = 1;
+        }
+      } else {
+        const auto tls_peer = lookup_tls_peer_cert(request->connection_id());
+        const auto peer_x509 = tls_peer ? crypto::x509(tls_peer->pem) : crypto::x509_t {nullptr};
+        if (!tls_peer || !peer_x509) {
+          write_unauthorized(response);
+          return;
+        }
+        {
+          std::lock_guard lock {client_auth_mutex()};
+          if (is_client_cert_disabled_unlocked(peer_x509.get())) {
+            write_unauthorized(response);
+            return;
+          }
+        }
+        if (config::nvhttp.require_cnsa2 && !tls_peer->cnsa2_compliant) {
+          pt::ptree tree;
+          tree.put("root.<xmlattr>.status_code", 403);
+          tree.put("root.<xmlattr>.status_message", "Client certificate does not meet CNSA 2.0 requirements");
+          std::ostringstream data;
+          pt::write_xml(data, tree);
+          response->write(SimpleWeb::StatusCode::client_error_forbidden, data.str());
+          response->close_connection_after_response = true;
+          return;
+        }
       }
     }
 
@@ -2664,8 +2710,8 @@ namespace nvhttp {
     tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");
 
     // Only include the MAC address for requests sent from paired clients over HTTPS.
-    // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
-    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+    // For unpaired HTTPS or legacy HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
+    if (is_verified_https_client) {
       tree.put("root.mac", platf::get_mac_address(net::addr_to_normalized_string(local_addr)));
     } else {
       tree.put("root.mac", "00:00:00:00:00:00");
@@ -2699,10 +2745,16 @@ namespace nvhttp {
     tree.put("root.currentgame", current_appid);
     tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
 
-    // secure-desktop-stream feature discovery (DESIGN 3.1), only for paired HTTPS clients.
+    // Public TLS 1.3 discovery advertises pairing protocol version and CNSA 2.0 policy without leaking paired telemetry.
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
       tree.put("root.sdsPairingVersion", 2);
+      tree.put("root.sdsCnsa2Required", config::nvhttp.require_cnsa2 ? 1 : 0);
+    }
+
+    // secure-desktop-stream feature discovery (DESIGN 3.1), only for paired HTTPS clients.
+    if (is_verified_https_client) {
       tree.put("root.sdsGcmAad", 1);
+      tree.put("root.sdsChannelKdf", 1);
       if (video::is_vaapi_hevc_10bit_supported()) {
         tree.put(
           "root.sdsPacked444MaxSize",
@@ -2735,7 +2787,6 @@ namespace nvhttp {
         tree.put("root.sdsDefaultDisplayBackend", platf::default_display_backend());
       }
       tree.put("root.sdsCnsa2Suite", "CNSA-2.0-MLKEM1024-X25519-MLDSA87-ED25519-SLHDSA256F-AES256GCM-SHA384");
-      tree.put("root.sdsCnsa2Required", config::nvhttp.require_cnsa2 ? 1 : 0);
 
       const auto sinfo_args = request->parse_query_string();
       if (get_arg(sinfo_args, "sdsPqcManifest", "0") == "1") {
@@ -3061,6 +3112,7 @@ namespace nvhttp {
     );
     tree.put("root.gamesession", 1);
     tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
+    tree.put("root.sdsChannelKdf", launch_session->channel_keys.has_value() ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);
@@ -3283,6 +3335,7 @@ namespace nvhttp {
     );
     tree.put("root.resume", 1);
     tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
+    tree.put("root.sdsChannelKdf", launch_session->channel_keys.has_value() ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);

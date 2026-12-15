@@ -145,4 +145,21 @@ namespace stream {
     }  // namespace test_support
 #endif
   }  // namespace session
+
+#ifdef SUNSHINE_TESTS
+  bool test_jumbo_control_seal_and_unseal_aad(
+    const crypto::aes_t &key,
+    bool use_v2_iv,
+    bool use_gcm_aad,
+    std::uint32_t seq,
+    std::uint16_t type,
+    std::string_view payload,
+    crypto::replay_window_t &rx_window,
+    bool corrupt_aad_before_decrypt,
+    std::uint16_t &out_type,
+    std::vector<std::uint8_t> &out_plain
+  );
+  bool test_encode_control_accepts_plaintext_without_proto13(bool require_cnsa2, std::uint32_t encryption_flags, int control_protocol_type);
+  bool test_control_server_accepts_plaintext_when_required(bool require_cnsa2, std::uint32_t encryption_flags, int control_protocol_type, std::uint16_t packet_type);
+#endif
 }  // namespace stream

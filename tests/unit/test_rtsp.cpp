@@ -19,6 +19,7 @@
 // lib includes
 #include <boost/asio.hpp>
 extern "C" {
+#include <moonlight-common-c/src/Limelight.h>
 #include <moonlight-common-c/src/Rtsp.h>
 }
 
@@ -96,6 +97,7 @@ namespace rtsp_stream {
    * @param req Request to handle.
    */
   void cmd_play(rtsp_server_t *, boost::asio::ip::tcp::socket &sock, launch_session_t &session, msg_t &&req);
+  void cmd_announce(rtsp_server_t *, boost::asio::ip::tcp::socket &sock, launch_session_t &session, msg_t &&req);
 }  // namespace rtsp_stream
 
 /**
@@ -288,4 +290,59 @@ TEST(RtspSecurityTest, EncryptedRtspRejectsReplayAndAadTamper) {
   auto [tl4, seq4, tag4, ct4] = make_client_frame(4, "PLAY rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 4\r\n\r\n");
   session.rtsp_gcm_aad = false;
   EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(session, tl4, seq4, tag4, ct4, out));
+}
+
+TEST(RtspResponseTest, CmdAnnounceRejectsNonEncryptedControlProtocolWhenRequired) {
+  using boost::asio::ip::tcp;
+  const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+  const auto restore = util::fail_guard([&]() {
+    config::nvhttp.require_cnsa2 = prev_cnsa2;
+  });
+
+  auto run_announce = [&](bool require_cnsa2, int encryption_flags) {
+    config::nvhttp.require_cnsa2 = require_cnsa2;
+    boost::asio::io_context io;
+    tcp::acceptor acceptor {io, {boost::asio::ip::address_v4::loopback(), 0}};
+    tcp::socket client {io};
+    client.connect(acceptor.local_endpoint());
+    auto server_socket = acceptor.accept();
+
+    rtsp_stream::launch_session_t session {};
+    const std::string sdp = std::format(
+      "a=x-nv-audio.surround.numChannels:2\r\n"
+      "a=x-nv-audio.surround.channelMask:3\r\n"
+      "a=x-nv-audio.surround.AudioQuality:1\r\n"
+      "a=x-nv-general.useReliableUdp:1\r\n"
+      "a=x-nv-video[0].packetSize:1024\r\n"
+      "a=x-nv-general.featureFlags:135\r\n"
+      "a=x-nv-aqos.qosTrafficType:4\r\n"
+      "a=x-nv-vqos[0].qosTrafficType:5\r\n"
+      "a=x-ss-general.encryptionEnabled:{}\r\n"
+      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+      "a=x-nv-video[0].maxFPS:60\r\n"
+      "a=x-nv-vqos[0].bw.maximumBitrateKbps:20000\r\n"
+      "a=x-nv-video[0].videoEncoderSlicesPerFrame:1\r\n"
+      "a=x-nv-video[0].maxNumReferenceFrames:1\r\n",
+      encryption_flags
+    );
+    std::string raw = std::format(
+      "ANNOUNCE rtsp://127.0.0.1:48010 RTSP/1.0\r\nCSeq: 7\r\nContent-length: {}\r\n\r\n{}",
+      sdp.size(),
+      sdp
+    );
+    rtsp_stream::msg_t request {new RTSP_MESSAGE {}};
+    EXPECT_EQ(parseRtspMessage(request.get(), raw.data(), static_cast<int>(raw.size())), RTSP_ERROR_SUCCESS);
+    rtsp_stream::cmd_announce(nullptr, server_socket, session, std::move(request));
+    server_socket.shutdown(tcp::socket::shutdown_send);
+
+    std::string response;
+    boost::system::error_code read_error;
+    boost::asio::read(client, boost::asio::dynamic_buffer(response), read_error);
+    EXPECT_EQ(read_error, boost::asio::error::eof);
+    return response;
+  };
+
+  EXPECT_TRUE(run_announce(true, 0).starts_with("RTSP/1.0 403 Forbidden\r\n"));
+  EXPECT_TRUE(run_announce(false, SS_ENC_CONTROL_V2).starts_with("RTSP/1.0 403 Forbidden\r\n"));
 }

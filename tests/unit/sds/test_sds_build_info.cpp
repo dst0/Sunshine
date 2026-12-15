@@ -101,9 +101,9 @@ namespace {
       config::sunshine.flags[config::flag::FRESH_STATE] = false;
       nvhttp::test_support::reset_client_state();
 
-      server_creds_ = write_creds("server", crypto::gen_creds("Sunshine BuildInfo Test Server", 2048));
-      client_creds_ = write_creds("client", crypto::gen_creds("Sunshine BuildInfo Test Client", 2048));
-      unpaired_creds_ = write_creds("unpaired", crypto::gen_creds("Sunshine BuildInfo Unpaired Client", 2048));
+      server_creds_ = write_creds("server", crypto::gen_cnsa2_tls_creds("Sunshine BuildInfo Test Server"));
+      client_creds_ = write_creds("client", crypto::gen_cnsa2_tls_creds("Sunshine BuildInfo Test Client"));
+      unpaired_creds_ = write_creds("unpaired", crypto::gen_cnsa2_tls_creds("Sunshine BuildInfo Unpaired Client"));
       client_uuid_ = nvhttp::test_support::add_client("test-client", client_creds_.cert_pem, true);
       ASSERT_FALSE(client_uuid_.empty());
 
@@ -387,9 +387,10 @@ TEST_F(SdsBuildInfoServerTest, EmitsBuildInfoOnlyOverPairedHttps) {
   http_client_t http_client(std::format("127.0.0.1:{}", http_port_));
   auto http_res = http_client.request("GET", "/serverinfo");
   ASSERT_NE(http_res, nullptr);
-  EXPECT_EQ(http_res->status_code, "200 OK");
+  EXPECT_EQ(http_res->status_code, "403 Forbidden");
   const auto http_body = http_res->content.string();
   const auto http_tree = parse_xml(http_body);
+  EXPECT_EQ(http_tree.get<int>("root.<xmlattr>.status_code", 0), 403);
   EXPECT_TRUE(http_tree.get<std::string>("root.sdsBuildCommit", "").empty());
   EXPECT_TRUE(http_tree.get<std::string>("root.sdsBuildVersion", "").empty());
   EXPECT_EQ(http_body.find("sdsBuildCommit"), std::string::npos);
