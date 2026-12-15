@@ -824,7 +824,9 @@ namespace nvhttp {
     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
     OPENSSL_cleanse(rikey.data(), rikey.size());
 
-    if (const auto kem_ct_it = args.find("sdsKemCt"); kem_ct_it != args.end() && !kem_ct_it->second.empty()) {
+    const auto kem_ct_it = args.find("sdsKemCt");
+    const bool has_kem_ct = kem_ct_it != args.end() && !kem_ct_it->second.empty();
+    if (has_kem_ct) {
       auto kem_ss = http::decapsulate_cnsa2_session_kem(kem_ct_it->second);
       if (!kem_ss || kem_ss->size() != 32) {
         BOOST_LOG(error) << "Rejecting launch/resume with invalid sdsKemCt hybrid KEM ciphertext"sv;
@@ -890,6 +892,12 @@ namespace nvhttp {
     }
     launch_session->rtsp_gcm_aad = (sds_gcm_aad_arg == "1"sv);
 
+    const auto sds_channel_kdf_arg = get_arg(args, "sdsChannelKdf", "0");
+    if (sds_channel_kdf_arg != "0"sv && sds_channel_kdf_arg != "1"sv) {
+      BOOST_LOG(error) << "Rejecting launch/resume with invalid sdsChannelKdf value"sv;
+      return nullptr;
+    }
+
     // Encrypted RTSP is enabled with client reported corever >= 1
     auto corever = util::from_view(get_arg(args, "corever", "0"));
     if (config::nvhttp.require_cnsa2 && corever < 1) {
@@ -910,7 +918,7 @@ namespace nvhttp {
     auto prepend_iv_p = (uint8_t *) &prepend_iv;
     std::copy(prepend_iv_p, prepend_iv_p + sizeof(prepend_iv), std::begin(launch_session->iv));
 
-    if (launch_session->gcm_key.size() == 32 && (get_arg(args, "sdsChannelKdf", "0") == "1" || args.contains("sdsKemCt"))) {
+    if (launch_session->gcm_key.size() == 32 && (sds_channel_kdf_arg == "1"sv || has_kem_ct)) {
       launch_session->channel_keys = crypto::derive_session_stream_keys(
         launch_session->gcm_key,
         std::string_view {reinterpret_cast<const char *>(launch_session->iv.data()), sizeof(prepend_iv)}
@@ -921,9 +929,7 @@ namespace nvhttp {
     }
 
     if (corever >= 1) {
-      const auto &rtsp_key = launch_session->channel_keys
-        ? launch_session->channel_keys->rtsp_key
-        : launch_session->gcm_key;
+      const auto &rtsp_key = launch_session->channel_keys ? launch_session->channel_keys->rtsp_key : launch_session->gcm_key;
       launch_session->rtsp_cipher = crypto::cipher::gcm_t {
         rtsp_key,
         false

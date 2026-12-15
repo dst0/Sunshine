@@ -79,11 +79,34 @@ namespace http {
     if (require_user_creds(config::sunshine.credentials_file)) {
       return -1;
     }
+    {
+      std::error_code ec {};
+      const auto pkey_st = fs::symlink_status(config::nvhttp.pkey, ec);
+      if (!ec && pkey_st.type() == fs::file_type::symlink) {
+        BOOST_LOG(fatal) << "Refusing symlink private key path ["sv << config::nvhttp.pkey << ']';
+        return -1;
+      }
+      ec.clear();
+      const auto cert_st = fs::symlink_status(config::nvhttp.cert, ec);
+      if (!ec && cert_st.type() == fs::file_type::symlink) {
+        BOOST_LOG(fatal) << "Refusing symlink certificate path ["sv << config::nvhttp.cert << ']';
+        return -1;
+      }
+    }
+
     if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
 
     // Check existing server certificate for legacy RSA / weak EC migration status.
+    {
+      std::error_code cert_ec {};
+      const auto cert_st = fs::symlink_status(config::nvhttp.cert, cert_ec);
+      if (!cert_ec && cert_st.type() == fs::file_type::symlink) {
+        BOOST_LOG(fatal) << "Refusing symlink certificate path ["sv << config::nvhttp.cert << ']';
+        return -1;
+      }
+    }
     if (fs::exists(config::nvhttp.cert)) {
       const auto cert_pem = file_handler::read_file(config::nvhttp.cert.c_str());
       auto x509 = crypto::x509(cert_pem);
@@ -98,28 +121,88 @@ namespace http {
           BOOST_LOG(warning) << "Invalid/unreadable server TLS certificate detected."sv;
         }
         if (config::nvhttp.require_cnsa2) {
-          auto backup_legacy_file = [](const fs::path &src_path) -> bool {
+          auto backup_legacy_file = [](const fs::path &src_path, const bool is_private_key) -> bool {
             std::error_code ec {};
-            if (!fs::exists(src_path, ec)) {
+            const auto src_status = fs::symlink_status(src_path, ec);
+            if (ec == std::errc::no_such_file_or_directory || src_status.type() == fs::file_type::not_found) {
               return true;
             }
-            fs::path dst_path = src_path.string() + ".legacy.bak";
-            for (int attempt = 1; fs::exists(dst_path, ec) && attempt <= 16; ++attempt) {
-              dst_path = src_path.string() + std::format(".legacy.bak.{}", attempt);
+            if (ec) {
+              BOOST_LOG(fatal) << "Failed to inspect legacy TLS file ["sv << src_path << "]: "sv << ec.message();
+              return false;
             }
-            if (fs::exists(dst_path, ec)) {
+            if (src_status.type() == fs::file_type::symlink || src_status.type() != fs::file_type::regular) {
+              BOOST_LOG(fatal) << "Refusing to back up non-regular or symlink TLS file ["sv << src_path << ']';
+              return false;
+            }
+            if (is_private_key) {
+              fs::permissions(src_path, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
+              if (ec) {
+                BOOST_LOG(fatal) << "Failed to restrict permissions on legacy private key ["sv << src_path << "]: "sv << ec.message();
+                return false;
+              }
+            }
+
+            const auto inspect_dst = [](const fs::path &candidate, fs::file_status &out_status, std::error_code &out_ec) -> bool {
+              out_ec.clear();
+              out_status = fs::symlink_status(candidate, out_ec);
+              if (out_ec == std::errc::no_such_file_or_directory || out_status.type() == fs::file_type::not_found) {
+                out_ec.clear();
+                return false;
+              }
+              return true;
+            };
+
+            fs::path dst_path = src_path.string() + ".legacy.bak";
+            fs::file_status dst_status {};
+            bool dst_exists = inspect_dst(dst_path, dst_status, ec);
+            if (dst_exists && (ec || dst_status.type() == fs::file_type::symlink)) {
+              BOOST_LOG(fatal) << "Refusing unsafe legacy backup destination ["sv << dst_path << ']';
+              return false;
+            }
+            for (int attempt = 1; dst_exists && attempt <= 16; ++attempt) {
+              dst_path = src_path.string() + std::format(".legacy.bak.{}", attempt);
+              dst_exists = inspect_dst(dst_path, dst_status, ec);
+              if (dst_exists && (ec || dst_status.type() == fs::file_type::symlink)) {
+                BOOST_LOG(fatal) << "Refusing unsafe legacy backup destination ["sv << dst_path << ']';
+                return false;
+              }
+            }
+            if (dst_exists) {
+              if (dst_status.type() != fs::file_type::regular) {
+                BOOST_LOG(fatal) << "Refusing to replace non-regular legacy backup ["sv << dst_path << ']';
+                return false;
+              }
+              if (is_private_key) {
+                fs::permissions(dst_path, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
+                if (ec) {
+                  BOOST_LOG(fatal) << "Failed to restrict permissions on existing legacy backup ["sv << dst_path << "]: "sv << ec.message();
+                  return false;
+                }
+              }
               fs::remove(dst_path, ec);
+              if (ec) {
+                BOOST_LOG(fatal) << "Failed to remove previous legacy backup ["sv << dst_path << "]: "sv << ec.message();
+                return false;
+              }
             }
             fs::rename(src_path, dst_path, ec);
             if (ec) {
               BOOST_LOG(fatal) << "Failed to back up legacy TLS file ["sv << src_path << "] -> ["sv << dst_path << "]: "sv << ec.message();
               return false;
             }
+            if (is_private_key) {
+              fs::permissions(dst_path, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
+              if (ec) {
+                BOOST_LOG(fatal) << "Failed to restrict permissions on legacy private key backup ["sv << dst_path << "]: "sv << ec.message();
+                return false;
+              }
+            }
             BOOST_LOG(info) << "Backed up legacy TLS file ["sv << src_path << "] to ["sv << dst_path << ']';
             return true;
           };
 
-          if (!backup_legacy_file(config::nvhttp.cert) || !backup_legacy_file(config::nvhttp.pkey)) {
+          if (!backup_legacy_file(config::nvhttp.cert, false) || !backup_legacy_file(config::nvhttp.pkey, true)) {
             return -1;
           }
           if (create_creds(config::nvhttp.pkey, config::nvhttp.cert) != 0) {
@@ -372,7 +455,7 @@ namespace http {
      * @return `0` on success, `-1` on failure.
      */
     int write_private_file(const std::string &path, const std::string_view content) {
-      const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
+      const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
       if (fd < 0) {
         return -1;
       }

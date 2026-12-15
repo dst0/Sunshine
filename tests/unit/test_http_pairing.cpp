@@ -1957,6 +1957,21 @@ TEST(PairingV2TlsTest, LaunchSessionUsesDerivedRtspKeyWhenChannelKdfEnabled) {
     std::string_view(reinterpret_cast<const char *>(ls->gcm_key.data()), ls->gcm_key.size())
   );
 
+  // Reject non-0/1 sdsChannelKdf values cleanly
+  auto bad_kdf_args = args;
+  bad_kdf_args.erase("sdsChannelKdf");
+  bad_kdf_args.emplace("sdsChannelKdf", "2");
+  EXPECT_EQ(nvhttp::test_support::make_launch_session_for_test(false, bad_kdf_args, vc), nullptr);
+
+  // Empty sdsKemCt without sdsChannelKdf=1 must not silently enable channel_keys
+  auto empty_kem_args = args;
+  empty_kem_args.erase("sdsChannelKdf");
+  empty_kem_args.emplace("sdsChannelKdf", "0");
+  empty_kem_args.emplace("sdsKemCt", "");
+  auto ls_no_kdf = nvhttp::test_support::make_launch_session_for_test(false, empty_kem_args, vc);
+  ASSERT_NE(ls_no_kdf, nullptr);
+  EXPECT_FALSE(ls_no_kdf->channel_keys.has_value());
+
   auto make_frame = [&](const crypto::aes_t &key, std::uint32_t seq, std::string_view pt) {
     crypto::cipher::gcm_t gcm {key, false};
     crypto::aes_t iv(12, 0);

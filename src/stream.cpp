@@ -717,9 +717,7 @@ namespace stream {
       }
       return plaintext;
     }
-    if (config::nvhttp.require_cnsa2 &&
-        (!(session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) ||
-         !(session->config.encryptionFlagsEnabled & SS_ENC_GCM_AAD))) {
+    if (config::nvhttp.require_cnsa2 && (!(session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) || !(session->config.encryptionFlagsEnabled & SS_ENC_GCM_AAD))) {
       BOOST_LOG(error) << "Control: Refusing outgoing frame without SS_ENC_CONTROL_V2 and SS_ENC_GCM_AAD"sv;
       return {};
     }
@@ -900,10 +898,7 @@ namespace stream {
       config::nvhttp.require_cnsa2 ||
       (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) != 0 ||
       session->config.controlProtocolType == 13;
-    if (require_encrypted_control &&
-        !reinjected &&
-        type != packetTypes[IDX_ENCRYPTED] &&
-        type != packetTypes[IDX_ENCRYPTED_JUMBO]) {
+    if (require_encrypted_control && !reinjected && type != packetTypes[IDX_ENCRYPTED] && type != packetTypes[IDX_ENCRYPTED_JUMBO]) {
       BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
       return;
     }
@@ -1535,8 +1530,7 @@ namespace stream {
       const auto length = util::endian::little(length_le);
       const auto seq = util::endian::little(seq_le);
 
-      if (length < sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v2) ||
-          sizeof(std::uint16_t) + static_cast<std::size_t>(length) != payload.size()) {
+      if (length < sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v2) || sizeof(std::uint16_t) + static_cast<std::size_t>(length) != payload.size()) {
         BOOST_LOG(warning) << "Control: Invalid encrypted packet length"sv;
         return;
       }
@@ -1557,8 +1551,7 @@ namespace stream {
         session::stop(*session);
         return;
       }
-      if (payload.size() < sizeof(std::uint32_t) + sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v1) ||
-          sizeof(std::uint16_t) + payload.size() > ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE) {
+      if (payload.size() < sizeof(std::uint32_t) + sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v1) || sizeof(std::uint16_t) + payload.size() > ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE) {
         BOOST_LOG(warning) << "Control: Runt or oversized jumbo encrypted packet"sv;
         return;
       }
@@ -1570,8 +1563,7 @@ namespace stream {
       const auto length = util::endian::little(length_le);
       const auto seq = util::endian::little(seq_le);
 
-      if (length < sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v1) ||
-          static_cast<std::uint64_t>(sizeof(std::uint32_t)) + static_cast<std::uint64_t>(length) != payload.size()) {
+      if (length < sizeof(std::uint32_t) + crypto::cipher::tag_size + sizeof(control_header_v1) || static_cast<std::uint64_t>(sizeof(std::uint32_t)) + static_cast<std::uint64_t>(length) != payload.size()) {
         BOOST_LOG(warning) << "Control: Invalid jumbo encrypted packet length"sv;
         return;
       }
@@ -2769,15 +2761,12 @@ namespace stream {
      * @brief Allocate and initialize platform input state for a stream.
      */
     std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session) {
-      if ((config::nvhttp.require_cnsa2 || (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) &&
-          config.controlProtocolType != 13) {
+      if ((config::nvhttp.require_cnsa2 || (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) && config.controlProtocolType != 13) {
         BOOST_LOG(error) << "Refusing stream session allocation without encrypted controlProtocolType=13 (got "
                          << config.controlProtocolType << ')';
         return nullptr;
       }
-      if (config::nvhttp.require_cnsa2 &&
-          (!(config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) ||
-           !(config.encryptionFlagsEnabled & SS_ENC_GCM_AAD))) {
+      if (config::nvhttp.require_cnsa2 && (!(config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) || !(config.encryptionFlagsEnabled & SS_ENC_GCM_AAD))) {
         BOOST_LOG(error) << "Refusing stream session allocation without SS_ENC_CONTROL_V2 and SS_ENC_GCM_AAD"sv;
         return nullptr;
       }
