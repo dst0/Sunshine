@@ -1961,19 +1961,19 @@ namespace nvhttp {
     }
 
     auto args = request->parse_query_string();
-    const auto uniqID = get_arg(args, "uniqueid");
+    const auto uniqID = get_arg(args, "uniqueid", "");
     if (!is_valid_unique_id(uniqID)) {
       fail_v2(400, "Invalid uniqueid parameter");
       return;
     }
 
-    const auto phrase = get_arg(args, "phrase");
+    const auto phrase = get_arg(args, "phrase", "");
     if (phrase == "init"sv) {
-      const auto devicename = get_arg(args, "devicename");
-      const auto salt_hex = get_arg(args, "salt");
-      const auto client_nonce_hex = get_arg(args, "clientnonce");
-      const auto client_fp_hex = get_arg(args, "clientfp");
-      const auto client_cert_hex = get_arg(args, "clientcert");
+      const auto devicename = get_arg(args, "devicename", "");
+      const auto salt_hex = get_arg(args, "salt", "");
+      const auto client_nonce_hex = get_arg(args, "clientnonce", "");
+      const auto client_fp_hex = get_arg(args, "clientfp", "");
+      const auto client_cert_hex = get_arg(args, "clientcert", "");
 
       if (!is_valid_pairing_name(devicename)) {
         fail_v2(400, "Invalid devicename parameter");
@@ -2080,8 +2080,8 @@ namespace nvhttp {
     }
 
     if (phrase == "confirm"sv) {
-      const auto iv_hex = get_arg(args, "iv");
-      const auto proof_hex = get_arg(args, "proof");
+      const auto iv_hex = get_arg(args, "iv", "");
+      const auto proof_hex = get_arg(args, "proof", "");
       if (!is_hex_bytes(iv_hex, 12) || !is_hex_min_bytes(proof_hex, crypto::cipher::tag_size)) {
         fail_v2(400, "Invalid pairing proof format");
         return;

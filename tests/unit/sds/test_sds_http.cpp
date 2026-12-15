@@ -61,6 +61,7 @@ namespace {
    */
   struct credential_files_t {
     std::string cert_pem;  ///< Canonical certificate PEM.
+    std::string key_pem;  ///< Private key PEM.
     fs::path cert;  ///< Certificate file.
     fs::path key;  ///< Private key file.
   };
@@ -569,6 +570,7 @@ namespace {
       credential_files_t files;
       auto certificate = crypto::x509(creds.x509);
       files.cert_pem = crypto::pem(certificate);
+      files.key_pem = creds.pkey;
       files.cert = base / (name + "_cert.pem");
       files.key = base / (name + "_key.pem");
       test_utils::sds::write_file(files.cert, creds.x509);
@@ -957,6 +959,51 @@ namespace {
       transport_limits.client_bytes = 12 * 1024 * 1024;
       transport_limits.content_timeout = 10;
     }
+  };
+
+  /** @brief Production HTTPS server configured with allow_unverified_pairing_path=true and SDS routes. */
+  class SdsUnverifiedPairingHttpTest: public SdsHttpTest {
+  protected:
+    void configure_transport_limits() override {
+      transport_limits.connections = 4;
+      transport_limits.client_connections = 2;
+      transport_limits.bytes = 64 * 1024;
+      transport_limits.client_bytes = 32 * 1024;
+      transport_limits.content_timeout = 5;
+    }
+
+    void configure_transport_server() override {
+      saved_require_cnsa2 = config::nvhttp.require_cnsa2;
+      config::nvhttp.require_cnsa2 = true;
+      nvhttp::setup(server_creds.key_pem, server_creds.cert_pem);
+      https_server->config.allow_unverified_pairing_path = true;
+      https_server->resource["^/pair-v2$"]["GET"] = nvhttp::test_support::pair_v2_https;
+      https_server->resource["^/applist$"]["GET"] = nvhttp::test_support::applist_https;
+      auto admit = https_server->on_request_header;
+      https_server->on_request_header = [this, admit](auto request) {
+        if (!admit(request)) {
+          return false;
+        }
+        std::function<void(std::shared_ptr<sds::http::https_server_t::Request>)> hook;
+        {
+          std::lock_guard lock {hook_mutex};
+          hook = admitted_hook;
+        }
+        if (hook) {
+          hook(request);
+        }
+        return true;
+      };
+    }
+
+    void TearDown() override {
+      config::nvhttp.require_cnsa2 = saved_require_cnsa2;
+      SdsHttpTest::TearDown();
+    }
+
+    bool saved_require_cnsa2 = true;  ///< Restored after the test.
+    std::mutex hook_mutex;  ///< Protects admitted_hook.
+    std::function<void(std::shared_ptr<sds::http::https_server_t::Request>)> admitted_hook;  ///< Optional observer for admitted headers.
   };
 }  // namespace
 
@@ -2138,4 +2185,93 @@ TEST_F(SdsSerializedHandlersHttpTest, MetricsAreAnsweredWhileAGameStreamHandlerH
   release_hold();
   ASSERT_EQ(held.wait_for(10s), std::future_status::ready);
   EXPECT_EQ(held.get().status, 200);
+}
+
+TEST_F(SdsUnverifiedPairingHttpTest, UnpairedCnsa2ClientReachesServerinfoAndPairV2Only) {
+  {
+    auto unpaired = client(&stranger);
+    const auto info = send(*unpaired, "GET", "/serverinfo");
+    ASSERT_EQ(info.status, 200) << info.body;
+    EXPECT_NE(info.body.find("<PairStatus>0</PairStatus>"), std::string::npos) << info.body;
+    EXPECT_NE(info.body.find("<sdsPairingVersion>2</sdsPairingVersion>"), std::string::npos) << info.body;
+    EXPECT_NE(info.body.find("<sdsCnsa2Required>1</sdsCnsa2Required>"), std::string::npos) << info.body;
+  }
+
+  {
+    auto unpaired = client(&stranger);
+    const auto pair_v2_reply = send(*unpaired, "GET", "/pair-v2?uniqueid=unpaired01");
+    ASSERT_EQ(pair_v2_reply.status, 200) << pair_v2_reply.body;
+    EXPECT_NE(pair_v2_reply.body.find("status_code=\"400\""), std::string::npos) << pair_v2_reply.body;
+  }
+
+  for (const auto &[method, path, body] : std::vector<std::tuple<std::string, std::string, std::string>> {
+         {"GET", "/sds/status", {}},
+         {"GET", "/sds/v1/capabilities", {}},
+         {"GET", "/applist", {}},
+         {"POST", "/pair-v2", {}},
+         {"GET", "/serverinfo", "x"},
+         {"GET", "/pair-v2?uniqueid=unpaired01", "x"},
+       }) {
+    auto unpaired = client(&stranger);
+    const auto reply = send(*unpaired, method, path, body);
+    EXPECT_NE(reply.status, 200) << method << ' ' << path;
+    if (!body.empty()) {
+      EXPECT_EQ(reply.status, 0) << method << ' ' << path;
+    } else {
+      EXPECT_TRUE(reply.status == 401 || reply.status == 0) << method << ' ' << path << " -> " << reply.status;
+    }
+  }
+
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.pre_auth_connections == 0 && usage.requests == 0 && usage.bytes == 0;
+  }));
+}
+
+TEST_F(SdsUnverifiedPairingHttpTest, UnverifiedAndPairedBudgetAccountingStayIsolatedAndLeakFree) {
+  bool reserve_ok = false;
+  bool over_global_rejected = false;
+  std::size_t observed_requests = 0;
+  std::size_t observed_bytes = 0;
+  {
+    std::lock_guard lock {hook_mutex};
+    admitted_hook = [&](std::shared_ptr<sds::http::https_server_t::Request> request) {
+      if (request->path == "/serverinfo" && request->reserve_response) {
+        reserve_ok = request->reserve_response(1024);
+        over_global_rejected = !request->reserve_response(transport_limits.bytes);
+        const auto usage = transport->usage();
+        observed_requests = usage.requests;
+        observed_bytes = usage.bytes;
+      }
+    };
+  }
+
+  {
+    auto unpaired = client(&stranger);
+    const auto info = send(*unpaired, "GET", "/serverinfo");
+    ASSERT_EQ(info.status, 200);
+  }
+  EXPECT_TRUE(reserve_ok);
+  EXPECT_TRUE(over_global_rejected);
+  EXPECT_EQ(observed_requests, 1u);
+  EXPECT_EQ(observed_bytes, 2048u);
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.pre_auth_connections == 0 && usage.requests == 0 && usage.bytes == 0;
+  }));
+
+  {
+    std::lock_guard lock {hook_mutex};
+    admitted_hook = nullptr;
+  }
+
+  {
+    auto paired = client(&client_a);
+    ASSERT_EQ(send(*paired, "GET", "/sds/v1/capabilities").status, 200);
+    EXPECT_EQ(transport->usage().connections, 1u);
+    ASSERT_EQ(send(*paired, "PUT", "/sds/v1/clipboard", "ok", {{"Content-Type", "text/plain;charset=utf-8"}, {"X-SDS-Client-Seq", "1"}}).status, 204);
+    EXPECT_EQ(send(*paired, "PUT", "/sds/v1/clipboard", std::string(transport_limits.client_bytes, 'x'), {{"Content-Type", "text/plain;charset=utf-8"}, {"X-SDS-Client-Seq", "2"}}).status, 0);
+    ASSERT_EQ(send(*paired, "GET", "/serverinfo").status, 200);
+  }
+  EXPECT_TRUE(wait_usage([](auto usage) {
+    return usage.connections == 0 && usage.pre_auth_connections == 0 && usage.requests == 0 && usage.bytes == 0;
+  }));
 }
