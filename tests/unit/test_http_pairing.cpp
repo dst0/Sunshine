@@ -117,7 +117,9 @@ struct PairingTest: BaseTest, testing::WithParamInterface<std::tuple<pairing_inp
   void SetUp() override {
     BaseTest::SetUp();
     original_fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];
+    original_require_cnsa2 = config::nvhttp.require_cnsa2;
     config::sunshine.flags[config::flag::FRESH_STATE] = true;
+    config::nvhttp.require_cnsa2 = false;
     nvhttp::test_support::reset_client_state();
   }
 
@@ -127,11 +129,13 @@ struct PairingTest: BaseTest, testing::WithParamInterface<std::tuple<pairing_inp
   void TearDown() override {
     nvhttp::test_support::reset_client_state();
     config::sunshine.flags[config::flag::FRESH_STATE] = original_fresh_state;
+    config::nvhttp.require_cnsa2 = original_require_cnsa2;
     BaseTest::TearDown();
   }
 
 private:
   bool original_fresh_state;  ///< Fresh-state flag restored after each pairing test.
+  bool original_require_cnsa2;  ///< CNSA 2.0 requirement flag restored after each pairing test.
 };
 
 TEST_P(PairingTest, Run) {
@@ -287,6 +291,12 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 TEST(PairingTest, OutOfOrderCalls) {
+  const bool original_require_cnsa2 = config::nvhttp.require_cnsa2;
+  config::nvhttp.require_cnsa2 = false;
+  const auto restore_cnsa2 = util::fail_guard([&]() {
+    config::nvhttp.require_cnsa2 = original_require_cnsa2;
+  });
+
   boost::property_tree::ptree tree;
 
   setup(PRIVATE_KEY, PUBLIC_CERT);
@@ -437,7 +447,9 @@ namespace {
       expire_pair_sessions(std::chrono::steady_clock::time_point::max());
       original_pin_stdin_ = config::sunshine.flags[config::flag::PIN_STDIN];
       original_ping_timeout_ = config::stream.ping_timeout;
+      original_require_cnsa2_ = config::nvhttp.require_cnsa2;
       config::sunshine.flags[config::flag::PIN_STDIN] = false;
+      config::nvhttp.require_cnsa2 = false;
 
       server_ = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTP>>();
       server_->config.port = 0;
@@ -475,6 +487,7 @@ namespace {
       server_.reset();
       config::sunshine.flags[config::flag::PIN_STDIN] = original_pin_stdin_;
       config::stream.ping_timeout = original_ping_timeout_;
+      config::nvhttp.require_cnsa2 = original_require_cnsa2_;
       BaseTest::TearDown();
     }
 
@@ -526,6 +539,7 @@ namespace {
     std::atomic<unsigned short> port_ {0};  ///< Ephemeral port assigned to the local server.
     bool original_pin_stdin_;  ///< Console-PIN flag restored after each test.
     std::chrono::milliseconds original_ping_timeout_;  ///< Configured client timeout restored after each test.
+    bool original_require_cnsa2_;  ///< CNSA 2.0 requirement flag restored after each test.
   };
 }  // namespace
 
@@ -1110,7 +1124,9 @@ namespace {
       BaseTest::SetUp();
       expire_pair_sessions(std::chrono::steady_clock::time_point::max());
       saved_pin_stdin_ = config::sunshine.flags[config::flag::PIN_STDIN];
+      saved_require_cnsa2_ = config::nvhttp.require_cnsa2;
       config::sunshine.flags[config::flag::PIN_STDIN] = false;
+      config::nvhttp.require_cnsa2 = false;
       server_ = nvhttp::test_support::make_http_server();
       server_->config.address = "127.0.0.1";
       server_->config.port = 0;
@@ -1138,6 +1154,7 @@ namespace {
       }
       server_.reset();
       config::sunshine.flags[config::flag::PIN_STDIN] = saved_pin_stdin_;
+      config::nvhttp.require_cnsa2 = saved_require_cnsa2_;
       BaseTest::TearDown();
     }
 
@@ -1174,6 +1191,7 @@ namespace {
     std::jthread server_thread_;  ///< Server thread.
     std::atomic<unsigned short> port_ {0};  ///< Assigned port.
     bool saved_pin_stdin_ = false;  ///< Restored console-PIN flag.
+    bool saved_require_cnsa2_ = true;  ///< Restored CNSA 2.0 requirement flag.
   };
 
   /**
@@ -1670,7 +1688,7 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
   const unsigned short https_port = https_port_future.get();
   const unsigned short http_port = http_port_future.get();
 
-  // 1. Plain HTTP /pair fails closed when require_cnsa2=true, while /serverinfo omits sds* tags
+  // 1. Plain HTTP /pair and /serverinfo both fail closed with 403 when require_cnsa2=true
   {
     SimpleWeb::Client<SimpleWeb::HTTP> plain_cli {std::format("127.0.0.1:{}", http_port)};
     auto legacy_res = plain_cli.request("GET", "/pair?phrase=getservercert&uniqueid=legacy01");
@@ -1679,17 +1697,31 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
     EXPECT_EQ(legacy_tree.get<int>("root.paired"), 0);
 
     auto sinfo_res = plain_cli.request("GET", "/serverinfo");
+    ASSERT_NE(sinfo_res, nullptr);
+    EXPECT_EQ(sinfo_res->status_code, "403 Forbidden");
     const std::string sinfo_body = sinfo_res->content.string();
     const auto sinfo_tree = parse_xml_body(sinfo_body);
-    EXPECT_EQ(sinfo_tree.get<int>("root.PairingVersion"), 2);
+    EXPECT_EQ(sinfo_tree.get<int>("root.<xmlattr>.status_code"), 403);
+    EXPECT_EQ(sinfo_body.find("PairingVersion"), std::string::npos);
     EXPECT_EQ(sinfo_body.find("sdsPairingVersion"), std::string::npos);
     EXPECT_EQ(sinfo_body.find("sdsGcmAad"), std::string::npos);
   }
 
-  // 2. Unpaired client on TLS 1.3 cannot access /serverinfo or /pair
+  // 2. Unpaired P-384 client gets PairStatus=0 discovery on TLS 1.3 /serverinfo (no paired tags) and 401 on /pair; RSA client gets 403 on /serverinfo
   {
     const auto unauth_info = send_https_request(https_port, cli_creds, "/serverinfo");
-    EXPECT_EQ(unauth_info.status_code, 401);
+    EXPECT_EQ(unauth_info.status_code, 200);
+    const auto unauth_tree = parse_xml_body(unauth_info.body);
+    EXPECT_EQ(unauth_tree.get<int>("root.PairStatus"), 0);
+    EXPECT_EQ(unauth_tree.get<std::string>("root.mac"), "00:00:00:00:00:00");
+    EXPECT_EQ(unauth_tree.get<int>("root.sdsPairingVersion"), 2);
+    EXPECT_EQ(unauth_tree.get<int>("root.sdsCnsa2Required"), 1);
+    EXPECT_EQ(unauth_info.body.find("sdsGcmAad"), std::string::npos);
+    EXPECT_EQ(unauth_info.body.find("sdsChannelKdf"), std::string::npos);
+    EXPECT_EQ(unauth_info.body.find("sdsCnsa2Suite"), std::string::npos);
+
+    const auto rsa_info = send_https_request(https_port, rsa_creds, "/serverinfo");
+    EXPECT_EQ(rsa_info.status_code, 403);
 
     const auto unauth_pair = send_https_request(https_port, cli_creds, "/pair?uniqueid=x&phrase=getservercert");
     EXPECT_EQ(unauth_pair.status_code, 401);
@@ -1862,12 +1894,13 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
     ASSERT_EQ(pin_future.wait_for(std::chrono::seconds {5}), std::future_status::ready);
     EXPECT_TRUE(pin_future.get());
 
-    // Subsequent authenticated HTTPS /serverinfo succeeds and emits sdsPairingVersion=2 & sdsGcmAad=1
+    // Subsequent authenticated HTTPS /serverinfo succeeds and emits sdsPairingVersion=2, sdsGcmAad=1 & sdsChannelKdf=1
     const auto authed_info = send_https_request(https_port, cli_creds, "/serverinfo?uniqueid=p384client01");
     ASSERT_EQ(authed_info.status_code, 200);
     const auto authed_tree = parse_xml_body(authed_info.body);
     EXPECT_EQ(authed_tree.get<int>("root.sdsPairingVersion"), 2);
     EXPECT_EQ(authed_tree.get<int>("root.sdsGcmAad"), 1);
+    EXPECT_EQ(authed_tree.get<int>("root.sdsChannelKdf"), 1);
 
     // Paired client still gets 403 on legacy /pair when require_cnsa2=true
     const auto paired_legacy = send_https_request(https_port, cli_creds, "/pair?uniqueid=p384client01&phrase=getservercert");
@@ -1891,4 +1924,58 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
     ASSERT_NE(ls, nullptr);
     EXPECT_TRUE(ls->rtsp_gcm_aad);
   }
+}
+
+TEST(PairingV2TlsTest, LaunchSessionUsesDerivedRtspKeyWhenChannelKdfEnabled) {
+  const auto cli_creds = crypto::gen_cnsa2_tls_creds("PairV2 ChannelKdf Client");
+  const nvhttp::verified_client_t vc {cli_creds.x509, "VerifiedMacClient"};
+
+  const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+  const auto restore = util::fail_guard([&]() {
+    config::nvhttp.require_cnsa2 = prev_cnsa2;
+  });
+  config::nvhttp.require_cnsa2 = true;
+
+  SimpleWeb::CaseInsensitiveMultimap args {
+    {"rikey", std::string(64, '2')},
+    {"rikeyid", "77"},
+    {"corever", "1"},
+    {"mode", "1920x1080x60"},
+    {"sdsGcmAad", "1"},
+    {"sdsChannelKdf", "1"},
+  };
+  auto ls = nvhttp::test_support::make_launch_session_for_test(false, args, vc);
+  ASSERT_NE(ls, nullptr);
+  ASSERT_TRUE(ls->channel_keys.has_value());
+
+  const std::string_view iv_salt {reinterpret_cast<const char *>(ls->iv.data()), sizeof(std::uint32_t)};
+  const auto expected_keys = crypto::derive_session_stream_keys(ls->gcm_key, iv_salt);
+  ASSERT_TRUE(expected_keys.has_value());
+  EXPECT_EQ(ls->channel_keys->rtsp_key.size(), 32u);
+  EXPECT_NE(
+    std::string_view(reinterpret_cast<const char *>(expected_keys->rtsp_key.data()), expected_keys->rtsp_key.size()),
+    std::string_view(reinterpret_cast<const char *>(ls->gcm_key.data()), ls->gcm_key.size())
+  );
+
+  auto make_frame = [&](const crypto::aes_t &key, std::uint32_t seq, std::string_view pt) {
+    crypto::cipher::gcm_t gcm {key, false};
+    crypto::aes_t iv(12, 0);
+    std::copy_n(reinterpret_cast<const std::uint8_t *>(&seq), sizeof(seq), iv.begin());
+    iv[10] = 'C';
+    iv[11] = 'R';
+    const std::uint32_t wire_tl = rtsp_stream::encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + static_cast<std::uint32_t>(pt.size());
+    const auto aad = crypto::build_gcm_aad('C', 'R', 0, seq, wire_tl);
+    const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+    std::vector<std::uint8_t> ct(pt.size());
+    std::array<std::uint8_t, 16> tag {};
+    EXPECT_EQ(gcm.encrypt(pt, tag.data(), ct.data(), &iv, aad_view), static_cast<int>(pt.size()));
+    return std::tuple {util::endian::big(wire_tl), util::endian::big(seq), tag, std::string(reinterpret_cast<const char *>(ct.data()), ct.size())};
+  };
+
+  std::vector<std::uint8_t> out;
+  auto [raw_tl, raw_seq, raw_tag, raw_ct] = make_frame(ls->gcm_key, 1, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+  EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(*ls, raw_tl, raw_seq, raw_tag, raw_ct, out));
+
+  auto [kdf_tl, kdf_seq, kdf_tag, kdf_ct] = make_frame(expected_keys->rtsp_key, 2, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+  EXPECT_TRUE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(*ls, kdf_tl, kdf_seq, kdf_tag, kdf_ct, out));
 }

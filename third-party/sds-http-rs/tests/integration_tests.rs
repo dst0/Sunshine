@@ -2020,7 +2020,7 @@ fn link_local_peers_keep_their_scope() {
 }
 
 #[test]
-fn unverified_tls_client_only_reaches_get_pair_v2_and_is_rejected_everywhere_else() {
+fn unverified_tls_client_only_reaches_get_pair_v2_and_serverinfo_and_is_rejected_everywhere_else() {
     let srv_creds = generate_cert("pairv2_srv", "localhost");
     let cli_creds = generate_cert("pairv2_cli", "client");
     let srv = RunningTestServer::start(
@@ -2058,16 +2058,19 @@ fn unverified_tls_client_only_reaches_get_pair_v2_and_is_rejected_everywhere_els
     })
     .unwrap();
 
-    // 1. Unverified client CAN reach GET /pair-v2
-    let r = client
-        .request("GET", "/pair-v2?phrase=init", &[], &[], 5, 5, 64 * 1024)
-        .unwrap();
-    assert_eq!(r.status_code, "200 OK");
+    // 1. Unverified client CAN reach GET /pair-v2 and GET /serverinfo
+    for path in ["/pair-v2?phrase=init", "/serverinfo"] {
+        let r = client
+            .request("GET", path, &[], &[], 5, 5, 64 * 1024)
+            .unwrap();
+        assert_eq!(r.status_code, "200 OK", "path={path}");
+    }
     assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 0);
 
-    // 2. Unverified client is rejected on /serverinfo, legacy /pair, and POST /pair-v2
+    // 2. Unverified client is rejected on POST /serverinfo, GET /applist, legacy /pair, and POST /pair-v2
     for (method, path) in [
-        ("GET", "/serverinfo"),
+        ("POST", "/serverinfo"),
+        ("GET", "/applist"),
         ("GET", "/pair?phrase=getservercert"),
         ("POST", "/pair-v2"),
     ] {
@@ -2076,9 +2079,9 @@ fn unverified_tls_client_only_reaches_get_pair_v2_and_is_rejected_everywhere_els
             .unwrap();
         assert_eq!(resp.status_code, "401 Unauthorized");
     }
-    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 3);
+    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 4);
 
-    // 3. Keep-alive downgrade check: GET /pair-v2 followed by GET /serverinfo on same socket fails
+    // 3. Keep-alive downgrade check: GET /serverinfo followed by GET /applist on same socket fails
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let srv_certs = sds_http_rs::tls::load_certs(&srv_creds.cert_path).unwrap();
@@ -2088,36 +2091,47 @@ fn unverified_tls_client_only_reaches_get_pair_v2_and_is_rejected_everywhere_els
         for c in srv_certs {
             roots.add(c).unwrap();
         }
-        let cfg = rustls::ClientConfig::builder_with_provider(sds_http_rs::tls::pq_crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(cli_certs, cli_key)
-            .unwrap();
+        let cfg =
+            rustls::ClientConfig::builder_with_provider(sds_http_rs::tls::pq_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(cli_certs, cli_key)
+                .unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
         let tcp = TcpStream::connect(("127.0.0.1", srv.port)).await.unwrap();
         let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut tls = connector.connect(sni, tcp).await.unwrap();
 
-        tls.write_all(b"GET /pair-v2?phrase=init HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
-            .await
-            .unwrap();
+        tls.write_all(
+            b"GET /serverinfo HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
         tls.flush().await.unwrap();
         let mut buf = [0u8; 512];
         let n = tls.read(&mut buf).await.unwrap();
         let first = String::from_utf8_lossy(&buf[..n]);
-        assert!(first.starts_with("HTTP/1.1 200 OK"), "unexpected first reply: {first}");
+        assert!(
+            first.starts_with("HTTP/1.1 200 OK"),
+            "unexpected first reply: {first}"
+        );
 
-        tls.write_all(b"GET /serverinfo HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
-            .await
-            .unwrap();
+        tls.write_all(
+            b"GET /applist HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
         tls.flush().await.unwrap();
         let mut rest = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut rest)).await;
         let second = String::from_utf8_lossy(&rest);
-        assert!(second.starts_with("HTTP/1.1 401 Unauthorized"), "unexpected second reply: {second}");
+        assert!(
+            second.starts_with("HTTP/1.1 401 Unauthorized"),
+            "unexpected second reply: {second}"
+        );
     });
-    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 4);
+    assert_eq!(srv.state.verify_failed_called.load(Ordering::SeqCst), 5);
 
     // 4. Once verified, /serverinfo succeeds
     srv.state.allow_client_verify.store(true, Ordering::SeqCst);

@@ -3,6 +3,9 @@
  * @brief Test src/stream.*
  */
 
+// local includes
+#include <src/compat/moonlight.h>
+
 // test includes
 #include "../tests_common.h"
 
@@ -17,6 +20,9 @@
 #include <vector>
 
 // lib includes
+extern "C" {
+#include <moonlight-common-c/src/Limelight.h>
+}
 #include <rs.h>
 
 // local includes
@@ -37,6 +43,20 @@ namespace stream {
     std::uint16_t &out_type,
     std::vector<std::uint8_t> &out_plain
   );
+  bool test_jumbo_control_seal_and_unseal_aad(
+    const crypto::aes_t &key,
+    bool use_v2_iv,
+    bool use_gcm_aad,
+    std::uint32_t seq,
+    std::uint16_t type,
+    std::string_view payload,
+    crypto::replay_window_t &rx_window,
+    bool corrupt_aad_before_decrypt,
+    std::uint16_t &out_type,
+    std::vector<std::uint8_t> &out_plain
+  );
+  bool test_encode_control_accepts_plaintext_without_proto13(bool require_cnsa2, std::uint32_t encryption_flags, int control_protocol_type);
+  bool test_control_server_accepts_plaintext_when_required(bool require_cnsa2, std::uint32_t encryption_flags, int control_protocol_type, std::uint16_t packet_type);
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
 
@@ -172,4 +192,44 @@ TEST(ControlSecurityTests, EnforcesAadAnd512WindowAntiReplay) {
   EXPECT_TRUE(stream::test_control_seal_and_unseal_aad(key, true, true, 40, 0x0206, "ooo", rx_window, false, out_type, out_plain));
   EXPECT_FALSE(stream::test_control_seal_and_unseal_aad(key, true, true, 40, 0x0206, "ooo", rx_window, false, out_type, out_plain));
   EXPECT_FALSE(stream::test_control_seal_and_unseal_aad(key, true, true, 38, 0x0206, "old", rx_window, false, out_type, out_plain));
+}
+
+TEST(ControlSecurityTests, JumboControlEnforcesAadAnd512WindowAntiReplay) {
+  crypto::aes_t key(32, 0x5A);
+  crypto::replay_window_t rx_window {false};
+  std::uint16_t out_type = 0;
+  std::vector<std::uint8_t> out_plain;
+  const std::string large_payload(70000, 'J');
+
+  // 1. AAD tamper fails before advancing replay window
+  EXPECT_FALSE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 1, 0x0207, large_payload, rx_window, true, out_type, out_plain));
+  EXPECT_FALSE(rx_window.is_replayed(1));
+
+  // 2. Valid 70 KiB jumbo encrypted control frame unseals cleanly and blocks replay
+  EXPECT_TRUE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 1, 0x0207, large_payload, rx_window, false, out_type, out_plain));
+  EXPECT_EQ(out_type, 0x0207);
+  EXPECT_EQ(out_plain.size(), large_payload.size());
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(out_plain.data()), out_plain.size()), large_payload);
+  EXPECT_FALSE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 1, 0x0207, large_payload, rx_window, false, out_type, out_plain));
+
+  // 3. Out-of-order window checks work identically for jumbo frames
+  EXPECT_TRUE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 550, 0x0207, large_payload, rx_window, false, out_type, out_plain));
+  EXPECT_TRUE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 40, 0x0207, "jumbo-ooo", rx_window, false, out_type, out_plain));
+  EXPECT_FALSE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 40, 0x0207, "jumbo-ooo", rx_window, false, out_type, out_plain));
+  EXPECT_FALSE(stream::test_jumbo_control_seal_and_unseal_aad(key, true, true, 38, 0x0207, "jumbo-old", rx_window, false, out_type, out_plain));
+}
+
+TEST(ControlSecurityTests, FailClosedPlaintextControlEnforcedWhenRequired) {
+  // require_cnsa2=true always rejects plaintext control even if SS_ENC_CONTROL_V2 is omitted
+  EXPECT_FALSE(stream::test_encode_control_accepts_plaintext_without_proto13(true, 0, 1));
+  EXPECT_FALSE(stream::test_control_server_accepts_plaintext_when_required(true, 0, 1, 0x0206));
+  EXPECT_FALSE(stream::test_control_server_accepts_plaintext_when_required(true, SS_ENC_CONTROL_V2, 13, 0x0206));
+
+  // require_cnsa2=false + SS_ENC_CONTROL_V2 still refuses plaintext control
+  EXPECT_FALSE(stream::test_encode_control_accepts_plaintext_without_proto13(false, SS_ENC_CONTROL_V2, 1));
+  EXPECT_FALSE(stream::test_control_server_accepts_plaintext_when_required(false, SS_ENC_CONTROL_V2, 13, 0x0206));
+
+  // Explicit legacy non-encrypted mode (require_cnsa2=false AND SS_ENC_CONTROL_V2=0 AND proto!=13) allows plaintext
+  EXPECT_TRUE(stream::test_encode_control_accepts_plaintext_without_proto13(false, 0, 1));
+  EXPECT_TRUE(stream::test_control_server_accepts_plaintext_when_required(false, 0, 1, 0x0206));
 }

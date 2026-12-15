@@ -158,8 +158,8 @@ namespace {
       nvhttp::test_support::reset_client_state();
       rtsp_stream::test_support::pop_launch_session();
 
-      server_creds_ = write_creds("server", crypto::gen_creds("Sunshine Lossless Test Server", 2048));
-      client_creds_ = write_creds("client", crypto::gen_creds("Sunshine Lossless Test Client", 2048));
+      server_creds_ = write_creds("server", crypto::gen_cnsa2_tls_creds("Sunshine Lossless Test Server"));
+      client_creds_ = write_creds("client", crypto::gen_cnsa2_tls_creds("Sunshine Lossless Test Client"));
       ASSERT_FALSE(nvhttp::test_support::add_client("test-client", client_creds_.cert_pem, true).empty());
 
       https_server_ = nvhttp::test_support::make_verifying_https_server(
@@ -292,7 +292,7 @@ namespace {
      */
     static std::string launch_path(std::string_view extra = {}) {
       return std::format(
-        "/launch?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=0&corever=1&mode=1920x1080x60{}",
+        "/launch?rikey=00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=0&corever=1&mode=1920x1080x60&sdsGcmAad=1{}",
         extra
       );
     }
@@ -305,7 +305,7 @@ namespace {
      */
     static std::string resume_path(std::string_view extra = {}) {
       return std::format(
-        "/resume?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&corever=1&mode=1920x1080x60{}",
+        "/resume?rikey=00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF&rikeyid=1&corever=1&mode=1920x1080x60&sdsGcmAad=1{}",
         extra
       );
     }
@@ -530,7 +530,7 @@ TEST_F(SdsLosslessNvhttpTest, ParallelLaunchResumeAndCancelLeaveConsistentState)
   GTEST_SKIP() << "Flatpak prep commands require host flatpak-spawn D-Bus";
 #endif
   // Each request uses its own connection, so the HTTP server runs the handlers on parallel threads.
-  const std::string launch_slow = "/launch?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=43&corever=1&mode=1920x1080x60&sdsLosslessMode=1";
+  const std::string launch_slow = "/launch?rikey=00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=43&corever=1&mode=1920x1080x60&sdsGcmAad=1&sdsLosslessMode=1";
   constexpr int launches = 4;
   std::vector<std::future<xml_reply_t>> replies;
   replies.reserve(launches);
@@ -620,7 +620,7 @@ TEST_F(SdsLosslessNvhttpTest, LaunchAndResumeReportStreamDimensionsAndSessionRes
   insert_dummy_active_session();
   {
     const auto r = get_xml(
-      "/launch?rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=0&corever=1&mode=1921x1081x60"
+      "/launch?rikey=00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF&rikeyid=1&localAudioPlayMode=0&appid=0&corever=1&mode=1921x1081x60&sdsGcmAad=1"
     );
     ASSERT_EQ(r.status_code, 200) << r.status_message;
     EXPECT_EQ(r.tree.get<int>("root.sdsStreamWidth", 0), 1920);

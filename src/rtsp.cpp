@@ -1512,6 +1512,17 @@ namespace rtsp_stream {
 
     // Check that any required encryption is enabled
     auto encryption_mode = net::encryption_mode_for_address(sock.remote_endpoint().address());
+    if ((config::nvhttp.require_cnsa2 || encryption_mode == config::ENCRYPTION_MODE_MANDATORY || (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) != 0) && config.controlProtocolType != 13) {
+      BOOST_LOG(error) << "Rejecting non-encrypted controlProtocolType=" << config.controlProtocolType
+                       << " when encrypted control or CNSA 2.0 is required"sv;
+
+      if (session.packed_ycocgr_mode == 1 && session_count() == 0) {
+        video::clear_session_packed_ycocgr_mode();
+      }
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+
     if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY && (config.encryptionFlagsEnabled & (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) != (SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
 

@@ -86,16 +86,53 @@ namespace http {
     // Check existing server certificate for legacy RSA / weak EC migration status.
     if (fs::exists(config::nvhttp.cert)) {
       const auto cert_pem = file_handler::read_file(config::nvhttp.cert.c_str());
-      if (auto x509 = crypto::x509(cert_pem)) {
-        if (auto *pk = X509_get0_pubkey(x509.get())) {
-          if (!crypto::is_cnsa2_compliant_cert(x509)) {
+      auto x509 = crypto::x509(cert_pem);
+      const bool cert_compliant = x509 && crypto::is_cnsa2_compliant_cert(x509);
+      if (!cert_compliant) {
+        if (x509) {
+          if (auto *pk = X509_get0_pubkey(x509.get())) {
             BOOST_LOG(warning) << "Legacy non-CNSA-2.0 TLS certificate detected (" << EVP_PKEY_get_bits(pk)
-                               << "-bit); delete cert/pkey and re-pair clients to migrate to ECDSA P-384."sv;
-            if (config::nvhttp.require_cnsa2) {
-              BOOST_LOG(fatal) << "Refusing weak legacy TLS certificate while require_cnsa2 is enabled."sv;
-              return -1;
-            }
+                               << "-bit); ECDSA P-384 migration is required."sv;
           }
+        } else {
+          BOOST_LOG(warning) << "Invalid/unreadable server TLS certificate detected."sv;
+        }
+        if (config::nvhttp.require_cnsa2) {
+          auto backup_legacy_file = [](const fs::path &src_path) -> bool {
+            std::error_code ec {};
+            if (!fs::exists(src_path, ec)) {
+              return true;
+            }
+            fs::path dst_path = src_path.string() + ".legacy.bak";
+            for (int attempt = 1; fs::exists(dst_path, ec) && attempt <= 16; ++attempt) {
+              dst_path = src_path.string() + std::format(".legacy.bak.{}", attempt);
+            }
+            if (fs::exists(dst_path, ec)) {
+              fs::remove(dst_path, ec);
+            }
+            fs::rename(src_path, dst_path, ec);
+            if (ec) {
+              BOOST_LOG(fatal) << "Failed to back up legacy TLS file ["sv << src_path << "] -> ["sv << dst_path << "]: "sv << ec.message();
+              return false;
+            }
+            BOOST_LOG(info) << "Backed up legacy TLS file ["sv << src_path << "] to ["sv << dst_path << ']';
+            return true;
+          };
+
+          if (!backup_legacy_file(config::nvhttp.cert) || !backup_legacy_file(config::nvhttp.pkey)) {
+            return -1;
+          }
+          if (create_creds(config::nvhttp.pkey, config::nvhttp.cert) != 0) {
+            BOOST_LOG(fatal) << "Failed to regenerate CNSA 2.0 TLS certificate during migration."sv;
+            return -1;
+          }
+          const auto rotated_pem = file_handler::read_file(config::nvhttp.cert.c_str());
+          auto rotated_x509 = crypto::x509(rotated_pem);
+          if (!rotated_x509 || !crypto::is_cnsa2_compliant_cert(rotated_x509)) {
+            BOOST_LOG(fatal) << "Regenerated TLS certificate failed CNSA 2.0 compliance check."sv;
+            return -1;
+          }
+          BOOST_LOG(warning) << "Rotated legacy TLS credentials to CNSA 2.0 ECDSA P-384; clients will re-pair cleanly."sv;
         }
       }
     }

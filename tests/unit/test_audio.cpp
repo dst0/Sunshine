@@ -3,8 +3,16 @@
  * @brief Test src/audio.*.
  */
 
+// local includes
+#include <src/compat/moonlight.h>
+
 // test includes
 #include "../tests_common.h"
+
+// lib includes
+extern "C" {
+#include <moonlight-common-c/src/Limelight.h>
+}
 
 // local includes
 #include <src/audio.h>
@@ -34,8 +42,10 @@ TEST(AudioLayoutTest, CustomMappingRemainsContiguousAndUsesAllEightChannels) {
 
 TEST(AudioPacketSessionTest, EncoderPreservesTheReceivingSession) {
   stream::config_t stream_config {};
+  stream_config.controlProtocolType = 13;
+  stream_config.encryptionFlagsEnabled = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO_GCM | SS_ENC_GCM_AAD;
   rtsp_stream::launch_session_t launch_session {};
-  launch_session.gcm_key.resize(16);
+  launch_session.gcm_key.resize(32);
   launch_session.iv.resize(16);
   auto session = stream::session::alloc(stream_config, launch_session);
   ASSERT_NE(session.get(), nullptr);

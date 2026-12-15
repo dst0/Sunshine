@@ -24,6 +24,7 @@
 
 // local includes
 #include <src/config.h>
+#include <src/file_handler.h>
 #include <src/httpcommon.h>
 
 /**
@@ -581,4 +582,57 @@ TEST_F(BaseTest, HostStateLockIsOneProcessWideMutex) {
   held.unlock();
   ASSERT_EQ(contender.wait_for(std::chrono::seconds {5}), std::future_status::ready);
   EXPECT_TRUE(contender.get());
+}
+
+TEST_F(BaseTest, InitAutoRotatesLegacyRsaCertToCnsa2WhenRequired) {
+  namespace fs = std::filesystem;
+  const fs::path temp_dir = fs::path {SUNSHINE_TEST_BIN_DIR} / "httpcommon_rotate_cnsa2_test";
+  std::error_code ec;
+  fs::remove_all(temp_dir, ec);
+  ASSERT_TRUE(fs::create_directories(temp_dir, ec));
+
+  const std::string saved_creds_file = config::sunshine.credentials_file;
+  const std::string saved_username = config::sunshine.username;
+  const std::string saved_password = config::sunshine.password;
+  const std::string saved_salt = config::sunshine.salt;
+  const bool saved_fresh = config::sunshine.flags[config::flag::FRESH_STATE];
+  const bool saved_cnsa2 = config::nvhttp.require_cnsa2;
+  const std::string saved_cert = config::nvhttp.cert;
+  const std::string saved_pkey = config::nvhttp.pkey;
+
+  const auto cleanup = util::fail_guard([&]() {
+    config::sunshine.credentials_file = saved_creds_file;
+    config::sunshine.username = saved_username;
+    config::sunshine.password = saved_password;
+    config::sunshine.salt = saved_salt;
+    config::sunshine.flags[config::flag::FRESH_STATE] = saved_fresh;
+    config::nvhttp.require_cnsa2 = saved_cnsa2;
+    config::nvhttp.cert = saved_cert;
+    config::nvhttp.pkey = saved_pkey;
+    fs::remove_all(temp_dir, ec);
+  });
+
+  const fs::path creds_file = temp_dir / "creds.json";
+  const fs::path cert_file = temp_dir / "server.crt";
+  const fs::path key_file = temp_dir / "server.key";
+  ASSERT_EQ(http::save_user_creds(creds_file.string(), "admin", "test-passphrase-123"), 0);
+
+  const auto rsa_creds = crypto::gen_creds("Legacy RSA Test Server", 2048);
+  ASSERT_EQ(file_handler::write_file(cert_file.string().c_str(), rsa_creds.x509), 0);
+  ASSERT_EQ(file_handler::write_file(key_file.string().c_str(), rsa_creds.pkey), 0);
+
+  config::sunshine.credentials_file = creds_file.string();
+  config::sunshine.flags[config::flag::FRESH_STATE] = false;
+  config::nvhttp.require_cnsa2 = true;
+  config::nvhttp.cert = cert_file.string();
+  config::nvhttp.pkey = key_file.string();
+
+  EXPECT_EQ(http::init(), 0);
+  EXPECT_TRUE(fs::exists(cert_file.string() + ".legacy.bak"));
+  EXPECT_TRUE(fs::exists(key_file.string() + ".legacy.bak"));
+
+  const auto rotated_pem = file_handler::read_file(cert_file.string().c_str());
+  const auto rotated_x509 = crypto::x509(rotated_pem);
+  ASSERT_NE(rotated_x509, nullptr);
+  EXPECT_TRUE(crypto::is_cnsa2_compliant_cert(rotated_x509));
 }

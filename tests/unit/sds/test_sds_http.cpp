@@ -418,10 +418,10 @@ namespace {
       config::sunshine.flags[config::flag::FRESH_STATE] = false;
       nvhttp::test_support::reset_client_state();
 
-      server_creds = write_creds("server", crypto::gen_creds("Sunshine SDS Test Server", 2048));
-      client_a = write_creds("a", crypto::gen_creds("SDS Client A", 2048));
-      client_b = write_creds("b", crypto::gen_creds("SDS Client B", 2048));
-      stranger = write_creds("stranger", crypto::gen_creds("SDS Stranger", 2048));
+      server_creds = write_creds("server", crypto::gen_cnsa2_tls_creds("Sunshine SDS Test Server"));
+      client_a = write_creds("a", crypto::gen_cnsa2_tls_creds("SDS Client A"));
+      client_b = write_creds("b", crypto::gen_cnsa2_tls_creds("SDS Client B"));
+      stranger = write_creds("stranger", crypto::gen_cnsa2_tls_creds("SDS Stranger"));
       uuid_a = nvhttp::test_support::add_client("A", client_a.cert_pem, true);
       uuid_b = nvhttp::test_support::add_client("B", client_b.cert_pem, true);
       ASSERT_FALSE(uuid_a.empty());
@@ -1466,7 +1466,7 @@ TEST_F(SdsHttpTest, ServerInfoIsAnsweredWhileAnUploadChunkIsBeingWritten) {
 
   http_client_t plain(std::format("127.0.0.1:{}", http_port));
   const auto plain_info = plain.request("GET", "/serverinfo?uniqueid=test");
-  ASSERT_EQ(plain_info->status_code, "200 OK");
+  ASSERT_EQ(plain_info->status_code, "403 Forbidden");
   const std::string plain_body = plain_info->content.string();
   EXPECT_EQ(plain_body.find("<sdsHostOs>"), std::string::npos) << plain_body;
   EXPECT_EQ(plain_body.find("<sdsFeatures>"), std::string::npos) << plain_body;
