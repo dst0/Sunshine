@@ -95,14 +95,26 @@ TEST(CryptoTest, CertificateSignaturePreservesBinaryBytes) {
 TEST(CryptoTest, CertificateChainRequiresExactPairedIdentity) {
   const auto issuer_credentials = test_utils::certificates::generate_ca_credentials();
   const auto derived_credentials = test_utils::certificates::generate_derived_leaf(issuer_credentials);
+  const auto unpaired_rsa_credentials = crypto::gen_creds("Sunshine Unpaired RSA", 2048);
+  const auto paired_p384_credentials = crypto::gen_cnsa2_tls_creds("Sunshine Paired P384");
+  const auto unpaired_p384_credentials = crypto::gen_cnsa2_tls_creds("Sunshine Unpaired P384");
+
   auto paired_certificate = crypto::x509(issuer_credentials.x509);
   auto derived_certificate = crypto::x509(derived_credentials.x509);
+  auto unpaired_rsa_certificate = crypto::x509(unpaired_rsa_credentials.x509);
+  auto paired_p384_certificate = crypto::x509(paired_p384_credentials.x509);
+  auto unpaired_p384_certificate = crypto::x509(unpaired_p384_credentials.x509);
 
   crypto::cert_chain_t certificate_chain;
   certificate_chain.add(crypto::x509(issuer_credentials.x509));
+  certificate_chain.add(crypto::x509(paired_p384_credentials.x509));
 
   EXPECT_EQ(certificate_chain.verify(paired_certificate.get()), nullptr);
-  EXPECT_NE(certificate_chain.verify(derived_certificate.get()), nullptr);
+  EXPECT_EQ(certificate_chain.verify(paired_p384_certificate.get()), nullptr);
+  EXPECT_STREQ(certificate_chain.verify(nullptr), crypto::UNPAIRED_CERTIFICATE_ERROR);
+  EXPECT_STREQ(certificate_chain.verify(derived_certificate.get()), crypto::UNPAIRED_CERTIFICATE_ERROR);
+  EXPECT_STREQ(certificate_chain.verify(unpaired_rsa_certificate.get()), crypto::UNPAIRED_CERTIFICATE_ERROR);
+  EXPECT_STREQ(certificate_chain.verify(unpaired_p384_certificate.get()), crypto::UNPAIRED_CERTIFICATE_ERROR);
 }
 
 TEST(CryptoTest, Cnsa2TlsCredsAndSha384SignVerify) {

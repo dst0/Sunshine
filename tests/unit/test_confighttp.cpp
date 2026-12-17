@@ -13,6 +13,7 @@
 #include "../tls_test_utils.h"
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -368,6 +369,7 @@ protected:
     server->resource["^/pairing-test$"]["POST"] = confighttp::savePin;
     server->resource["^/portal-token-reset-test$"]["POST"] = confighttp::resetPortalToken;
     server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
+    server->resource["^/api/clients/list$"]["GET"] = confighttp::getClients;
     server->resource["^/api/clients/unpair$"]["POST"] = confighttp::unpair;
     server->resource["^/api/clients/unpair-all$"]["POST"] = confighttp::unpairAll;
     server->resource["^/api/clients/permissions$"]["POST"] = confighttp::updateClientPermissions;
@@ -3194,4 +3196,55 @@ TEST_F(ConfigHttpTest, CSRFTokenGenerationFailureReturns500WithSecurityHeaders) 
   EXPECT_EQ(json_body.at("status_code").get<int>(), 500);
   EXPECT_FALSE(json_body.at("status").get<bool>());
   EXPECT_EQ(json_body.at("error").get<std::string>(), "Internal Server Error");
+}
+
+// Test: /api/clients/list reports cnsa2_required and per-client cnsa2_compliant flags
+TEST_F(ConfigHttpTest, ClientsListReportsCnsa2RequiredAndClientCompliance) {
+  const auto saved_state_file = config::nvhttp.file_state;
+  const auto saved_fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];
+  const auto saved_require_cnsa2 = config::nvhttp.require_cnsa2;
+  const auto state_file = test_web_dir / "clients_list_cnsa2_state.json";
+  std::filesystem::remove(state_file);
+  config::nvhttp.file_state = state_file.string();
+  config::sunshine.flags[config::flag::FRESH_STATE] = false;
+  nvhttp::test_support::reset_client_state();
+  const auto restore = util::fail_guard([&]() {
+    nvhttp::test_support::reset_client_state();
+    std::filesystem::remove(state_file);
+    config::nvhttp.file_state = saved_state_file;
+    config::sunshine.flags[config::flag::FRESH_STATE] = saved_fresh_state;
+    config::nvhttp.require_cnsa2 = saved_require_cnsa2;
+  });
+
+  const auto rsa_creds = crypto::gen_creds("List RSA Client", 2048);
+  const auto p384_creds = crypto::gen_cnsa2_tls_creds("List P384 Client");
+  const auto rsa_uuid = nvhttp::test_support::add_client("legacy", rsa_creds.x509, true);
+  const auto p384_uuid = nvhttp::test_support::add_client("modern", p384_creds.x509, true);
+  ASSERT_FALSE(rsa_uuid.empty());
+  ASSERT_FALSE(p384_uuid.empty());
+
+  SimpleWeb::CaseInsensitiveMultimap auth_headers;
+  auth_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+
+  for (const bool required : {true, false}) {
+    config::nvhttp.require_cnsa2 = required;
+    const auto response = client->request("GET", "/api/clients/list", "", auth_headers);
+    ASSERT_EQ(response->status_code, "200 OK");
+    const auto body = nlohmann::json::parse(response->content.string());
+    EXPECT_TRUE(body.at("status").get<bool>());
+    EXPECT_EQ(body.at("cnsa2_required").get<bool>(), required);
+    const auto &named_certs = body.at("named_certs");
+    ASSERT_EQ(named_certs.size(), 2U);
+
+    const auto rsa_it = std::ranges::find_if(named_certs, [&](const auto &entry) {
+      return entry.at("uuid") == rsa_uuid;
+    });
+    const auto p384_it = std::ranges::find_if(named_certs, [&](const auto &entry) {
+      return entry.at("uuid") == p384_uuid;
+    });
+    ASSERT_NE(rsa_it, named_certs.end());
+    ASSERT_NE(p384_it, named_certs.end());
+    EXPECT_FALSE(rsa_it->at("cnsa2_compliant").get<bool>());
+    EXPECT_TRUE(p384_it->at("cnsa2_compliant").get<bool>());
+  }
 }

@@ -459,6 +459,7 @@
           <div class="d-flex align-items-center">
             <div class="flex-grow-1">
               {{ client.name !== "" ? client.name : $t('troubleshooting.unpair_single_unknown') }}
+              <span class="badge bg-warning text-dark ms-2" data-testid="client-cnsa2-incompatible" v-if="cnsa2Required && client.cnsa2_compliant === false">{{ $t('troubleshooting.cnsa2_incompatible_badge') }}</span>
             </div>
             <div class="form-check form-switch ms-2 mb-0">
               <input class="form-check-input" type="checkbox" role="switch"
@@ -595,6 +596,7 @@
       data() {
         return {
           clients: [],
+          cnsa2Required: false,
           clientPermissionsError: false,
           sdsPermissions: ['clipboard_read', 'clipboard_write', 'file_upload', 'file_download', 'mic'],
           closeAppPressed: false,
@@ -982,6 +984,7 @@
           fetch("./api/clients/list")
             .then((response) => response.json())
             .then((response) => {
+              this.cnsa2Required = response.cnsa2_required === true;
               if (response.status === true && response.named_certs && response.named_certs.length) {
                 this.clients = response.named_certs.sort((a, b) => {
                   return (a.name.toLowerCase() > b.name.toLowerCase() || a.name === "" ? 1 : -1)

@@ -1522,6 +1522,7 @@ namespace confighttp {
 
     nlohmann::json output_tree;
     output_tree["named_certs"] = named_certs;
+    output_tree["cnsa2_required"] = config::nvhttp.require_cnsa2;
     output_tree["status"] = true;
     send_response(response, output_tree);
   }

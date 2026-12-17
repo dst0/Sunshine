@@ -521,6 +521,11 @@ namespace crypto {
   std::string rand_alphabet(std::size_t bytes, const std::string_view &alphabet = std::string_view {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!%&()=-"});
 
   /**
+   * @brief Error returned when a presented client certificate does not match any paired identity.
+   */
+  inline constexpr const char UNPAIRED_CERTIFICATE_ERROR[] = "Client certificate identity is not paired";
+
+  /**
    * @brief Owns trusted certificates and a verification context initialized for each chain.
    */
   class cert_chain_t {
