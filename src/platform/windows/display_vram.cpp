@@ -835,6 +835,7 @@ namespace platf::dxgi {
           float inv_sdr_white_scale;
           std::array<float, 3> padding {};
         };
+
         static_assert(sizeof(packed_ycocgr_cbuffer_t) == 64);
 
         const packed_ycocgr_cbuffer_t packed_params {
@@ -1454,14 +1455,14 @@ namespace platf::dxgi {
         base.apply_colorspace(encoder_colorspace);
       }
       return base.init_output(
-        nvenc_d3d->get_input_texture(),
-        client_config.width,
-        client_config.height,
-        stream_hdr,
-        packed_ycocgr_mode,
-        packed_logical_width,
-        packed_logical_height
-      ) == 0;
+               nvenc_d3d->get_input_texture(),
+               client_config.width,
+               client_config.height,
+               stream_hdr,
+               packed_ycocgr_mode,
+               packed_logical_width,
+               packed_logical_height
+             ) == 0;
     }
 
     /**

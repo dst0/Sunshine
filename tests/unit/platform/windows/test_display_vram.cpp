@@ -110,7 +110,6 @@ TEST(WindowsCursorTest, ProcessesEveryMaskedColorPixelAndPreservesTheInput) {
 }
 
 using platf::dxgi::fp16_transfer_e;
-using platf::dxgi::fp16_transfer_e;
 using platf::dxgi::select_fp16_transfer;
 using platf::dxgi::select_fp16_transfer_for_stream;
 
