@@ -655,6 +655,7 @@ namespace platf::dxgi {
 
     std::atomic<uint32_t> next_image_id;  ///< Next image ID.
     std::uint64_t display_gen {allocate_display_gen()};  ///< Monotonic display capture session ID.
+    float sdr_white_level_scale {1.0f};  ///< Cached Windows SDR white level multiplier for active output.
   };
 
   /**

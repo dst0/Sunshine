@@ -581,6 +581,7 @@ namespace platf {
     std::uint32_t rotation {0};  ///< DXGI_MODE_ROTATION reported by the capture output.
     int width {0};  ///< Texture width in pixels.
     int height {0};  ///< Texture height in pixels.
+    float inv_sdr_white_scale {1.0f};  ///< Inverse SDR white scale for scRGB FP16 captures.
   };
 
   /**

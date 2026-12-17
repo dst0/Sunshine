@@ -234,6 +234,7 @@ namespace platf::dxgi {
 
     // DXGI format of this image texture
     DXGI_FORMAT format;  ///< DXGI format of the captured texture.
+    float inv_sdr_white_scale = 1.0f;  ///< Inverse SDR white scale applied when capturing FP16 scRGB frames.
 
     virtual ~img_d3d_t() override {
       if (encoder_texture_handle) {
@@ -2022,6 +2023,7 @@ namespace platf::dxgi {
     device_ctx->PSSetSamplers(0, 1, &sampler_linear);
     device_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+    sdr_white_level_scale = std::max(1.0f, get_sdr_white_level_scale());
     return 0;
   }
 
@@ -2095,6 +2097,7 @@ namespace platf::dxgi {
       return -1;
     }
 
+    sdr_white_level_scale = std::max(1.0f, get_sdr_white_level_scale());
     return 0;
   }
 
@@ -2152,6 +2155,9 @@ namespace platf::dxgi {
     img->row_pitch = img->pixel_pitch * img->width;
     img->dummy = dummy;
     img->format = (capture_format == DXGI_FORMAT_UNKNOWN) ? DXGI_FORMAT_B8G8R8A8_UNORM : capture_format;
+    img->inv_sdr_white_scale = (img->format == DXGI_FORMAT_R16G16B16A16_FLOAT) ?
+                                 (1.0f / std::max(1.0f, sdr_white_level_scale)) :
+                                 1.0f;
 
     D3D11_TEXTURE2D_DESC t {};
     t.Width = img->width;
@@ -2410,6 +2416,7 @@ namespace platf {
     out.rotation = static_cast<std::uint32_t>(d3d_img->rotation);
     out.width = d3d_img->width;
     out.height = d3d_img->height;
+    out.inv_sdr_white_scale = d3d_img->inv_sdr_white_scale;
     return true;
   }
 }  // namespace platf

@@ -3882,7 +3882,7 @@ namespace video {
               frame.dxgi_format = shared_img.dxgi_format;
               frame.width = shared_img.width;
               frame.height = shared_img.height;
-              frame.inv_sdr_white_scale = 1.0f;
+              frame.inv_sdr_white_scale = shared_img.inv_sdr_white_scale;
 
               if (!logged_zero_copy_active) {
                 logged_zero_copy_active = true;
