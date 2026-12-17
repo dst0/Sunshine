@@ -79,6 +79,7 @@
   import Navbar from './Navbar.vue'
   import ResourceCard from './ResourceCard.vue'
   import SunshineVersion from './sunshine_version'
+  import { parseBooleanSetting } from './configs/boolean.js'
   import {
     AlertCircle,
     AlertTriangle,
@@ -120,7 +121,7 @@
       try {
         let config = await fetch("./api/config").then((r) => r.json());
         this.platform = config.platform;
-        this.controllerEnabled = config.controller !== "disabled";
+        this.controllerEnabled = parseBooleanSetting(config.controller)?.enabled ?? true;
         this.gamepadDriver = config.gamepad_driver || '';
         this.version = new SunshineVersion(null, config.version);
         try {
@@ -131,8 +132,7 @@
         }
         console.log("Version: ", this.version.version)
 
-        // Read the broker version on both platforms to identify development builds.
-        if (this.platform === 'windows' || this.platform === 'macos') {
+        if (this.gamepadsEnabled && (this.platform === 'windows' || this.platform === 'macos')) {
           try {
             const virtualInputStatus = await fetch("./api/virtual-input/status").then((r) => r.json());
             this.virtualhid = virtualInputStatus.virtualhid;
@@ -142,8 +142,6 @@
           } catch (e) {
             console.error("Failed to fetch virtual input driver status:", e);
           }
-        }
-        if (this.platform === 'windows' || this.platform === 'macos') {
           try {
             this.virtualhidLicense = await fetch("./api/virtual-input/license").then((r) => r.json());
           } catch (e) {
@@ -165,12 +163,16 @@
       missingPermissions() {
         return this.permissions.filter(permission => permission.required && permission.verifiable && permission.status !== 'granted');
       },
+      /** @brief Check both the gamepad input switch and the selected backend before querying the broker. */
+      gamepadsEnabled() {
+        return this.controllerEnabled && this.gamepadDriver !== 'none';
+      },
       /**
        * Build the virtual-input message shown on the home page.
        * Warn about broker or gamepad driver issues when virtual gamepads are enabled.
        */
       virtualInputNotice() {
-        if (!this.controllerEnabled || this.gamepadDriver === 'none') {
+        if (!this.gamepadsEnabled) {
           return null;
         }
 
