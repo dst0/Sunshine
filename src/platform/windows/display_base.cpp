@@ -3,10 +3,13 @@
  * @brief Definitions for the Windows display base code.
  */
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cwchar>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // platform includes
 #include <initguid.h>
@@ -783,6 +786,79 @@ namespace platf::dxgi {
     output6->GetDesc1(&desc1);
 
     return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  }
+
+  float display_base_t::get_sdr_white_level_scale() {
+    if (!output) {
+      return 1.0f;
+    }
+
+    dxgi::output6_t output6 {};
+    if (FAILED(output->QueryInterface(IID_IDXGIOutput6, (void **) &output6))) {
+      return 1.0f;
+    }
+
+    DXGI_OUTPUT_DESC1 desc1 {};
+    if (FAILED(output6->GetDesc1(&desc1)) || desc1.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+      return 1.0f;
+    }
+
+    DXGI_OUTPUT_DESC output_desc {};
+    if (FAILED(output->GetDesc(&output_desc))) {
+      return 1.0f;
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    LONG query_status = ERROR_SUCCESS;
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      query_status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+      if (query_status != ERROR_SUCCESS || path_count == 0) {
+        return 1.0f;
+      }
+
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      query_status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
+      if (query_status != ERROR_INSUFFICIENT_BUFFER) {
+        break;
+      }
+    }
+
+    if (query_status != ERROR_SUCCESS) {
+      return 1.0f;
+    }
+
+    paths.resize(path_count);
+    for (const auto &path : paths) {
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name {};
+      source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+      source_name.header.size = sizeof(source_name);
+      source_name.header.adapterId = path.sourceInfo.adapterId;
+      source_name.header.id = path.sourceInfo.id;
+      if (DisplayConfigGetDeviceInfo(&source_name.header) != ERROR_SUCCESS) {
+        continue;
+      }
+
+      if (std::wcscmp(source_name.viewGdiDeviceName, output_desc.DeviceName) != 0) {
+        continue;
+      }
+
+      DISPLAYCONFIG_SDR_WHITE_LEVEL white_level {};
+      white_level.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+      white_level.header.size = sizeof(white_level);
+      white_level.header.adapterId = path.targetInfo.adapterId;
+      white_level.header.id = path.targetInfo.id;
+      if (DisplayConfigGetDeviceInfo(&white_level.header) == ERROR_SUCCESS) {
+        return std::max(1.0f, static_cast<float>(white_level.SDRWhiteLevel) / 1000.0f);
+      }
+      continue;
+    }
+
+    return 1.0f;
   }
 
   bool display_base_t::get_hdr_metadata(SS_HDR_METADATA &metadata) {

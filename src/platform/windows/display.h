@@ -210,6 +210,22 @@ namespace platf::dxgi {
    */
   fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool hdr, bool gamma_encoded_sdr);
 
+  /**
+   * @brief Select the transfer handling for FP16 capture conversion for a stream.
+   *
+   * @param format Output surface format of the encoder.
+   * @param colorspace Stream colorspace negotiated with the client.
+   * @param packed_ycocgr_mode Packed YCoCg-R mode (`0` = off, `1` = Layout A1).
+   * @param gamma_encoded_sdr Whether the `fp16_sdr_gamma_encoded` option is enabled.
+   * @return Transfer handling for the FP16 conversion shaders.
+   */
+  fp16_transfer_e select_fp16_transfer_for_stream(
+    DXGI_FORMAT format,
+    const ::video::sunshine_colorspace_t &colorspace,
+    int packed_ycocgr_mode,
+    bool gamma_encoded_sdr
+  );
+
   class hwdevice_t;
 
   /**
@@ -465,6 +481,12 @@ namespace platf::dxgi {
      * @return True when the active display mode is HDR.
      */
     bool is_hdr() override;
+    /**
+     * @brief Query the Windows SDR white level multiplier for the active HDR output.
+     *
+     * @return SDR white level scale (`>= 1.0f`, where `1.0f` = 80 nits), or `1.0f` when not in HDR or on query failure.
+     */
+    float get_sdr_white_level_scale();
     /**
      * @brief Read HDR metadata for the active display mode.
      *

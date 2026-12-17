@@ -789,8 +789,8 @@ namespace nvhttp {
       int packed_mode = 0;
       if (!video::validate_packed_ycocgr_request(
             sds_chroma_mode,
-            video::is_vaapi_encoder_active(),
-            video::is_vaapi_hevc_10bit_supported(),
+            video::is_packed_ycocgr_encoder_active(),
+            video::is_packed_ycocgr_supported(),
             1,
             launch_session.enable_hdr ? 1 : 0,
             launch_session.width,
@@ -2393,7 +2393,7 @@ namespace nvhttp {
       if (has_token("files"sv)) {
         append_token("xdnd_drop"sv);
       }
-      if (video::is_vaapi_hevc_10bit_supported()) {
+      if (video::is_packed_ycocgr_supported()) {
         append_token("hw_ycocgr_444"sv);
       }
       append_token("host_encoder"sv);
@@ -2771,7 +2771,7 @@ namespace nvhttp {
     if (is_verified_https_client) {
       tree.put("root.sdsGcmAad", 1);
       tree.put("root.sdsChannelKdf", 1);
-      if (video::is_vaapi_hevc_10bit_supported()) {
+      if (video::is_packed_ycocgr_supported()) {
         tree.put(
           "root.sdsPacked444MaxSize",
           std::format("{}x{}", video::PACKED_YCOCGR_MAX_ENC_W, video::PACKED_YCOCGR_MAX_ENC_H)

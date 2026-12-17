@@ -31,6 +31,7 @@ extern "C" {
 #include "src/nvenc/nvenc_config.h"
 #include "src/nvenc/nvenc_dynamic_factory.h"
 #include "src/video.h"
+#include "src/video_packed444.h"
 #include "utf_utils.h"
 
 namespace platf {
@@ -168,6 +169,8 @@ namespace platf::dxgi {
   blob_t convert_yuv420_planar_y_ps_linear_hlsl;  ///< Convert yuv420 planar y ps linear hlsl.
   blob_t convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 planar y ps perceptual quantizer hlsl.
   blob_t convert_yuv420_planar_y_vs_hlsl;  ///< Convert yuv420 planar y vs hlsl.
+  blob_t convert_ycocgr_pack_y_ps_hlsl;  ///< Convert YCoCg-R packed Y ps hlsl.
+  blob_t convert_ycocgr_pack_y_ps_linear_hlsl;  ///< Convert YCoCg-R packed Y ps linear hlsl.
   blob_t convert_yuv444_packed_ayuv_ps_hlsl;  ///< Convert YUV444 packed ayuv ps hlsl.
   blob_t convert_yuv444_packed_ayuv_ps_linear_hlsl;  ///< Convert YUV444 packed ayuv ps linear hlsl.
   blob_t convert_yuv444_packed_vs_hlsl;  ///< Convert YUV444 packed vs hlsl.
@@ -192,6 +195,16 @@ namespace platf::dxgi {
     }
 
     return gamma_encoded_sdr ? gamma_encoded : linear;
+  }
+
+  fp16_transfer_e select_fp16_transfer_for_stream(
+    DXGI_FORMAT format,
+    const ::video::sunshine_colorspace_t &colorspace,
+    int packed_ycocgr_mode,
+    bool gamma_encoded_sdr
+  ) {
+    const bool stream_hdr = packed_ycocgr_mode != 1 && ::video::colorspace_is_hdr(colorspace);
+    return select_fp16_transfer(format, stream_hdr, gamma_encoded_sdr);
   }
 
   /**
@@ -560,7 +573,7 @@ namespace platf::dxgi {
           device_ctx->Draw(3 * viewport_count, 0);  // vertex shader will spread vertices across viewports
 
           // Draw UV if needed
-          if (out_UV_rtv) {
+          if (out_UV_rtv && packed_ycocgr_mode != 1) {
             assert(format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010);
             device_ctx->OMSetRenderTargets(1, &out_UV_rtv, nullptr);
             device_ctx->VSSetShader(convert_UV_vs.get(), nullptr, 0);
@@ -626,9 +639,27 @@ namespace platf::dxgi {
      * @param frame_texture Frame texture.
      * @param width Frame or display width in pixels.
      * @param height Frame or display height in pixels.
+     * @param stream_hdr Whether the encoded stream uses HDR (PQ) transfer.
+     * @param packed_mode Packed YCoCg-R mode (`0` = off, `1` = Layout A1).
+     * @param packed_logical_w Logical stream width in pixels when `packed_mode == 1`.
+     * @param packed_logical_h Logical stream height in pixels when `packed_mode == 1`.
      * @return 0 when output resources are initialized; nonzero on D3D failure.
      */
-    int init_output(ID3D11Texture2D *frame_texture, int width, int height) {
+    int init_output(
+      ID3D11Texture2D *frame_texture,
+      int width,
+      int height,
+      bool stream_hdr,
+      int packed_mode = 0,
+      int packed_logical_w = 0,
+      int packed_logical_h = 0
+    ) {
+      this->packed_ycocgr_mode = packed_mode;
+      if (packed_mode == 1 && format != DXGI_FORMAT_P010) {
+        BOOST_LOG(error) << "Packed YCoCg-R Layout A1 requires DXGI_FORMAT_P010 output format";
+        return -1;
+      }
+
       // The underlying frame pool owns the texture, so we must reference it for ourselves
       frame_texture->AddRef();
       output_texture.reset(frame_texture);
@@ -651,8 +682,9 @@ namespace platf::dxgi {
 #endif
 
       const bool downscaling = display->width > width || display->height > height;
+      const bool effective_stream_hdr = (packed_mode != 1) && stream_hdr;
 
-      const auto fp16_transfer = select_fp16_transfer(format, display->is_hdr(), config::video.fp16_sdr_gamma_encoded);
+      const auto fp16_transfer = select_fp16_transfer(format, effective_stream_hdr, config::video.fp16_sdr_gamma_encoded);
       if (fp16_transfer == fp16_transfer_e::gamma_encoded) {
         BOOST_LOG(info) << "Treating FP16 SDR capture as gamma-encoded (fp16_sdr_gamma_encoded)"sv;
       }
@@ -687,18 +719,31 @@ namespace platf::dxgi {
           break;
 
         case DXGI_FORMAT_P010:
-          // Semi-planar 16-bit YUV 4:2:0, 10 most significant bits store the value
-          create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
-          create_pixel_shader_helper(convert_yuv420_planar_y_ps_hlsl, convert_Y_or_YUV_ps);
-          create_pixel_shader_helper(fp16_ps(convert_yuv420_planar_y_ps_hlsl, convert_yuv420_planar_y_ps_linear_hlsl, convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl), convert_Y_or_YUV_fp16_ps);
-          if (downscaling) {
-            create_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs_hlsl, convert_UV_vs);
-            create_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_UV_ps);
-            create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_yuv420_packed_uv_type0s_ps_linear_hlsl, convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer_hlsl), convert_UV_fp16_ps);
+          if (packed_mode == 1) {
+            // Packed YCoCg-R 4:4:4 Layout A1 written directly into the P010 Y plane
+            create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
+            create_pixel_shader_helper(convert_ycocgr_pack_y_ps_hlsl, convert_Y_or_YUV_ps);
+            create_pixel_shader_helper(
+              fp16_ps(convert_ycocgr_pack_y_ps_hlsl, convert_ycocgr_pack_y_ps_linear_hlsl, convert_ycocgr_pack_y_ps_linear_hlsl),
+              convert_Y_or_YUV_fp16_ps
+            );
+            convert_UV_vs.reset();
+            convert_UV_ps.reset();
+            convert_UV_fp16_ps.reset();
           } else {
-            create_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs_hlsl, convert_UV_vs);
-            create_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_hlsl, convert_UV_ps);
-            create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0_ps_hlsl, convert_yuv420_packed_uv_type0_ps_linear_hlsl, convert_yuv420_packed_uv_type0_ps_perceptual_quantizer_hlsl), convert_UV_fp16_ps);
+            // Semi-planar 16-bit YUV 4:2:0, 10 most significant bits store the value
+            create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
+            create_pixel_shader_helper(convert_yuv420_planar_y_ps_hlsl, convert_Y_or_YUV_ps);
+            create_pixel_shader_helper(fp16_ps(convert_yuv420_planar_y_ps_hlsl, convert_yuv420_planar_y_ps_linear_hlsl, convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl), convert_Y_or_YUV_fp16_ps);
+            if (downscaling) {
+              create_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs_hlsl, convert_UV_vs);
+              create_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_UV_ps);
+              create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_yuv420_packed_uv_type0s_ps_linear_hlsl, convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer_hlsl), convert_UV_fp16_ps);
+            } else {
+              create_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs_hlsl, convert_UV_vs);
+              create_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_hlsl, convert_UV_ps);
+              create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0_ps_hlsl, convert_yuv420_packed_uv_type0_ps_linear_hlsl, convert_yuv420_packed_uv_type0_ps_perceptual_quantizer_hlsl), convert_UV_fp16_ps);
+            }
           }
           break;
 
@@ -731,47 +776,20 @@ namespace platf::dxgi {
 #undef create_vertex_shader_helper
 #undef create_pixel_shader_helper
 
-      auto out_width = width;
-      auto out_height = height;
-
-      float in_width = display->width;
-      float in_height = display->height;
-
-      // Ensure aspect ratio is maintained
-      auto scalar = std::fminf(out_width / in_width, out_height / in_height);
-      auto out_width_f = in_width * scalar;
-      auto out_height_f = in_height * scalar;
-
-      // result is always positive
-      auto offsetX = (out_width - out_width_f) / 2;
-      auto offsetY = (out_height - out_height_f) / 2;
-
-      out_Y_or_YUV_viewports[0] = {offsetX, offsetY, out_width_f, out_height_f, 0.0f, 1.0f};  // Y plane
-      out_Y_or_YUV_viewports[1] = out_Y_or_YUV_viewports[0];  // U plane
-      out_Y_or_YUV_viewports[1].TopLeftY += out_height;
-      out_Y_or_YUV_viewports[2] = out_Y_or_YUV_viewports[1];  // V plane
-      out_Y_or_YUV_viewports[2].TopLeftY += out_height;
-
-      out_Y_or_YUV_viewports_for_clear[0] = {0, 0, (float) out_width, (float) out_height, 0.0f, 1.0f};  // Y plane
-      out_Y_or_YUV_viewports_for_clear[1] = out_Y_or_YUV_viewports_for_clear[0];  // U plane
-      out_Y_or_YUV_viewports_for_clear[1].TopLeftY += out_height;
-      out_Y_or_YUV_viewports_for_clear[2] = out_Y_or_YUV_viewports_for_clear[1];  // V plane
-      out_Y_or_YUV_viewports_for_clear[2].TopLeftY += out_height;
-
-      out_UV_viewport = {offsetX / 2, offsetY / 2, out_width_f / 2, out_height_f / 2, 0.0f, 1.0f};
-      out_UV_viewport_for_clear = {0, 0, (float) out_width / 2, (float) out_height / 2, 0.0f, 1.0f};
-
-      std::array<float, 16 / sizeof(float)> subsample_offset_in {1.0f / (float) out_width_f, 1.0f / (float) out_height_f};  // aligned to 16-byte
-      subsample_offset = make_buffer(device.get(), subsample_offset_in);
-
-      if (!subsample_offset) {
-        BOOST_LOG(error) << "Failed to create subsample offset vertex constant buffer";
-        return -1;
-      }
-      device_ctx->VSSetConstantBuffers(0, 1, &subsample_offset);
-
+      const float inv_sdr_white_scale = 1.0f / display->get_sdr_white_level_scale();
       {
-        int32_t rotation_modifier = display->display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED ? 0 : display->display_rotation - 1;
+        std::array<float, 16 / sizeof(float)> sdr_white_data {inv_sdr_white_scale};  // aligned to 16-byte
+        auto sdr_white_buf = make_buffer(device.get(), sdr_white_data);
+        if (!sdr_white_buf) {
+          BOOST_LOG(error) << "Failed to create SDR white level pixel constant buffer";
+          return -1;
+        }
+        device_ctx->PSSetConstantBuffers(1, 1, &sdr_white_buf);
+        sdr_white_level = std::move(sdr_white_buf);
+      }
+
+      const int32_t rotation_modifier = display->display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED ? 0 : display->display_rotation - 1;
+      {
         std::array<int32_t, 16 / sizeof(int32_t)> rotation_data {-rotation_modifier};  // aligned to 16-byte
         auto rotation = make_buffer(device.get(), rotation_data);
         if (!rotation) {
@@ -779,6 +797,101 @@ namespace platf::dxgi {
           return -1;
         }
         device_ctx->VSSetConstantBuffers(1, 1, &rotation);
+      }
+
+      if (packed_mode == 1) {
+        const auto layout = ::video::compute_ycocgr_a1_layout(packed_logical_w, packed_logical_h);
+        if (!layout || layout->enc_w != width || layout->enc_h != height) {
+          BOOST_LOG(error) << "Invalid packed YCoCg-R Layout A1 geometry: logical="sv
+                           << packed_logical_w << 'x' << packed_logical_h << ", coded="sv << width << 'x' << height;
+          return -1;
+        }
+
+        out_Y_or_YUV_viewports[0] = {0.0f, 0.0f, static_cast<float>(layout->enc_w), static_cast<float>(layout->enc_h), 0.0f, 1.0f};
+        out_Y_or_YUV_viewports[1] = out_Y_or_YUV_viewports[0];
+        out_Y_or_YUV_viewports[2] = out_Y_or_YUV_viewports[0];
+
+        out_Y_or_YUV_viewports_for_clear[0] = out_Y_or_YUV_viewports[0];
+        out_Y_or_YUV_viewports_for_clear[1] = out_Y_or_YUV_viewports[0];
+        out_Y_or_YUV_viewports_for_clear[2] = out_Y_or_YUV_viewports[0];
+
+        out_UV_viewport = {0.0f, 0.0f, static_cast<float>(layout->enc_w) / 2.0f, static_cast<float>(layout->enc_h) / 2.0f, 0.0f, 1.0f};
+        out_UV_viewport_for_clear = out_UV_viewport;
+
+        const float scalar = std::fminf(
+          static_cast<float>(layout->logical_w) / static_cast<float>(display->width),
+          static_cast<float>(layout->logical_h) / static_cast<float>(display->height)
+        );
+        const int content_w = std::clamp(static_cast<int>(std::lround(display->width * scalar)), 1, layout->logical_w);
+        const int content_h = std::clamp(static_cast<int>(std::lround(display->height * scalar)), 1, layout->logical_h);
+        const int content_x = (layout->logical_w - content_w) / 2;
+        const int content_y = (layout->logical_h - content_h) / 2;
+
+        struct packed_ycocgr_cbuffer_t {
+          std::array<int32_t, 2> in_size;
+          std::array<int32_t, 2> logical_size;
+          std::array<int32_t, 4> layout;
+          std::array<int32_t, 4> content;
+          float inv_sdr_white_scale;
+          std::array<float, 3> padding {};
+        };
+
+        static_assert(sizeof(packed_ycocgr_cbuffer_t) == 64);
+
+        const packed_ycocgr_cbuffer_t packed_params {
+          {display->width, display->height},
+          {layout->logical_w, layout->logical_h},
+          {layout->tile_w, layout->split_x, layout->tile_h, rotation_modifier},
+          {content_x, content_y, content_w, content_h},
+          inv_sdr_white_scale,
+          {},
+        };
+        auto packed_cbuf = make_buffer(device.get(), packed_params);
+        if (!packed_cbuf) {
+          BOOST_LOG(error) << "Failed to create packed YCoCg-R pixel constant buffer";
+          return -1;
+        }
+        device_ctx->PSSetConstantBuffers(0, 1, &packed_cbuf);
+        packed_ycocgr_params = std::move(packed_cbuf);
+      } else {
+        auto out_width = width;
+        auto out_height = height;
+
+        float in_width = display->width;
+        float in_height = display->height;
+
+        // Ensure aspect ratio is maintained
+        auto scalar = std::fminf(out_width / in_width, out_height / in_height);
+        auto out_width_f = in_width * scalar;
+        auto out_height_f = in_height * scalar;
+
+        // result is always positive
+        auto offsetX = (out_width - out_width_f) / 2;
+        auto offsetY = (out_height - out_height_f) / 2;
+
+        out_Y_or_YUV_viewports[0] = {offsetX, offsetY, out_width_f, out_height_f, 0.0f, 1.0f};  // Y plane
+        out_Y_or_YUV_viewports[1] = out_Y_or_YUV_viewports[0];  // U plane
+        out_Y_or_YUV_viewports[1].TopLeftY += out_height;
+        out_Y_or_YUV_viewports[2] = out_Y_or_YUV_viewports[1];  // V plane
+        out_Y_or_YUV_viewports[2].TopLeftY += out_height;
+
+        out_Y_or_YUV_viewports_for_clear[0] = {0, 0, (float) out_width, (float) out_height, 0.0f, 1.0f};  // Y plane
+        out_Y_or_YUV_viewports_for_clear[1] = out_Y_or_YUV_viewports_for_clear[0];  // U plane
+        out_Y_or_YUV_viewports_for_clear[1].TopLeftY += out_height;
+        out_Y_or_YUV_viewports_for_clear[2] = out_Y_or_YUV_viewports_for_clear[1];  // V plane
+        out_Y_or_YUV_viewports_for_clear[2].TopLeftY += out_height;
+
+        out_UV_viewport = {offsetX / 2, offsetY / 2, out_width_f / 2, out_height_f / 2, 0.0f, 1.0f};
+        out_UV_viewport_for_clear = {0, 0, (float) out_width / 2, (float) out_height / 2, 0.0f, 1.0f};
+
+        std::array<float, 16 / sizeof(float)> subsample_offset_in {1.0f / (float) out_width_f, 1.0f / (float) out_height_f};  // aligned to 16-byte
+        subsample_offset = make_buffer(device.get(), subsample_offset_in);
+
+        if (!subsample_offset) {
+          BOOST_LOG(error) << "Failed to create subsample offset vertex constant buffer";
+          return -1;
+        }
+        device_ctx->VSSetConstantBuffers(0, 1, &subsample_offset);
       }
 
       DXGI_FORMAT rtv_Y_or_YUV_format = DXGI_FORMAT_UNKNOWN;
@@ -844,7 +957,9 @@ namespace platf::dxgi {
         const std::array<float, 4> y_black = {0.0f, 0.0f, 0.0f, 0.0f};
         device_ctx->ClearRenderTargetView(out_Y_or_YUV_rtv.get(), y_black.data());
         if (out_UV_rtv) {
-          const std::array<float, 4> uv_black = {0.5f, 0.5f, 0.5f, 0.5f};
+          const std::array<float, 4> uv_black = (packed_mode == 1) ?
+                                                  std::array<float, 4> {32768.0f / 65535.0f, 32768.0f / 65535.0f, 0.0f, 0.0f} :
+                                                  std::array<float, 4> {0.5f, 0.5f, 0.5f, 0.5f};
           device_ctx->ClearRenderTargetView(out_UV_rtv.get(), uv_black.data());
         }
         rtvs_cleared = true;
@@ -1100,6 +1215,9 @@ namespace platf::dxgi {
 
     buf_t subsample_offset;  ///< Subsample offset.
     buf_t color_matrix;  ///< Color matrix.
+    buf_t sdr_white_level;  ///< Inverse SDR white level scale for linear FP16 shaders.
+    buf_t packed_ycocgr_params;  ///< Layout A1 geometry parameters for packed YCoCg-R pixel shader.
+    int packed_ycocgr_mode = 0;  ///< Active packed YCoCg-R mode (`0` = off, `1` = Layout A1).
 
     blend_t blend_disable;  ///< Blend disable.
     sampler_state_t sampler_linear;  ///< Sampler linear.
@@ -1171,6 +1289,9 @@ namespace platf::dxgi {
      * @brief Apply the configured colorspace metadata to the active frame.
      */
     void apply_colorspace() override {
+      if (packed_ycocgr_mode == 1) {
+        return;
+      }
       base.apply_colorspace(colorspace);
     }
 
@@ -1258,7 +1379,16 @@ namespace platf::dxgi {
         frame_texture = (ID3D11Texture2D *) new_frame->data[0];
       }
 
-      return base.init_output(frame_texture, new_frame->width, new_frame->height);
+      const bool stream_hdr = packed_ycocgr_mode != 1 && ::video::colorspace_is_hdr(colorspace);
+      return base.init_output(
+        frame_texture,
+        new_frame->width,
+        new_frame->height,
+        stream_hdr,
+        packed_ycocgr_mode,
+        packed_logical_width,
+        packed_logical_height
+      );
     }
 
   private:
@@ -1320,8 +1450,19 @@ namespace platf::dxgi {
         return false;
       }
 
-      base.apply_colorspace(encoder_colorspace);
-      return base.init_output(nvenc_d3d->get_input_texture(), client_config.width, client_config.height) == 0;
+      const bool stream_hdr = packed_ycocgr_mode != 1 && ::video::colorspace_is_hdr(encoder_colorspace);
+      if (packed_ycocgr_mode != 1) {
+        base.apply_colorspace(encoder_colorspace);
+      }
+      return base.init_output(
+               nvenc_d3d->get_input_texture(),
+               client_config.width,
+               client_config.height,
+               stream_hdr,
+               packed_ycocgr_mode,
+               packed_logical_width,
+               packed_logical_height
+             ) == 0;
     }
 
     /**
@@ -1842,18 +1983,15 @@ namespace platf::dxgi {
       device_ctx->VSSetConstantBuffers(2, 1, &rotation);
     }
 
-    if (config.dynamicRange && is_hdr()) {
-      // This shader will normalize scRGB white levels to a user-defined white level
+    if (is_hdr() && (config.dynamicRange || !config::video.fp16_sdr_gamma_encoded)) {
+      // This shader will normalize scRGB white levels to the Windows SDR white level
       status = device->CreatePixelShader(cursor_ps_normalize_white_hlsl->GetBufferPointer(), cursor_ps_normalize_white_hlsl->GetBufferSize(), nullptr, &cursor_ps);
       if (status) {
         BOOST_LOG(error) << "Failed to create cursor blending (normalized white) pixel shader [0x"sv << util::hex(status).to_string_view() << ']';
         return -1;
       }
 
-      // Use a 300 nit target for the mouse cursor. We should really get
-      // the user's SDR white level in nits, but there is no API that
-      // provides that information to Win32 apps.
-      std::array<float, 16 / sizeof(float)> white_multiplier_data {300.0f / 80.f};  // aligned to 16-byte
+      std::array<float, 16 / sizeof(float)> white_multiplier_data {get_sdr_white_level_scale()};  // aligned to 16-byte
       auto white_multiplier = make_buffer(device.get(), white_multiplier_data);
       if (!white_multiplier) {
         BOOST_LOG(warning) << "Failed to create cursor blending (normalized white) white multiplier constant buffer";
@@ -2116,7 +2254,7 @@ namespace platf::dxgi {
                                  << AMF_GET_BUILD_VERSION(version);
               BOOST_LOG(warning) << "If your AMD GPU supports AV1 encoding, update your graphics drivers!"sv;
               return false;
-            } else if (config.dynamicRange && version < AMF_MAKE_FULL_VERSION(1, 4, 23, 0)) {
+            } else if ((config.dynamicRange || config.packed_ycocgr_mode == 1 || (!config.ignore_session_packed_ycocgr && ::video::get_session_packed_ycocgr_mode() == 1)) && version < AMF_MAKE_FULL_VERSION(1, 4, 23, 0)) {
               // Older versions of the AMD AMF runtime can crash when fed P010 surfaces.
               // Fail if AMF version is below 1.4.23 where HEVC Main10 encoding was introduced.
               // AMF 1.4.23 corresponds to driver version 21.12.1 (21.40.11.03) or newer.
@@ -2212,6 +2350,8 @@ namespace platf::dxgi {
     compile_pixel_shader_helper(convert_yuv420_planar_y_ps_linear);
     compile_pixel_shader_helper(convert_yuv420_planar_y_ps_perceptual_quantizer);
     compile_vertex_shader_helper(convert_yuv420_planar_y_vs);
+    compile_pixel_shader_helper(convert_ycocgr_pack_y_ps);
+    compile_pixel_shader_helper(convert_ycocgr_pack_y_ps_linear);
     compile_pixel_shader_helper(convert_yuv444_packed_ayuv_ps);
     compile_pixel_shader_helper(convert_yuv444_packed_ayuv_ps_linear);
     compile_vertex_shader_helper(convert_yuv444_packed_vs);

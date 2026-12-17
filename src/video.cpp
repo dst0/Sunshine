@@ -1113,6 +1113,9 @@ namespace video {
         {"enforce_hrd"s, &config::video.amd.amd_enforce_hrd},
         {"max_au_size"s, &config::video.amd.amd_max_au_size},
         {"level"s, [](const config_t &cfg) {
+           if (cfg.packed_ycocgr_mode == 1) {
+             return "auto"s;
+           }
            // For 4K and below, try to use level 5.1 or 5.2 if possible
            if (auto size = cfg.width * cfg.height; size <= 8912896) {
              if (size * cfg.framerate <= 534773760) {
@@ -1522,7 +1525,7 @@ namespace video {
   static encoder_t *chosen_encoder;
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
-  bool last_encoder_probe_is_vaapi = false;  ///< Whether the last probe selected VAAPI.
+  bool last_encoder_probe_supports_packed_ycocgr = false;  ///< Whether the last probe selected a packed YCoCg-R capable encoder.
   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
   std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec = {};  ///< YUV444 support discovered for each probed codec.
   std::array<bool, 3> last_encoder_probe_supported_dynamic_range_for_codec = {};  ///< 10-bit 4:2:0 support discovered for each probed codec.
@@ -1541,7 +1544,7 @@ namespace video {
       std::bitset<encoder_t::MAX_FLAGS> av1_caps;
       int active_hevc_mode = 0;
       int active_av1_mode = 0;
-      bool is_vaapi = false;
+      bool supports_packed_ycocgr = false;
       bool ref_frames_invalidation = false;
       std::array<bool, 3> yuv444 {};
       std::array<bool, 3> dynamic_range {};
@@ -1579,7 +1582,7 @@ namespace video {
       default_probe_snapshot.av1_caps = chosen_encoder->av1.capabilities;
       default_probe_snapshot.active_hevc_mode = active_hevc_mode;
       default_probe_snapshot.active_av1_mode = active_av1_mode;
-      default_probe_snapshot.is_vaapi = last_encoder_probe_is_vaapi;
+      default_probe_snapshot.supports_packed_ycocgr = last_encoder_probe_supports_packed_ycocgr;
       default_probe_snapshot.ref_frames_invalidation = last_encoder_probe_supported_ref_frames_invalidation;
       default_probe_snapshot.yuv444 = last_encoder_probe_supported_yuv444_for_codec;
       default_probe_snapshot.dynamic_range = last_encoder_probe_supported_dynamic_range_for_codec;
@@ -1596,7 +1599,7 @@ namespace video {
       chosen_encoder->av1.capabilities = default_probe_snapshot.av1_caps;
       active_hevc_mode = default_probe_snapshot.active_hevc_mode;
       active_av1_mode = default_probe_snapshot.active_av1_mode;
-      last_encoder_probe_is_vaapi = default_probe_snapshot.is_vaapi;
+      last_encoder_probe_supports_packed_ycocgr = default_probe_snapshot.supports_packed_ycocgr;
       last_encoder_probe_supported_ref_frames_invalidation = default_probe_snapshot.ref_frames_invalidation;
       last_encoder_probe_supported_yuv444_for_codec = default_probe_snapshot.yuv444;
       last_encoder_probe_supported_dynamic_range_for_codec = default_probe_snapshot.dynamic_range;
@@ -2252,11 +2255,15 @@ namespace video {
    * @return AVCodec encode session, or nullptr on failure.
    */
   namespace {
+    bool is_packed_ycocgr_encoder_name(std::string_view name) {
+      return name == "vaapi"sv || name == "amdvce"sv || name == "quicksync"sv;
+    }
+
     int resolve_packed_ycocgr_mode(const config_t &config) {
       if (config.packed_ycocgr_mode != 0) {
         return config.packed_ycocgr_mode == 1 ? 1 : -1;
       }
-      return get_session_packed_ycocgr_mode() == 1 ? 1 : 0;
+      return (!config.ignore_session_packed_ycocgr && get_session_packed_ycocgr_mode() == 1) ? 1 : 0;
     }
 
     std::optional<packed_ycocgr_layout_t> resolve_packed_ycocgr_layout(
@@ -2265,8 +2272,8 @@ namespace video {
       int logical_w,
       int logical_h
     ) {
-      if (encoder.name != "vaapi"sv || !encoder.hevc[encoder_t::PASSED] || !encoder.hevc[encoder_t::DYNAMIC_RANGE] || config.videoFormat != 1) {
-        BOOST_LOG(error) << "Packed YCoCg-R P010 requires VAAPI HEVC 10-bit support"sv;
+      if (!is_packed_ycocgr_encoder_name(encoder.name) || !encoder.hevc[encoder_t::PASSED] || !encoder.hevc[encoder_t::DYNAMIC_RANGE] || config.videoFormat != 1) {
+        BOOST_LOG(error) << "Packed YCoCg-R P010 requires VAAPI, AMF, or QuickSync HEVC 10-bit support"sv;
         return std::nullopt;
       }
 
@@ -2521,8 +2528,11 @@ namespace video {
       ctx->thread_type = FF_THREAD_SLICE;
       ctx->thread_count = ctx->slices;
 
+      config_t option_config = config;
+      option_config.packed_ycocgr_mode = packed_mode;
+
       AVDictionary *options {nullptr};
-      auto handle_option = [&options, &config](const encoder_t::option_t &option) {
+      auto handle_option = [&options, &option_config](const encoder_t::option_t &option) {
         std::visit(
           util::overloaded {
             [&options, &option](int v) {
@@ -2547,8 +2557,8 @@ namespace video {
                 av_dict_set(&options, option.name.c_str(), v->c_str(), 0);
               }
             },
-            [&options, &option, &config](const std::function<const std::string(const config_t &cfg)> &v) {
-              av_dict_set(&options, option.name.c_str(), v(config).c_str(), 0);
+            [&options, &option, &option_config](const std::function<const std::string(const config_t &cfg)> &v) {
+              av_dict_set(&options, option.name.c_str(), v(option_config).c_str(), 0);
             }
           },
           option.value
@@ -2560,7 +2570,7 @@ namespace video {
         handle_option(option);
       }
       if (packed_mode == 1) {
-        for (auto &option : video_format.sdr_options) {
+        for (auto &option : video_format.hdr_options) {
           handle_option(option);
         }
       } else {
@@ -3976,12 +3986,18 @@ namespace video {
    * @return 0 when the selected encoder/device accepts the configuration; nonzero otherwise.
    */
   int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config) {
-    auto encode_device = make_encode_device(*disp, encoder, config);
+    config_t probe_config = config;
+    if (probe_config.packed_ycocgr_mode == 0) {
+      // Prevent global session_packed_ycocgr_mode from leaking into synthetic capability probes.
+      probe_config.ignore_session_packed_ycocgr = true;
+    }
+
+    auto encode_device = make_encode_device(*disp, encoder, probe_config);
     if (!encode_device) {
       return -1;
     }
 
-    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+    auto session = make_encode_session(disp.get(), encoder, probe_config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
       return -1;
     }
@@ -4234,7 +4250,7 @@ namespace video {
   }
 
   void reset_encoder_probe_results() {
-    last_encoder_probe_is_vaapi = false;
+    last_encoder_probe_supports_packed_ycocgr = false;
     last_encoder_probe_supported_ref_frames_invalidation = false;
     last_encoder_probe_supported_yuv444_for_codec = {};
     last_encoder_probe_supported_dynamic_range_for_codec = {};
@@ -4242,7 +4258,7 @@ namespace video {
   }
 
   void record_encoder_probe_results(const encoder_t &encoder) {
-    last_encoder_probe_is_vaapi = (encoder.name == "vaapi"sv);
+    last_encoder_probe_supports_packed_ycocgr = is_packed_ycocgr_encoder_name(encoder.name);
     last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
     last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
                                                        encoder.h264[encoder_t::YUV444];
@@ -4576,12 +4592,12 @@ namespace video {
   }  // namespace test_support
 #endif
 
-  bool is_vaapi_encoder_active() {
-    return last_encoder_probe_is_vaapi;
+  bool is_packed_ycocgr_encoder_active() {
+    return last_encoder_probe_supports_packed_ycocgr;
   }
 
-  bool is_vaapi_hevc_10bit_supported() {
-    return last_encoder_probe_is_vaapi &&
+  bool is_packed_ycocgr_supported() {
+    return last_encoder_probe_supports_packed_ycocgr &&
            (active_hevc_mode == 3 || active_hevc_mode == 5) &&
            last_encoder_probe_supported_dynamic_range_for_codec[1];
   }

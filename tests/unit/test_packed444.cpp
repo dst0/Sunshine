@@ -15,6 +15,8 @@
 #include <vector>
 
 // local includes
+#include <src/utility.h>
+#include <src/video.h>
 #include <src/video_packed444.h>
 
 TEST(Packed444LayoutTest, ComputesExpectedCtuAlignedGeometry) {
@@ -216,4 +218,64 @@ TEST(Packed444ValidationTest, ValidatesModeCapabilitiesAndSessionOverrides) {
 
   EXPECT_FALSE(video::validate_packed_ycocgr_request("ycocgr_p010_a1", true, true, 1, 0, 0, 0, out_mode));
   EXPECT_EQ(out_mode, 0);
+}
+
+TEST(Packed444ProbeTest, SupportsVaapiAmdvceAndQuicksyncWhenHevc10BitIsAvailable) {
+  using namespace std::literals;
+
+  const auto saved_hevc_mode = video::active_hevc_mode;
+  const auto saved_av1_mode = video::active_av1_mode;
+  const auto saved_packed_enc = video::last_encoder_probe_supports_packed_ycocgr;
+  const auto saved_ref = video::last_encoder_probe_supported_ref_frames_invalidation;
+  const auto saved_yuv444 = video::last_encoder_probe_supported_yuv444_for_codec;
+  const auto saved_dr = video::last_encoder_probe_supported_dynamic_range_for_codec;
+  const auto saved_dr444 = video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec;
+
+  auto restore = util::fail_guard([&]() {
+    video::active_hevc_mode = saved_hevc_mode;
+    video::active_av1_mode = saved_av1_mode;
+    video::last_encoder_probe_supports_packed_ycocgr = saved_packed_enc;
+    video::last_encoder_probe_supported_ref_frames_invalidation = saved_ref;
+    video::last_encoder_probe_supported_yuv444_for_codec = saved_yuv444;
+    video::last_encoder_probe_supported_dynamic_range_for_codec = saved_dr;
+    video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec = saved_dr444;
+  });
+
+  for (const auto name : {"vaapi"sv, "amdvce"sv, "quicksync"sv}) {
+    video::encoder_t enc {name, {}, {}, {}, {}, 0};
+    enc.hevc[video::encoder_t::PASSED] = true;
+    enc.hevc[video::encoder_t::DYNAMIC_RANGE] = true;
+
+    video::active_hevc_mode = 3;
+    video::record_encoder_probe_results(enc);
+    EXPECT_TRUE(video::is_packed_ycocgr_encoder_active()) << name;
+    EXPECT_TRUE(video::is_packed_ycocgr_supported()) << name;
+
+    video::active_hevc_mode = 5;
+    EXPECT_TRUE(video::is_packed_ycocgr_supported()) << name;
+
+    // HEVC SDR-only mode (2) or 444-only mode (4) disables 4:2:0 P010 10-bit packed streaming.
+    video::active_hevc_mode = 2;
+    EXPECT_FALSE(video::is_packed_ycocgr_supported()) << name;
+    video::active_hevc_mode = 4;
+    EXPECT_FALSE(video::is_packed_ycocgr_supported()) << name;
+
+    // Without HEVC DYNAMIC_RANGE capability, packed mode is unsupported.
+    enc.hevc[video::encoder_t::DYNAMIC_RANGE] = false;
+    video::active_hevc_mode = 3;
+    video::record_encoder_probe_results(enc);
+    EXPECT_TRUE(video::is_packed_ycocgr_encoder_active()) << name;
+    EXPECT_FALSE(video::is_packed_ycocgr_supported()) << name;
+  }
+
+  for (const auto name : {"nvenc"sv, "software"sv, "vulkan"sv}) {
+    video::encoder_t enc {name, {}, {}, {}, {}, 0};
+    enc.hevc[video::encoder_t::PASSED] = true;
+    enc.hevc[video::encoder_t::DYNAMIC_RANGE] = true;
+
+    video::active_hevc_mode = 5;
+    video::record_encoder_probe_results(enc);
+    EXPECT_FALSE(video::is_packed_ycocgr_encoder_active()) << name;
+    EXPECT_FALSE(video::is_packed_ycocgr_supported()) << name;
+  }
 }

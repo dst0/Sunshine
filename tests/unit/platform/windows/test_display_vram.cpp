@@ -111,6 +111,7 @@ TEST(WindowsCursorTest, ProcessesEveryMaskedColorPixelAndPreservesTheInput) {
 
 using platf::dxgi::fp16_transfer_e;
 using platf::dxgi::select_fp16_transfer;
+using platf::dxgi::select_fp16_transfer_for_stream;
 
 /**
  * @brief Encoder output format, HDR state, option state, and expected FP16 transfer.
@@ -168,4 +169,28 @@ INSTANTIATE_TEST_SUITE_P(
     Fp16TransferParam {DXGI_FORMAT_Y410, true, true, fp16_transfer_e::perceptual_quantizer}
   )
 );
+
+TEST(Fp16StreamTransferTest, UsesStreamHdrNotCaptureHdrAndForcesSdrForPackedMode) {
+  const video::sunshine_colorspace_t sdr_rec709 {video::colorspace_e::rec709, false, 10};
+  const video::sunshine_colorspace_t sdr_bt2020 {video::colorspace_e::bt2020sdr, false, 10};
+  const video::sunshine_colorspace_t hdr_bt2020 {video::colorspace_e::bt2020, false, 10};
+
+  // Even when desktop capture is HDR FP16, an SDR stream must NOT select PQ shaders.
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, sdr_rec709, 0, false), fp16_transfer_e::linear);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, sdr_rec709, 0, true), fp16_transfer_e::gamma_encoded);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, sdr_bt2020, 0, false), fp16_transfer_e::linear);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_R16_UINT, sdr_rec709, 0, false), fp16_transfer_e::linear);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_Y410, sdr_rec709, 0, false), fp16_transfer_e::linear);
+
+  // Packed YCoCg-R 4:4:4 always encodes SDR sRGB regardless of colorspace.
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, sdr_rec709, 1, false), fp16_transfer_e::linear);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, hdr_bt2020, 1, false), fp16_transfer_e::linear);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, hdr_bt2020, 1, true), fp16_transfer_e::gamma_encoded);
+
+  // Only non-packed HDR streams select PQ shaders on PQ-capable formats.
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_P010, hdr_bt2020, 0, false), fp16_transfer_e::perceptual_quantizer);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_R16_UINT, hdr_bt2020, 0, false), fp16_transfer_e::perceptual_quantizer);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_Y410, hdr_bt2020, 0, false), fp16_transfer_e::perceptual_quantizer);
+  EXPECT_EQ(select_fp16_transfer_for_stream(DXGI_FORMAT_NV12, hdr_bt2020, 0, false), fp16_transfer_e::linear);
+}
 #endif
