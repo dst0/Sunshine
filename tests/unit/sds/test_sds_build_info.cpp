@@ -17,13 +17,17 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 #ifndef _WIN32
   #include <sys/stat.h>
 #endif
 
 // lib includes
+#include <boost/process/v1.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <Simple-Web-Server/client_http.hpp>
@@ -201,6 +205,42 @@ namespace {
     pt::read_xml(ss, tree);
     return tree;
   }
+
+  fs::path find_cmake_executable() {
+#ifdef SUNSHINE_CMAKE_COMMAND
+    std::error_code ec;
+    const fs::path configured(SUNSHINE_CMAKE_COMMAND);
+    if (!configured.empty() && fs::exists(configured, ec)) {
+      return configured;
+    }
+#endif
+    const auto found = boost::process::v1::search_path("cmake");
+    return found.empty() ? fs::path {} : fs::path(found.string());
+  }
+
+  std::string read_text_file(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      return {};
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  }
+
+  std::optional<std::string> extract_header_macro_string(const std::string &header, const std::string_view macro) {
+    const std::string prefix = std::format("#define {} \"", macro);
+    const auto pos = header.find(prefix);
+    if (pos == std::string::npos) {
+      return std::nullopt;
+    }
+    const auto value_start = pos + prefix.size();
+    const auto value_end = header.find('"', value_start);
+    if (value_end == std::string::npos) {
+      return std::nullopt;
+    }
+    return header.substr(value_start, value_end - value_start);
+  }
 }  // namespace
 
 TEST(SdsBuildInfoTest, SanitizesCommitsAndVersions) {
@@ -354,6 +394,7 @@ TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
   if (!expected_commit.empty()) {
     EXPECT_FALSE(compiled.commit.empty());
   }
+  EXPECT_FALSE(expected_version.empty());
   if (!expected_version.empty()) {
     EXPECT_EQ(compiled.version, expected_version);
   }
@@ -362,6 +403,116 @@ TEST(SdsBuildInfoTest, ReadsBuildInfoSafelyAndResolvesNonOverrideBuildInfo) {
   if (!compiled.version.empty()) {
     EXPECT_EQ(sds::sanitize_build_version(compiled.version), compiled.version);
   }
+}
+
+TEST(SdsBuildInfoTest, GeneratesBuildInfoFromVersionFileWithEnvPrecedence) {
+  const fs::path test_bin_dir(SUNSHINE_TEST_BIN_DIR);
+  const auto repo_version_path = test_bin_dir / "VERSION.txt";
+  const auto script_path = test_bin_dir / "cmake" / "prep" / "generate_sds_build_info.cmake";
+  ASSERT_TRUE(fs::exists(repo_version_path));
+  ASSERT_TRUE(fs::exists(script_path));
+
+  const auto repo_version_raw = read_text_file(repo_version_path);
+  EXPECT_EQ(sds::sanitize_build_version(repo_version_raw), "0.1.2");
+
+  const auto cmake_exe = find_cmake_executable();
+  if (cmake_exe.empty()) {
+    GTEST_SKIP() << "cmake executable is unavailable";
+  }
+
+  const TempDirGuard tmp_guard(test_utils::sds::scratch_dir("sds_build_info_cmake"));
+  const auto &tmp = tmp_guard.path;
+  const auto src_dir = tmp / "src";
+  const auto bin_dir = tmp / "bin";
+  ASSERT_TRUE(fs::create_directories(src_dir));
+  ASSERT_TRUE(fs::create_directories(bin_dir));
+
+  const auto run_generate = [&](
+                              const std::string &project_version,
+                              const std::optional<std::string> &sds_build_version_env,
+                              const std::optional<std::string> &build_version_env,
+                              const std::optional<std::string> &configured_version = std::nullopt
+                            ) -> std::string {
+    boost::process::v1::environment env = boost::this_process::environment();
+    env.erase("SDS_BUILD_VERSION");
+    env.erase("BUILD_VERSION");
+    env.erase("SDS_BUILD_COMMIT");
+    env.erase("COMMIT");
+    if (sds_build_version_env) {
+      env["SDS_BUILD_VERSION"] = *sds_build_version_env;
+    }
+    if (build_version_env) {
+      env["BUILD_VERSION"] = *build_version_env;
+    }
+
+    std::vector<std::string> args {
+      std::format("-DSDS_SOURCE_DIR={}", src_dir.generic_string()),
+      std::format("-DSDS_BINARY_DIR={}", bin_dir.generic_string()),
+      std::format("-DSDS_PROJECT_VERSION={}", project_version),
+    };
+    if (configured_version) {
+      args.push_back(std::format("-DSDS_CONFIGURED_VERSION={}", *configured_version));
+    }
+    args.emplace_back("-P");
+    args.push_back(script_path.generic_string());
+
+    std::error_code ec;
+    boost::process::v1::child child(
+      cmake_exe.string(),
+      boost::process::v1::args(args),
+      env,
+      boost::process::v1::std_out > boost::process::v1::null,
+      boost::process::v1::std_err > boost::process::v1::null,
+      ec
+    );
+    EXPECT_FALSE(ec) << ec.message();
+    if (ec) {
+      return {};
+    }
+    child.wait(ec);
+    EXPECT_FALSE(ec) << ec.message();
+    EXPECT_EQ(child.exit_code(), 0);
+
+    const auto header = read_text_file(bin_dir / "generated" / "sds_build_info.h");
+    const auto version = extract_header_macro_string(header, "SDS_BUILD_VERSION");
+    EXPECT_TRUE(version.has_value());
+    return version.value_or("");
+  };
+
+  // Repo VERSION.txt file is used when env overrides are unset or empty, before SDS_PROJECT_VERSION.
+  const auto tmp_version_path = src_dir / "VERSION.txt";
+  ASSERT_TRUE(fs::copy_file(repo_version_path, tmp_version_path, fs::copy_options::overwrite_existing));
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.1.2");
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", "", ""), "0.1.2");
+
+  // Whitespace in VERSION.txt is trimmed before validation.
+  {
+    std::ofstream out(tmp_version_path, std::ios::binary | std::ios::trunc);
+    out << "  0.1.2 \r\n";
+  }
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.1.2");
+
+  // Precedence: ENV{SDS_BUILD_VERSION} > ENV{BUILD_VERSION} > SDS_CONFIGURED_VERSION > VERSION.txt > SDS_PROJECT_VERSION.
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", "9.8.7", "v2026.1.1", "0.2.0"), "9.8.7");
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, "v2026.1217.120000", "0.2.0"), "2026.1217.120000");
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt, "0.2.0"), "0.2.0");
+
+  // Invalid VERSION.txt or directory named VERSION.txt falls back cleanly to SDS_PROJECT_VERSION.
+  {
+    std::ofstream out(tmp_version_path, std::ios::binary | std::ios::trunc);
+    out << "-invalid-version\n";
+  }
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.0.0-deadbeef");
+
+  std::error_code ec;
+  ASSERT_TRUE(fs::remove(tmp_version_path, ec));
+  ASSERT_FALSE(ec);
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.0.0-deadbeef");
+
+  ASSERT_TRUE(fs::create_directory(tmp_version_path, ec));
+  ASSERT_FALSE(ec);
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.0.0-deadbeef");
+  fs::remove_all(tmp_version_path, ec);
 }
 
 TEST_F(SdsBuildInfoServerTest, EmitsBuildInfoOnlyOverPairedHttps) {

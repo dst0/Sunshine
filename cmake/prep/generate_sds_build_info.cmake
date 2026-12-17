@@ -1,4 +1,4 @@
-# Generate ${SDS_BINARY_DIR}/generated/sds_build_info.h from env/git metadata.
+# Generate ${SDS_BINARY_DIR}/generated/sds_build_info.h from env/VERSION.txt/git metadata.
 # Usable both via include() at configure time and via `cmake -P` at build time.
 # Note: CMake regexes do not support `{m,n}` quantifiers, so length bounds are checked explicitly.
 
@@ -124,6 +124,12 @@ if(_sds_build_version STREQUAL ""
 endif()
 if(_sds_build_version STREQUAL "" AND NOT "${_sds_configured_version}" STREQUAL "")
     _sds_validate_version(_sds_build_version "${_sds_configured_version}")
+endif()
+if(_sds_build_version STREQUAL ""
+        AND EXISTS "${_sds_source_dir}/VERSION.txt"
+        AND NOT IS_DIRECTORY "${_sds_source_dir}/VERSION.txt")
+    file(READ "${_sds_source_dir}/VERSION.txt" _sds_version_file LIMIT 128)
+    _sds_validate_version(_sds_build_version "${_sds_version_file}")
 endif()
 if(_sds_build_version STREQUAL "" AND NOT "${_sds_project_version}" STREQUAL "")
     _sds_validate_version(_sds_build_version "${_sds_project_version}")

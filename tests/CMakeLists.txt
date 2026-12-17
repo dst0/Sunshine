@@ -106,6 +106,7 @@ set(TEST_DEFINITIONS)  # list will be appended as needed
 list(APPEND TEST_DEFINITIONS SUNSHINE_TESTS)
 list(APPEND TEST_DEFINITIONS SUNSHINE_SOURCE_DIR="${SUNSHINE_TEST_SOURCE_DIR}")
 list(APPEND TEST_DEFINITIONS SUNSHINE_TEST_BIN_DIR="${SUNSHINE_TEST_RUNTIME_DIR}")
+list(APPEND TEST_DEFINITIONS SUNSHINE_CMAKE_COMMAND="${CMAKE_COMMAND}")
 if(SUNSHINE_ENABLE_TRAY)
     list(APPEND TEST_DEFINITIONS TRAY_ENABLE_TEST_HOOKS)
 endif()
@@ -206,9 +207,11 @@ add_executable(${PROJECT_NAME}
 # Preserve repository-relative paths for source and installed-test layouts.
 # Using configure_file ensures files are copied when they change between builds
 set(INTEGRATION_TEST_FILES
+    "VERSION.txt"
     "cmake/compile_definitions/macos.cmake"
     "cmake/dependencies/Boost_Sunshine.cmake"
     "cmake/macros/common.cmake"
+    "cmake/prep/generate_sds_build_info.cmake"
     "cmake/prep/options.cmake"
     "package-lock.cmake"
     "packaging/linux/Arch/PKGBUILD"
