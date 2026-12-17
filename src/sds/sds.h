@@ -274,7 +274,16 @@ namespace sds {
   );
 
   /**
-   * @brief True when the host GPU lossless encoder supports direct DMA-BUF zero-copy for this session.
+   * @brief Zero-copy non-blocking Windows D3D11 shared-texture submission for SDLL v1 lossless video streaming.
+   */
+  void submit_lossless_d3d11_frame(
+    std::shared_ptr<const void> owner,
+    const lossless::d3d11_frame_t &frame,
+    std::uint64_t capture_ts_us
+  );
+
+  /**
+   * @brief True when the host GPU lossless encoder supports direct GPU zero-copy for this session.
    */
   bool lossless_zero_copy_supported();
 
@@ -282,6 +291,11 @@ namespace sds {
    * @brief True when the lossless worker hit a DMA-BUF encode error and capture should fall back to RAM.
    */
   bool lossless_dmabuf_failed();
+
+  /**
+   * @brief True when the lossless worker hit a D3D11 shared-texture encode error and capture should fall back to RAM.
+   */
+  bool lossless_d3d11_failed();
 
   /**
    * @brief Check whether the active SDLL v1 client requested client-side hardware cursor rendering.

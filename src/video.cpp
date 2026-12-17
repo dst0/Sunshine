@@ -3722,32 +3722,39 @@ namespace video {
     refresh_cursor_source();
     bool need_cursor_refresh = false;
 
-#ifdef SUNSHINE_BUILD_WAYLAND
-    bool use_dmabuf_capture = (config::sds.lossless_zero_copy != "disabled") &&
-                              (platf::active_display_backend() == "wayland") &&
-                              sds::lossless_zero_copy_supported();
-    bool logged_dmabuf_active = false;
-    bool logged_dmabuf_fallback = false;
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(_WIN32)
+  #ifdef SUNSHINE_BUILD_WAYLAND
+    bool use_zero_copy_capture = (config::sds.lossless_zero_copy != "disabled") &&
+                                 (platf::active_display_backend() == "wayland") &&
+                                 sds::lossless_zero_copy_supported();
+  #else
+    bool use_zero_copy_capture = (config::sds.lossless_zero_copy != "disabled") &&
+                                 sds::lossless_zero_copy_supported();
+  #endif
+    bool logged_zero_copy_active = false;
+    bool logged_zero_copy_fallback = false;
     const auto fallback_to_ram = [&](std::string_view reason) {
-      use_dmabuf_capture = false;
-      if (!logged_dmabuf_fallback) {
-        logged_dmabuf_fallback = true;
-        BOOST_LOG(warning) << "SDLL zero-copy DMA-BUF fallback to RAM capture: " << reason;
+      use_zero_copy_capture = false;
+      if (!logged_zero_copy_fallback) {
+        logged_zero_copy_fallback = true;
+        BOOST_LOG(warning) << "SDLL zero-copy fallback to RAM capture: " << reason;
       }
     };
 #endif
 
     while (!shutdown_event->peek()) {
 #ifdef SUNSHINE_BUILD_WAYLAND
-      const platf::mem_type_e capture_mem = use_dmabuf_capture ? platf::mem_type_e::vulkan : platf::mem_type_e::system;
+      const platf::mem_type_e capture_mem = use_zero_copy_capture ? platf::mem_type_e::vulkan : platf::mem_type_e::system;
+#elif defined(_WIN32)
+      const platf::mem_type_e capture_mem = use_zero_copy_capture ? platf::mem_type_e::dxgi : platf::mem_type_e::system;
 #else
       const platf::mem_type_e capture_mem = platf::mem_type_e::system;
 #endif
       refresh_displays(capture_mem, display_names, display_p);
       if (display_names.empty()) {
-#ifdef SUNSHINE_BUILD_WAYLAND
-        if (use_dmabuf_capture) {
-          fallback_to_ram("no displays reported for vulkan mem_type");
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(_WIN32)
+        if (use_zero_copy_capture) {
+          fallback_to_ram("no displays reported for VRAM mem_type");
           continue;
         }
 #endif
@@ -3765,9 +3772,9 @@ namespace video {
 
       auto disp = platf::display(capture_mem, display_names[display_p], config);
       if (!disp) {
-#ifdef SUNSHINE_BUILD_WAYLAND
-        if (use_dmabuf_capture) {
-          fallback_to_ram("failed to open Wayland vulkan display");
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(_WIN32)
+        if (use_zero_copy_capture) {
+          fallback_to_ram("failed to open VRAM zero-copy display");
           continue;
         }
 #endif
@@ -3803,12 +3810,12 @@ namespace video {
 
         if (frame_captured && img) {
 #ifdef SUNSHINE_BUILD_WAYLAND
-          if (use_dmabuf_capture && sds::lossless_dmabuf_failed()) {
+          if (use_zero_copy_capture && sds::lossless_dmabuf_failed()) {
             fallback_to_ram("GPU DMA-BUF encode failed");
             artificial_reinit = true;
             return false;
           }
-          if (use_dmabuf_capture && img->is_vram_only) {
+          if (use_zero_copy_capture && img->is_vram_only) {
             auto *desc = dynamic_cast<egl::img_descriptor_t *>(img.get());
             if (desc && desc->sd.fds[0] >= 0 && desc->sd.width > 0 && desc->sd.height > 0 && desc->sd.pitches[0] >= static_cast<std::uint32_t>(desc->sd.width) * 4u && (desc->sd.fourcc == DRM_FORMAT_XRGB8888 || desc->sd.fourcc == DRM_FORMAT_ARGB8888)) {
               struct stat st {};
@@ -3834,8 +3841,8 @@ namespace video {
               frame.dev = dev;
               frame.ino = ino;
 
-              if (!logged_dmabuf_active) {
-                logged_dmabuf_active = true;
+              if (!logged_zero_copy_active) {
+                logged_zero_copy_active = true;
                 BOOST_LOG(info) << "SDLL zero-copy DMA-BUF path active (device "
                                 << platf::resolve_render_device()
                                 << ", modifier 0x" << std::hex << desc->sd.modifier << std::dec << ")";
@@ -3857,6 +3864,49 @@ namespace video {
               return false;
             }
           } else
+#elif defined(_WIN32)
+          if (use_zero_copy_capture && sds::lossless_d3d11_failed()) {
+            fallback_to_ram("GPU D3D11 shared-texture encode failed");
+            artificial_reinit = true;
+            return false;
+          }
+          if (use_zero_copy_capture && img->is_vram_only) {
+            platf::d3d11_shared_img_t shared_img;
+            if (platf::get_d3d11_shared_img(*img, shared_img) && (shared_img.rotation == 0 || shared_img.rotation == 1) && shared_img.width == disp->width && shared_img.height == disp->height) {
+              sds::lossless::d3d11_frame_t frame;
+              frame.shared_handle = shared_img.shared_handle;
+              frame.img_id = shared_img.img_id;
+              frame.tex_key = shared_img.tex_key;
+              frame.adapter_luid = shared_img.adapter_luid;
+              frame.display_gen = shared_img.display_gen;
+              frame.dxgi_format = shared_img.dxgi_format;
+              frame.width = shared_img.width;
+              frame.height = shared_img.height;
+              frame.inv_sdr_white_scale = shared_img.inv_sdr_white_scale;
+
+              if (!logged_zero_copy_active) {
+                logged_zero_copy_active = true;
+                BOOST_LOG(info) << "SDLL zero-copy D3D11 path active (format "
+                                << shared_img.dxgi_format << ", "
+                                << shared_img.width << "x" << shared_img.height << ")";
+              }
+              const auto tp = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
+              const auto ts = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count();
+              // Safety: lossless_image_pool_t::pull() only reuses slots when use_count()==1
+              // (preceded by an acquire fence), and ~img_d3d_t() closes encoder_texture_handle
+              // only after the last shared_ptr owner (the lossless stream worker) releases it.
+              sds::submit_lossless_d3d11_frame(
+                std::shared_ptr<const void>(img),
+                frame,
+                static_cast<std::uint64_t>(ts)
+              );
+              platf::enable_mouse_keys();
+            } else {
+              fallback_to_ram("incompatible D3D11 shared surface");
+              artificial_reinit = true;
+              return false;
+            }
+          } else
 #endif
             if (!img->is_vram_only && img->data && img->pixel_pitch == 4 && img->width > 0 && img->height > 0 && img->row_pitch >= img->width * 4) {
             const auto tp = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
@@ -3871,9 +3921,9 @@ namespace video {
             );
             platf::enable_mouse_keys();
           } else if (!logged_bad_frame) {
-#ifdef SUNSHINE_BUILD_WAYLAND
-            if (use_dmabuf_capture) {
-              fallback_to_ram("unexpected non-DMA-BUF frame on VRAM capture");
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(_WIN32)
+            if (use_zero_copy_capture) {
+              fallback_to_ram("unexpected non-VRAM frame on zero-copy capture");
               artificial_reinit = true;
               return false;
             }
@@ -3899,9 +3949,9 @@ namespace video {
       pool.clear();
       disp.reset();
 
-#ifdef SUNSHINE_BUILD_WAYLAND
-      if (use_dmabuf_capture && status == platf::capture_e::capture_error && !shutdown_event->peek()) {
-        fallback_to_ram("Wayland VRAM capture reported SHM/capture error");
+#if defined(SUNSHINE_BUILD_WAYLAND) || defined(_WIN32)
+      if (use_zero_copy_capture && status == platf::capture_e::capture_error && !shutdown_event->peek()) {
+        fallback_to_ram("VRAM capture reported capture error");
         status = platf::capture_e::reinit;
       }
 #endif

@@ -242,6 +242,22 @@ namespace platf::dxgi {
   }
 
   int wgc_capture_t::set_cursor_visible(bool x) {
+    if (!capture_session) {
+      return -1;
+    }
+    static const bool cursor_capture_toggle_supported = []() {
+      try {
+        return winrt::ApiInformation::IsPropertyPresent(
+          L"Windows.Graphics.Capture.GraphicsCaptureSession",
+          L"IsCursorCaptureEnabled"
+        );
+      } catch (winrt::hresult_error &) {
+        return false;
+      }
+    }();
+    if (!cursor_capture_toggle_supported) {
+      return -1;
+    }
     try {
       if (capture_session.IsCursorCaptureEnabled() != x) {
         capture_session.IsCursorCaptureEnabled(x);
@@ -268,7 +284,12 @@ namespace platf::dxgi {
     HRESULT status;
     texture2d_t src;
     uint64_t frame_qpc;
-    dup.set_cursor_visible(cursor_visible);
+    if (dup.set_cursor_visible(cursor_visible) != 0 && !cursor_visible) {
+      static std::once_flag wgc_ram_cursor_hide_warn_flag;
+      std::call_once(wgc_ram_cursor_hide_warn_flag, []() {
+        BOOST_LOG(warning) << "WGC IsCursorCaptureEnabled(false) unsupported; captured frames may include OS cursor"sv;
+      });
+    }
     auto capture_status = dup.next_frame(timeout, &src, frame_qpc);
     if (capture_status != capture_e::ok) {
       return capture_status;

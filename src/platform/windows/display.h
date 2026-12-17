@@ -648,7 +648,14 @@ namespace platf::dxgi {
      */
     std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device(pix_fmt_e pix_fmt) override;
 
+    static std::uint64_t allocate_display_gen() {
+      static std::atomic<std::uint64_t> next_gen {1};
+      return next_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+
     std::atomic<uint32_t> next_image_id;  ///< Next image ID.
+    std::uint64_t display_gen {allocate_display_gen()};  ///< Monotonic display capture session ID.
+    float sdr_white_level_scale {1.0f};  ///< Cached Windows SDR white level multiplier for active output.
   };
 
   /**

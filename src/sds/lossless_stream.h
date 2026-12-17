@@ -148,6 +148,15 @@ namespace sds::lossless {
     );
 
     /**
+     * @brief Zero-copy latest-frame-wins Windows D3D11 shared-texture submission holding a shared frame owner.
+     */
+    void submit_d3d11_frame(
+      std::shared_ptr<const void> owner,
+      const d3d11_frame_t &frame,
+      std::uint64_t capture_ts_us
+    );
+
+    /**
      * @brief True if the session requested CPU-only lossless encoding.
      */
     [[nodiscard]] bool prefers_cpu() const;
@@ -157,6 +166,13 @@ namespace sds::lossless {
      */
     [[nodiscard]] bool dmabuf_failed() const {
       return dmabuf_failed_.load(std::memory_order_acquire);
+    }
+
+    /**
+     * @brief True if a D3D11 shared-texture encode failed so capture should fall back to RAM for this session.
+     */
+    [[nodiscard]] bool d3d11_failed() const {
+      return d3d11_failed_.load(std::memory_order_acquire);
     }
 
     /**
@@ -286,6 +302,7 @@ namespace sds::lossless {
     std::atomic_bool client_cursor_requested_ {false};
     std::atomic_uint64_t cursor_generation_ {0};
     std::atomic_bool dmabuf_failed_ {false};
+    std::atomic_bool d3d11_failed_ {false};
 
     mutable std::mutex config_mutex_;
     std::string session_cert_;
@@ -306,6 +323,8 @@ namespace sds::lossless {
       std::uint64_t ts_us = 0;
       bool is_dmabuf = false;
       dmabuf_frame_t dmabuf {};
+      bool is_d3d11 = false;
+      d3d11_frame_t d3d11 {};
 
       [[nodiscard]] bool valid() const {
         if (is_dmabuf) {
@@ -314,6 +333,13 @@ namespace sds::lossless {
                  w > 0 &&
                  h > 0 &&
                  dmabuf.pitches[0] >= static_cast<std::uint32_t>(w) * 4u;
+        }
+        if (is_d3d11) {
+          return owner != nullptr &&
+                 d3d11.shared_handle != nullptr &&
+                 d3d11.tex_key != nullptr &&
+                 w > 0 &&
+                 h > 0;
         }
         return bgra != nullptr && w > 0 && h > 0 && stride >= w * 4;
       }
@@ -327,8 +353,12 @@ namespace sds::lossless {
         ts_us = 0;
         is_dmabuf = false;
         dmabuf = dmabuf_frame_t {};
+        is_d3d11 = false;
+        d3d11 = d3d11_frame_t {};
       }
     };
+
+    void enqueue_frame(frame_ref_t &&next);
 
     mutable std::mutex slot_mutex_;
     std::condition_variable slot_cv_;
