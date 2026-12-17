@@ -2374,3 +2374,22 @@ namespace platf::dxgi {
     return 0;
   }
 }  // namespace platf::dxgi
+
+namespace platf {
+  bool get_d3d11_shared_img(const img_t &img, d3d11_shared_img_t &out) {
+    out = d3d11_shared_img_t {};
+    const auto *d3d_img = dynamic_cast<const dxgi::img_d3d_t *>(&img);
+    if (!d3d_img || !d3d_img->is_vram_only || d3d_img->blank ||
+        !d3d_img->capture_texture || !d3d_img->encoder_texture_handle ||
+        d3d_img->width <= 0 || d3d_img->height <= 0) {
+      return false;
+    }
+    out.shared_handle = static_cast<void *>(d3d_img->encoder_texture_handle);
+    out.img_id = d3d_img->id;
+    out.tex_key = static_cast<const void *>(d3d_img->capture_texture.get());
+    out.dxgi_format = static_cast<std::uint32_t>(d3d_img->format);
+    out.width = d3d_img->width;
+    out.height = d3d_img->height;
+    return true;
+  }
+}  // namespace platf

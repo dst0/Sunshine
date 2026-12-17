@@ -1965,7 +1965,218 @@ namespace platf {
     return true;
   }
 
+  namespace {
+    class win32_cursor_shape_source_t final: public cursor_shape_source_t {
+    public:
+      bool poll(cursor_shape_t &out) override {
+        CURSORINFO ci {};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci)) {
+          const auto now = std::chrono::steady_clock::now();
+          if (!desktop_synced_once_ || (now - last_desktop_sync_) >= std::chrono::seconds(1)) {
+            desktop_synced_once_ = true;
+            last_desktop_sync_ = now;
+            syncThreadDesktop();
+          }
+          ci = CURSORINFO {};
+          ci.cbSize = sizeof(ci);
+          if (!GetCursorInfo(&ci)) {
+            return false;
+          }
+        }
+
+        const bool visible = ((ci.flags & CURSOR_SHOWING) != 0u) && (ci.hCursor != nullptr);
+        if (!visible) {
+          if (has_last_ && !last_visible_) {
+            out = last_;
+            return true;
+          }
+          const std::uint32_t next_serial = bump_serial();
+          last_ = cursor_shape_t {};
+          last_.serial = next_serial;
+          last_.visible = false;
+          last_visible_ = false;
+          last_hcursor_ = nullptr;
+          has_last_ = true;
+          out = last_;
+          return true;
+        }
+
+        if (has_last_ && last_visible_ && ci.hCursor == last_hcursor_) {
+          out = last_;
+          return true;
+        }
+
+        ICONINFO ii {};
+        if (!GetIconInfo(ci.hCursor, &ii)) {
+          return false;
+        }
+        auto icon_guard = util::fail_guard([&ii]() {
+          if (ii.hbmColor) {
+            DeleteObject(ii.hbmColor);
+          }
+          if (ii.hbmMask) {
+            DeleteObject(ii.hbmMask);
+          }
+        });
+
+        HDC hdc = GetDC(nullptr);
+        if (!hdc) {
+          return false;
+        }
+        auto dc_guard = util::fail_guard([hdc]() {
+          ReleaseDC(nullptr, hdc);
+        });
+
+        const std::uint32_t next_serial = peek_next_serial();
+        cursor_shape_t candidate;
+
+        if (ii.hbmColor != nullptr) {
+          BITMAP color_bm {};
+          if (GetObjectW(ii.hbmColor, sizeof(color_bm), &color_bm) == 0) {
+            return false;
+          }
+          const int raw_w = color_bm.bmWidth;
+          const int raw_h = color_bm.bmHeight < 0 ? -color_bm.bmHeight : color_bm.bmHeight;
+          if (raw_w <= 0 || raw_h <= 0) {
+            return false;
+          }
+
+          BITMAPINFO color_bi {};
+          color_bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+          color_bi.bmiHeader.biWidth = raw_w;
+          color_bi.bmiHeader.biHeight = -raw_h;  // Top-down BGRA DIB
+          color_bi.bmiHeader.biPlanes = 1;
+          color_bi.bmiHeader.biBitCount = 32;
+          color_bi.bmiHeader.biCompression = BI_RGB;
+
+          const int color_stride = raw_w * 4;
+          std::vector<std::uint8_t> color_buf(static_cast<std::size_t>(color_stride) * static_cast<std::size_t>(raw_h));
+          if (GetDIBits(hdc, ii.hbmColor, 0, static_cast<UINT>(raw_h), color_buf.data(), &color_bi, DIB_RGB_COLORS) == 0) {
+            return false;
+          }
+
+          const int crop_w = std::min(raw_w, static_cast<int>(cursor_shape_t::max_dim));
+          const int crop_h = std::min(raw_h, static_cast<int>(cursor_shape_t::max_dim));
+          std::vector<std::uint8_t> mask_buf;
+          int mask_stride = 0;
+          if (!win32_color_cursor_has_alpha(color_buf.data(), color_stride, crop_w, crop_h) && ii.hbmMask != nullptr) {
+            BITMAP mask_bm {};
+            if (GetObjectW(ii.hbmMask, sizeof(mask_bm), &mask_bm) != 0) {
+              const int mask_w = mask_bm.bmWidth;
+              const int mask_h = mask_bm.bmHeight < 0 ? -mask_bm.bmHeight : mask_bm.bmHeight;
+              if (mask_w >= crop_w && mask_h >= crop_h) {
+                mask_stride = ((mask_w + 31) / 32) * 4;
+                struct {
+                  BITMAPINFOHEADER bmiHeader;
+                  RGBQUAD bmiColors[2];
+                } mask_bi {};
+                mask_bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                mask_bi.bmiHeader.biWidth = mask_w;
+                mask_bi.bmiHeader.biHeight = -mask_h;  // Top-down 1-bpp AND mask
+                mask_bi.bmiHeader.biPlanes = 1;
+                mask_bi.bmiHeader.biBitCount = 1;
+                mask_bi.bmiHeader.biCompression = BI_RGB;
+
+                mask_buf.resize(static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(mask_h));
+                if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(mask_h), mask_buf.data(), reinterpret_cast<BITMAPINFO *>(&mask_bi), DIB_RGB_COLORS) == 0) {
+                  mask_buf.clear();
+                  mask_stride = 0;
+                }
+              }
+            }
+          }
+
+          cursor_shape_from_win32_color(
+            color_buf.data(),
+            color_stride,
+            mask_buf.empty() ? nullptr : mask_buf.data(),
+            mask_stride,
+            raw_w,
+            raw_h,
+            static_cast<int>(ii.xHotspot),
+            static_cast<int>(ii.yHotspot),
+            next_serial,
+            candidate
+          );
+        } else {
+          if (ii.hbmMask == nullptr) {
+            return false;
+          }
+          BITMAP mask_bm {};
+          if (GetObjectW(ii.hbmMask, sizeof(mask_bm), &mask_bm) == 0) {
+            return false;
+          }
+          const int raw_w = mask_bm.bmWidth;
+          const int total_h = mask_bm.bmHeight < 0 ? -mask_bm.bmHeight : mask_bm.bmHeight;
+          const int raw_h = total_h / 2;
+          if (raw_w <= 0 || raw_h <= 0 || (total_h % 2) != 0) {
+            return false;
+          }
+
+          const int mask_stride = ((raw_w + 31) / 32) * 4;
+          struct {
+            BITMAPINFOHEADER bmiHeader;
+            RGBQUAD bmiColors[2];
+          } mask_bi {};
+          mask_bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+          mask_bi.bmiHeader.biWidth = raw_w;
+          mask_bi.bmiHeader.biHeight = -total_h;  // Top-down: AND mask then XOR mask
+          mask_bi.bmiHeader.biPlanes = 1;
+          mask_bi.bmiHeader.biBitCount = 1;
+          mask_bi.bmiHeader.biCompression = BI_RGB;
+
+          std::vector<std::uint8_t> mask_buf(static_cast<std::size_t>(mask_stride) * static_cast<std::size_t>(total_h));
+          if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(total_h), mask_buf.data(), reinterpret_cast<BITMAPINFO *>(&mask_bi), DIB_RGB_COLORS) == 0) {
+            return false;
+          }
+
+          const std::uint8_t *and_mask = mask_buf.data();
+          const std::uint8_t *xor_mask = mask_buf.data() + static_cast<std::size_t>(raw_h) * static_cast<std::size_t>(mask_stride);
+          cursor_shape_from_win32_monochrome(
+            and_mask,
+            xor_mask,
+            mask_stride,
+            raw_w,
+            raw_h,
+            static_cast<int>(ii.xHotspot),
+            static_cast<int>(ii.yHotspot),
+            next_serial,
+            candidate
+          );
+        }
+
+        serial_ = next_serial;
+        last_ = std::move(candidate);
+        last_visible_ = true;
+        last_hcursor_ = ci.hCursor;
+        has_last_ = true;
+        out = last_;
+        return true;
+      }
+
+    private:
+      [[nodiscard]] std::uint32_t peek_next_serial() const {
+        std::uint32_t s = serial_ + 1u;
+        return s == 0u ? 1u : s;
+      }
+
+      std::uint32_t bump_serial() {
+        serial_ = peek_next_serial();
+        return serial_;
+      }
+
+      std::uint32_t serial_ {0};
+      bool has_last_ {false};
+      bool last_visible_ {false};
+      HCURSOR last_hcursor_ {nullptr};
+      cursor_shape_t last_ {};
+      bool desktop_synced_once_ {false};
+      std::chrono::steady_clock::time_point last_desktop_sync_ {};
+    };
+  }  // namespace
+
   std::unique_ptr<cursor_shape_source_t> make_cursor_shape_source() {
-    return nullptr;
+    return std::make_unique<win32_cursor_shape_source_t>();
   }
 }  // namespace platf

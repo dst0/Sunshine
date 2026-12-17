@@ -567,6 +567,29 @@ namespace platf {
     virtual ~img_t() = default;
   };
 
+#ifdef _WIN32
+  /**
+   * @brief Borrowed shared D3D11 texture metadata extracted from a Windows VRAM capture image.
+   */
+  struct d3d11_shared_img_t {
+    void *shared_handle {nullptr};  ///< NT shared handle opened with ID3D11Device1::OpenSharedResource1.
+    std::uint32_t img_id {0};  ///< Stable capture image pool identifier.
+    const void *tex_key {nullptr};  ///< Capture texture pointer used to invalidate cache entries on recreation.
+    std::uint32_t dxgi_format {0};  ///< DXGI_FORMAT of the shared capture texture.
+    int width {0};  ///< Texture width in pixels.
+    int height {0};  ///< Texture height in pixels.
+  };
+
+  /**
+   * @brief Extract shared D3D11 texture metadata from a Windows VRAM capture image.
+   *
+   * @param img Captured frame image.
+   * @param[out] out Populated shared texture descriptor when `img` is a valid VRAM texture.
+   * @return `true` when `img` carries a usable shared D3D11 texture handle.
+   */
+  bool get_d3d11_shared_img(const img_t &img, d3d11_shared_img_t &out);
+#endif
+
   /**
    * @brief Host cursor sprite metadata and straight-alpha BGRA8 pixels.
    */
@@ -666,6 +689,216 @@ namespace platf {
         std::uint32_t argb = 0;
         std::memcpy(&argb, src_row + static_cast<std::size_t>(x) * 4u, sizeof(argb));
         unpremultiply_argb32_to_bgra(argb, force_opaque, dst_row + static_cast<std::size_t>(x) * 4u, any_visible);
+      }
+    }
+
+    out.visible = any_visible;
+    if (!any_visible) {
+      out.width = 0;
+      out.height = 0;
+      out.hot_x = 0;
+      out.hot_y = 0;
+      out.bgra.clear();
+    }
+  }
+
+  /**
+   * @brief Test whether a Win32 color cursor pixel buffer has any non-zero alpha byte in `w x h`.
+   *
+   * @param src Top-left 32-bpp BGRA pixel buffer (little-endian ARGB words).
+   * @param stride_bytes Source row pitch in bytes.
+   * @param w Cropped width in pixels.
+   * @param h Cropped height in pixels.
+   * @return `true` if at least one pixel has alpha != 0.
+   */
+  inline bool win32_color_cursor_has_alpha(
+    const std::uint8_t *src,
+    int stride_bytes,
+    int w,
+    int h
+  ) {
+    if (!src || w <= 0 || h <= 0 || stride_bytes < w * 4) {
+      return false;
+    }
+    for (int y = 0; y < h; ++y) {
+      const std::uint8_t *row = src + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride_bytes);
+      for (int x = 0; x < w; ++x) {
+        if (row[static_cast<std::size_t>(x) * 4u + 3u] != 0u) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * @brief Convert a Win32 color or masked-color cursor (`hbmColor` + optional 1-bpp AND `hbmMask`)
+   *        into a straight-alpha BGRA8 @ref cursor_shape_t.
+   *
+   * When any pixel in the cropped sprite has non-zero alpha, pixels are treated as premultiplied
+   * ARGB32 and converted via @ref cursor_shape_from_argb32. When all alpha bytes are zero (masked
+   * color cursor), alpha is derived from @p and_mask (bit 0 = opaque, bit 1 = transparent).
+   *
+   * @param color_src Top-left 32-bpp BGRA pixel buffer.
+   * @param color_stride_bytes Row pitch of @p color_src in bytes.
+   * @param and_mask Optional top-down 1-bpp AND mask bytes (MSB = leftmost pixel), or null.
+   * @param mask_stride_bytes Row pitch of @p and_mask in bytes.
+   * @param raw_w Source width in pixels.
+   * @param raw_h Source height in pixels.
+   * @param xhot Hotspot X offset in pixels.
+   * @param yhot Hotspot Y offset in pixels.
+   * @param serial Serial to record on @p out.
+   * @param[out] out Populated cursor shape.
+   */
+  inline void cursor_shape_from_win32_color(
+    const std::uint8_t *color_src,
+    int color_stride_bytes,
+    const std::uint8_t *and_mask,
+    int mask_stride_bytes,
+    int raw_w,
+    int raw_h,
+    int xhot,
+    int yhot,
+    std::uint32_t serial,
+    cursor_shape_t &out
+  ) {
+    out = cursor_shape_t {};
+    out.serial = serial;
+    const int w = std::clamp(raw_w, 0, static_cast<int>(cursor_shape_t::max_dim));
+    const int h = std::clamp(raw_h, 0, static_cast<int>(cursor_shape_t::max_dim));
+    if (w <= 0 || h <= 0 || !color_src || color_stride_bytes < w * 4) {
+      return;
+    }
+
+    if (win32_color_cursor_has_alpha(color_src, color_stride_bytes, w, h)) {
+      cursor_shape_from_argb32(color_src, color_stride_bytes, raw_w, raw_h, xhot, yhot, false, serial, out);
+      return;
+    }
+
+    const int min_mask_stride = (w + 7) / 8;
+    if (!and_mask || mask_stride_bytes < min_mask_stride) {
+      return;
+    }
+
+    out.width = static_cast<std::uint16_t>(w);
+    out.height = static_cast<std::uint16_t>(h);
+    out.hot_x = static_cast<std::uint16_t>(std::clamp(xhot, 0, w - 1));
+    out.hot_y = static_cast<std::uint16_t>(std::clamp(yhot, 0, h - 1));
+    out.bgra.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+
+    bool any_visible = false;
+    for (int y = 0; y < h; ++y) {
+      const std::uint8_t *src_row = color_src + static_cast<std::size_t>(y) * static_cast<std::size_t>(color_stride_bytes);
+      const std::uint8_t *mask_row = and_mask + static_cast<std::size_t>(y) * static_cast<std::size_t>(mask_stride_bytes);
+      std::uint8_t *dst_row = out.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
+      for (int x = 0; x < w; ++x) {
+        const bool masked_out = ((mask_row[x >> 3] >> (7 - (x & 7))) & 1u) != 0u;
+        std::uint8_t *dst_px = dst_row + static_cast<std::size_t>(x) * 4u;
+        if (masked_out) {
+          dst_px[0] = 0u;
+          dst_px[1] = 0u;
+          dst_px[2] = 0u;
+          dst_px[3] = 0u;
+        } else {
+          const std::uint8_t *src_px = src_row + static_cast<std::size_t>(x) * 4u;
+          dst_px[0] = src_px[0];
+          dst_px[1] = src_px[1];
+          dst_px[2] = src_px[2];
+          dst_px[3] = 0xFFu;
+          any_visible = true;
+        }
+      }
+    }
+
+    out.visible = any_visible;
+    if (!any_visible) {
+      out.width = 0;
+      out.height = 0;
+      out.hot_x = 0;
+      out.hot_y = 0;
+      out.bgra.clear();
+    }
+  }
+
+  /**
+   * @brief Convert a Win32 monochrome AND/XOR cursor mask pair into a straight-alpha BGRA8 @ref cursor_shape_t.
+   *
+   * Mask bit combinations:
+   * - `(AND=0, XOR=0)` -> opaque black `(0, 0, 0, 255)`
+   * - `(AND=0, XOR=1)` -> opaque white `(255, 255, 255, 255)`
+   * - `(AND=1, XOR=0)` -> transparent `(0, 0, 0, 0)`
+   * - `(AND=1, XOR=1)` -> screen invert fallback, rendered as opaque neutral gray `(128, 128, 128, 255)`
+   *
+   * @param and_mask Top-down 1-bpp AND mask bytes (MSB = leftmost pixel).
+   * @param xor_mask Top-down 1-bpp XOR mask bytes (MSB = leftmost pixel).
+   * @param mask_stride_bytes Row pitch of both masks in bytes.
+   * @param raw_w Source width in pixels.
+   * @param raw_h Source height in pixels.
+   * @param xhot Hotspot X offset in pixels.
+   * @param yhot Hotspot Y offset in pixels.
+   * @param serial Serial to record on @p out.
+   * @param[out] out Populated cursor shape.
+   */
+  inline void cursor_shape_from_win32_monochrome(
+    const std::uint8_t *and_mask,
+    const std::uint8_t *xor_mask,
+    int mask_stride_bytes,
+    int raw_w,
+    int raw_h,
+    int xhot,
+    int yhot,
+    std::uint32_t serial,
+    cursor_shape_t &out
+  ) {
+    out = cursor_shape_t {};
+    out.serial = serial;
+    const int w = std::clamp(raw_w, 0, static_cast<int>(cursor_shape_t::max_dim));
+    const int h = std::clamp(raw_h, 0, static_cast<int>(cursor_shape_t::max_dim));
+    const int min_mask_stride = (w + 7) / 8;
+    if (w <= 0 || h <= 0 || !and_mask || !xor_mask || mask_stride_bytes < min_mask_stride) {
+      return;
+    }
+
+    out.width = static_cast<std::uint16_t>(w);
+    out.height = static_cast<std::uint16_t>(h);
+    out.hot_x = static_cast<std::uint16_t>(std::clamp(xhot, 0, w - 1));
+    out.hot_y = static_cast<std::uint16_t>(std::clamp(yhot, 0, h - 1));
+    out.bgra.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+
+    bool any_visible = false;
+    for (int y = 0; y < h; ++y) {
+      const std::uint8_t *and_row = and_mask + static_cast<std::size_t>(y) * static_cast<std::size_t>(mask_stride_bytes);
+      const std::uint8_t *xor_row = xor_mask + static_cast<std::size_t>(y) * static_cast<std::size_t>(mask_stride_bytes);
+      std::uint8_t *dst_row = out.bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u;
+      for (int x = 0; x < w; ++x) {
+        const std::uint8_t bit = static_cast<std::uint8_t>(1u << (7 - (x & 7)));
+        const bool and_bit = (and_row[x >> 3] & bit) != 0u;
+        const bool xor_bit = (xor_row[x >> 3] & bit) != 0u;
+        std::uint8_t *dst_px = dst_row + static_cast<std::size_t>(x) * 4u;
+        if (!and_bit && !xor_bit) {
+          dst_px[0] = 0u;
+          dst_px[1] = 0u;
+          dst_px[2] = 0u;
+          dst_px[3] = 0xFFu;
+          any_visible = true;
+        } else if (!and_bit && xor_bit) {
+          dst_px[0] = 0xFFu;
+          dst_px[1] = 0xFFu;
+          dst_px[2] = 0xFFu;
+          dst_px[3] = 0xFFu;
+          any_visible = true;
+        } else if (and_bit && !xor_bit) {
+          dst_px[0] = 0u;
+          dst_px[1] = 0u;
+          dst_px[2] = 0u;
+          dst_px[3] = 0u;
+        } else {
+          dst_px[0] = 0x80u;
+          dst_px[1] = 0x80u;
+          dst_px[2] = 0x80u;
+          dst_px[3] = 0xFFu;
+          any_visible = true;
+        }
       }
     }
 

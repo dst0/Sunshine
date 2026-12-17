@@ -242,6 +242,22 @@ namespace platf::dxgi {
   }
 
   int wgc_capture_t::set_cursor_visible(bool x) {
+    if (!capture_session) {
+      return -1;
+    }
+    static const bool cursor_capture_toggle_supported = []() {
+      try {
+        return winrt::ApiInformation::IsPropertyPresent(
+          L"Windows.Graphics.Capture.GraphicsCaptureSession",
+          L"IsCursorCaptureEnabled"
+        );
+      } catch (winrt::hresult_error &) {
+        return false;
+      }
+    }();
+    if (!cursor_capture_toggle_supported) {
+      return -1;
+    }
     try {
       if (capture_session.IsCursorCaptureEnabled() != x) {
         capture_session.IsCursorCaptureEnabled(x);

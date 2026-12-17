@@ -98,6 +98,10 @@ namespace sds::lossless {
         return large_ != nullptr && large_->supports_dmabuf();
       }
 
+      bool supports_d3d11_shared() const override {
+        return large_ != nullptr && large_->supports_d3d11_shared();
+      }
+
       void reset() override {
         cpu_.reset();
         if (large_) {
@@ -238,6 +242,34 @@ namespace sds::lossless {
         }
         const bool need_keyframe = force_keyframe || !large_ref_valid_;
         const bool ok = large_->encode_frame_dmabuf(
+          frame,
+          frame_id,
+          capture_ts_us,
+          hash_algo,
+          need_keyframe,
+          out_packet,
+          out_stats
+        );
+        // Reset CPU reference so any later RAM-path frame starts with a fresh keyframe.
+        cpu_.reset();
+        large_ref_valid_ = ok;
+        return ok;
+      }
+
+      bool encode_frame_d3d11(
+        const d3d11_frame_t &frame,
+        std::uint64_t frame_id,
+        std::uint64_t capture_ts_us,
+        hash_algo_e hash_algo,
+        bool force_keyframe,
+        std::vector<std::uint8_t> &out_packet,
+        encode_stats_t *out_stats
+      ) override {
+        if (!large_ || !large_->supports_d3d11_shared()) {
+          return false;
+        }
+        const bool need_keyframe = force_keyframe || !large_ref_valid_;
+        const bool ok = large_->encode_frame_d3d11(
           frame,
           frame_id,
           capture_ts_us,
@@ -441,12 +473,14 @@ namespace sds::lossless {
     hash_algo_.store(static_cast<std::uint8_t>(hash_algo), std::memory_order_release);
     force_keyframe_.store(true, std::memory_order_release);
     dmabuf_failed_.store(false, std::memory_order_release);
+    d3d11_failed_.store(false, std::memory_order_release);
   }
 
   void lossless_stream_t::set_active(bool active) {
     const bool prev = active_.exchange(active, std::memory_order_acq_rel);
     if (!prev && active) {
       dmabuf_failed_.store(false, std::memory_order_release);
+      d3d11_failed_.store(false, std::memory_order_release);
     }
     if (prev && !active) {
       session_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -635,6 +669,20 @@ namespace sds::lossless {
     submit_bgra_frame_shared(std::move(owned), ptr, static_cast<int>(row_bytes), width, height, capture_ts_us);
   }
 
+  void lossless_stream_t::enqueue_frame(frame_ref_t &&next) {
+    frame_ref_t displaced;
+    {
+      std::lock_guard lock {slot_mutex_};
+      if (stopping_) {
+        return;
+      }
+      std::swap(displaced, pending_frame_);
+      pending_frame_ = std::move(next);
+      has_pending_ = true;
+    }
+    slot_cv_.notify_one();
+  }
+
   void lossless_stream_t::submit_bgra_frame_shared(
     std::shared_ptr<const void> owner,
     const std::uint8_t *bgra,
@@ -657,18 +705,7 @@ namespace sds::lossless {
     next.w = width;
     next.h = height;
     next.ts_us = capture_ts_us;
-
-    frame_ref_t displaced;
-    {
-      std::lock_guard lock {slot_mutex_};
-      if (stopping_) {
-        return;
-      }
-      std::swap(displaced, pending_frame_);
-      pending_frame_ = std::move(next);
-      has_pending_ = true;
-    }
-    slot_cv_.notify_one();
+    enqueue_frame(std::move(next));
   }
 
   void lossless_stream_t::submit_dmabuf_frame(
@@ -690,18 +727,29 @@ namespace sds::lossless {
     next.ts_us = capture_ts_us;
     next.is_dmabuf = true;
     next.dmabuf = frame;
+    enqueue_frame(std::move(next));
+  }
 
-    frame_ref_t displaced;
-    {
-      std::lock_guard lock {slot_mutex_};
-      if (stopping_) {
-        return;
-      }
-      std::swap(displaced, pending_frame_);
-      pending_frame_ = std::move(next);
-      has_pending_ = true;
+  void lossless_stream_t::submit_d3d11_frame(
+    std::shared_ptr<const void> owner,
+    const d3d11_frame_t &frame,
+    std::uint64_t capture_ts_us
+  ) {
+    if (!active_.load(std::memory_order_acquire)) {
+      return;
     }
-    slot_cv_.notify_one();
+    if (!owner || !frame.shared_handle || !frame.tex_key || frame.width <= 0 || frame.height <= 0 || frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM) {
+      return;
+    }
+
+    frame_ref_t next;
+    next.owner = std::move(owner);
+    next.w = frame.width;
+    next.h = frame.height;
+    next.ts_us = capture_ts_us;
+    next.is_d3d11 = true;
+    next.d3d11 = frame;
+    enqueue_frame(std::move(next));
   }
 
   bool lossless_stream_t::prefers_cpu() const {
@@ -987,6 +1035,23 @@ namespace sds::lossless {
           }
           if (!encoded) {
             dmabuf_failed_.store(true, std::memory_order_release);
+          }
+        } else if (work_frame_.is_d3d11) {
+          if (local_enc->supports_d3d11_shared()) {
+            encoded = local_enc->encode_frame_d3d11(
+              work_frame_.d3d11,
+              next_fid,
+              work_frame_.ts_us,
+              algo,
+              keyframe,
+              packet_buf_,
+              &encode_stats
+            );
+          } else {
+            encoded = false;
+          }
+          if (!encoded) {
+            d3d11_failed_.store(true, std::memory_order_release);
           }
         } else {
           encoded = local_enc->encode_frame(

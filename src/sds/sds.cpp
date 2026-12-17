@@ -3100,6 +3100,16 @@ namespace sds {
         }
       }
 
+      void submit_lossless_d3d11(
+        std::shared_ptr<const void> owner,
+        const lossless::d3d11_frame_t &frame,
+        std::uint64_t capture_ts_us
+      ) {
+        if (!shut_down_.load(std::memory_order_acquire) && lossless_stream_) {
+          lossless_stream_->submit_d3d11_frame(std::move(owner), frame, capture_ts_us);
+        }
+      }
+
       [[nodiscard]] bool lossless_prefers_cpu() const {
         return !shut_down_.load(std::memory_order_acquire) &&
                lossless_stream_ != nullptr &&
@@ -3110,6 +3120,12 @@ namespace sds {
         return !shut_down_.load(std::memory_order_acquire) &&
                lossless_stream_ != nullptr &&
                lossless_stream_->dmabuf_failed();
+      }
+
+      [[nodiscard]] bool lossless_d3d11_failed() const {
+        return !shut_down_.load(std::memory_order_acquire) &&
+               lossless_stream_ != nullptr &&
+               lossless_stream_->d3d11_failed();
       }
 
       [[nodiscard]] bool lossless_client_cursor_requested() const {
@@ -3378,6 +3394,19 @@ namespace sds {
     }
   }
 
+  void submit_lossless_d3d11_frame(
+    std::shared_ptr<const void> owner,
+    const lossless::d3d11_frame_t &frame,
+    std::uint64_t capture_ts_us
+  ) {
+    if (!lossless_enabled_atomic.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (const auto runtime = current(); runtime) {
+      runtime->submit_lossless_d3d11(std::move(owner), frame, capture_ts_us);
+    }
+  }
+
   bool lossless_zero_copy_supported() {
     if (config::sds.lossless_zero_copy == "disabled" || config::sds.lossless_encoder == "cpu") {
       return false;
@@ -3393,7 +3422,7 @@ namespace sds {
     std::lock_guard lock {probe_mutex};
     if (!cached_valid || cached_render != render) {
       auto enc = lossless::make_gpu_encoder_backend();
-      cached_supported = (enc != nullptr && enc->supports_dmabuf());
+      cached_supported = (enc != nullptr && (enc->supports_dmabuf() || enc->supports_d3d11_shared()));
       cached_render = render;
       cached_valid = true;
     }
@@ -3403,6 +3432,13 @@ namespace sds {
   bool lossless_dmabuf_failed() {
     if (const auto runtime = current(); runtime) {
       return runtime->lossless_dmabuf_failed();
+    }
+    return false;
+  }
+
+  bool lossless_d3d11_failed() {
+    if (const auto runtime = current(); runtime) {
+      return runtime->lossless_d3d11_failed();
     }
     return false;
   }

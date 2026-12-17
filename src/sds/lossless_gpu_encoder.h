@@ -30,6 +30,19 @@ namespace sds::lossless {
     std::uint64_t ino {0};  ///< fstat st_ino of plane 0 fd for import cache keying.
   };
 
+  /**
+   * @brief Windows D3D11 shared-texture frame descriptor for zero-copy GPU import.
+   */
+  struct d3d11_frame_t {
+    void *shared_handle {nullptr};  ///< NT shared handle from IDXGIResource1::CreateSharedHandle (caller retains ownership).
+    std::uint32_t img_id {0};  ///< Stable capture image pool identifier for shared resource cache keying.
+    const void *tex_key {nullptr};  ///< Capture texture pointer used to invalidate cache entries when recreated.
+    std::uint32_t dxgi_format {0};  ///< DXGI_FORMAT of the shared capture texture.
+    int width {0};  ///< Frame width in pixels.
+    int height {0};  ///< Frame height in pixels.
+    float inv_sdr_white_scale {1.0f};  ///< Inverse SDR white scale applied to scRGB FP16 pixels before sRGB encoding.
+  };
+
   class encoder_backend_t {
   public:
     virtual ~encoder_backend_t() = default;
@@ -48,6 +61,13 @@ namespace sds::lossless {
      * @brief True when this backend can import Linux DMA-BUF frames directly on GPU.
      */
     [[nodiscard]] virtual bool supports_dmabuf() const {
+      return false;
+    }
+
+    /**
+     * @brief True when this backend can import Windows D3D11 NT shared textures directly on GPU.
+     */
+    [[nodiscard]] virtual bool supports_d3d11_shared() const {
       return false;
     }
 
@@ -84,6 +104,28 @@ namespace sds::lossless {
      */
     virtual bool encode_frame_dmabuf(
       const dmabuf_frame_t &frame,
+      std::uint64_t frame_id,
+      std::uint64_t capture_ts_us,
+      hash_algo_e hash_algo,
+      bool force_keyframe,
+      std::vector<std::uint8_t> &out_packet,
+      encode_stats_t *out_stats = nullptr
+    ) {
+      (void) frame;
+      (void) frame_id;
+      (void) capture_ts_us;
+      (void) hash_algo;
+      (void) force_keyframe;
+      (void) out_packet;
+      (void) out_stats;
+      return false;
+    }
+
+    /**
+     * @brief Encode a Windows D3D11 shared texture directly on the GPU without a CPU frame copy.
+     */
+    virtual bool encode_frame_d3d11(
+      const d3d11_frame_t &frame,
       std::uint64_t frame_id,
       std::uint64_t capture_ts_us,
       hash_algo_e hash_algo,
