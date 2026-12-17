@@ -3696,7 +3696,7 @@ namespace video {
     std::uint32_t sent_cursor_serial = 0;
     bool sent_cursor_visible = false;
     bool has_sent_cursor = false;
-    bool display_cursor = true;
+    std::atomic<bool> display_cursor {true};
 
     const auto poll_and_submit_cursor = [&]() {
       if (!cursor_src || !sds::lossless_client_cursor_requested()) {

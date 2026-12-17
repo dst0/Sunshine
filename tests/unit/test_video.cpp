@@ -800,7 +800,7 @@ namespace {
      * @param pull Pull callback.
      * @return `interrupted` when pull stops, `reinit` when push asks for it, `ok` otherwise.
      */
-    platf::capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *) override {
+    platf::capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, const std::atomic<bool> *) override {
       for (int i = 0; i < frames_; ++i) {
         std::shared_ptr<platf::img_t> img;
         if (!pull(img) || !img) {
