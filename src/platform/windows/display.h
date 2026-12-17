@@ -486,7 +486,7 @@ namespace platf::dxgi {
      *
      * @return SDR white level scale (`>= 1.0f`, where `1.0f` = 80 nits), or `1.0f` when not in HDR or on query failure.
      */
-    float get_sdr_white_level_scale() const;
+    float get_sdr_white_level_scale();
     /**
      * @brief Read HDR metadata for the active display mode.
      *

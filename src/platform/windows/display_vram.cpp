@@ -822,8 +822,8 @@ namespace platf::dxgi {
           static_cast<float>(layout->logical_w) / static_cast<float>(display->width),
           static_cast<float>(layout->logical_h) / static_cast<float>(display->height)
         );
-        const int content_w = std::max(1, static_cast<int>(std::lround(display->width * scalar)));
-        const int content_h = std::max(1, static_cast<int>(std::lround(display->height * scalar)));
+        const int content_w = std::clamp(static_cast<int>(std::lround(display->width * scalar)), 1, layout->logical_w);
+        const int content_h = std::clamp(static_cast<int>(std::lround(display->height * scalar)), 1, layout->logical_h);
         const int content_x = (layout->logical_w - content_w) / 2;
         const int content_y = (layout->logical_h - content_h) / 2;
 
@@ -2254,7 +2254,7 @@ namespace platf::dxgi {
                                  << AMF_GET_BUILD_VERSION(version);
               BOOST_LOG(warning) << "If your AMD GPU supports AV1 encoding, update your graphics drivers!"sv;
               return false;
-            } else if (config.dynamicRange && version < AMF_MAKE_FULL_VERSION(1, 4, 23, 0)) {
+            } else if ((config.dynamicRange || config.packed_ycocgr_mode == 1 || (!config.ignore_session_packed_ycocgr && ::video::get_session_packed_ycocgr_mode() == 1)) && version < AMF_MAKE_FULL_VERSION(1, 4, 23, 0)) {
               // Older versions of the AMD AMF runtime can crash when fed P010 surfaces.
               // Fail if AMF version is below 1.4.23 where HEVC Main10 encoding was introduced.
               // AMF 1.4.23 corresponds to driver version 21.12.1 (21.40.11.03) or newer.

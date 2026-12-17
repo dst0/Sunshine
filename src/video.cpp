@@ -2263,7 +2263,7 @@ namespace video {
       if (config.packed_ycocgr_mode != 0) {
         return config.packed_ycocgr_mode == 1 ? 1 : -1;
       }
-      return get_session_packed_ycocgr_mode() == 1 ? 1 : 0;
+      return (!config.ignore_session_packed_ycocgr && get_session_packed_ycocgr_mode() == 1) ? 1 : 0;
     }
 
     std::optional<packed_ycocgr_layout_t> resolve_packed_ycocgr_layout(
@@ -3986,12 +3986,18 @@ namespace video {
    * @return 0 when the selected encoder/device accepts the configuration; nonzero otherwise.
    */
   int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config) {
-    auto encode_device = make_encode_device(*disp, encoder, config);
+    config_t probe_config = config;
+    if (probe_config.packed_ycocgr_mode == 0) {
+      // Prevent global session_packed_ycocgr_mode from leaking into synthetic capability probes.
+      probe_config.ignore_session_packed_ycocgr = true;
+    }
+
+    auto encode_device = make_encode_device(*disp, encoder, probe_config);
     if (!encode_device) {
       return -1;
     }
 
-    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+    auto session = make_encode_session(disp.get(), encoder, probe_config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
       return -1;
     }

@@ -788,7 +788,7 @@ namespace platf::dxgi {
     return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
   }
 
-  float display_base_t::get_sdr_white_level_scale() const {
+  float display_base_t::get_sdr_white_level_scale() {
     if (!output) {
       return 1.0f;
     }
@@ -855,7 +855,7 @@ namespace platf::dxgi {
       if (DisplayConfigGetDeviceInfo(&white_level.header) == ERROR_SUCCESS) {
         return std::max(1.0f, static_cast<float>(white_level.SDRWhiteLevel) / 1000.0f);
       }
-      break;
+      continue;
     }
 
     return 1.0f;
