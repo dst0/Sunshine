@@ -628,7 +628,8 @@ TEST(PipeWireBufferTest, StorageChangesAreRejectedBeforeCopyingFrame) {
     EXPECT_EQ(img.data, nullptr);
     EXPECT_EQ(img.sd.fds[0], -1);
     EXPECT_EQ(pipewire::pipewire_t::copy_frame(&img, data, SPA_DATA_MemPtr), platf::capture_e::ok);
-    EXPECT_EQ(img.data, data.buffer_a.data());
+    EXPECT_EQ(img.owned_buffer, data.buffer_a);
+    EXPECT_EQ(img.data, img.owned_buffer.data());
     EXPECT_EQ(img.row_pitch, 8);
     EXPECT_EQ(img.pixel_pitch, 4);
     EXPECT_FALSE(img.data_owned);
