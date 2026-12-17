@@ -1973,17 +1973,8 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
       const auto slh_pk_str = util::from_hex_vec(slh_pk, true);
       const auto slh_sig_str = util::from_hex_vec(slh_sig, true);
       const std::string payload = suite + ":" + cert_sha + ":" + kem_pk + ":" + sig_pk + ":" + slh_pk;
-      EXPECT_TRUE(crypto::hybrid_verify(
-        sig_pair.first,
-        sig_pair.second,
-        payload,
-        crypto::hybrid_signature_t {hsig_pair.first, hsig_pair.second}
-      ));
-      EXPECT_TRUE(crypto::slh_dsa_verify(
-        std::vector<std::uint8_t>(slh_pk_str.begin(), slh_pk_str.end()),
-        payload,
-        std::vector<std::uint8_t>(slh_sig_str.begin(), slh_sig_str.end())
-      ));
+      EXPECT_TRUE(crypto::hybrid_verify(sig_pair.first, sig_pair.second, payload, crypto::hybrid_signature_t {hsig_pair.first, hsig_pair.second}));
+      EXPECT_TRUE(crypto::slh_dsa_verify(std::vector<std::uint8_t>(slh_pk_str.begin(), slh_pk_str.end()), payload, std::vector<std::uint8_t>(slh_sig_str.begin(), slh_sig_str.end())));
     }
 
     // Paired client still gets 403 on legacy /pair when require_cnsa2=true

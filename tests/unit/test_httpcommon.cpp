@@ -771,12 +771,7 @@ TEST(HttpCommonCnsa2Test, BuildCnsa2SignedManifestProducesForwardHexAndVerifies)
   const std::string payload =
     manifest->suite_id + ":" + manifest->cert_sha384_hex + ":" +
     manifest->kem_pk_hex + ":" + manifest->sig_pk_hex + ":" + manifest->slh_pk_hex;
-  EXPECT_TRUE(crypto::hybrid_verify(
-    sig_pair->first,
-    sig_pair->second,
-    payload,
-    crypto::hybrid_signature_t {hsig_pair->first, hsig_pair->second}
-  ));
+  EXPECT_TRUE(crypto::hybrid_verify(sig_pair->first, sig_pair->second, payload, crypto::hybrid_signature_t {hsig_pair->first, hsig_pair->second}));
   EXPECT_TRUE(crypto::slh_dsa_verify(slh_pk, payload, slh_sig));
 
   const auto encap = crypto::hybrid_kem_encapsulate(kem_pair->first, kem_pair->second);
