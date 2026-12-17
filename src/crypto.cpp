@@ -820,6 +820,7 @@ namespace crypto {
     const bool is_rsa3072_plus = EVP_PKEY_is_a(pk, "RSA") && EVP_PKEY_get_bits(pk) >= 3072;
     const bool is_pqc_sig = EVP_PKEY_is_a(pk, "ML-DSA-65") ||
                             EVP_PKEY_is_a(pk, "ML-DSA-87") ||
+                            EVP_PKEY_is_a(pk, "SLH-DSA-SHA2-256f") ||
                             EVP_PKEY_is_a(pk, "SLH-DSA-SHAKE-256f");
     return is_ec384_plus || is_rsa3072_plus || is_pqc_sig;
   }

@@ -252,15 +252,15 @@ namespace http {
       return std::nullopt;
     }
     const auto sha384_bytes = crypto::hash384(std::string_view {reinterpret_cast<const char *>(der.data()), der.size()});
-    const auto cert_sha384_hex = util::hex_vec(sha384_bytes, false);
+    const auto cert_sha384_hex = util::hex_vec(sha384_bytes, true);
 
     auto concat_hex = [](const std::vector<std::uint8_t> &a, const std::vector<std::uint8_t> &b) {
-      return util::hex_vec(a, false) + ":" + util::hex_vec(b, false);
+      return util::hex_vec(a, true) + ":" + util::hex_vec(b, true);
     };
     const std::string suite = "CNSA-2.0-MLKEM1024-X25519-MLDSA87-ED25519-SLHDSA256F-AES256GCM-SHA384";
     const auto kem_pk_hex = concat_hex(id->kem.ml_kem_1024.public_key, id->kem.x25519.public_key);
     const auto sig_pk_hex = concat_hex(id->sig.ml_dsa_87.public_key, id->sig.ed25519.public_key);
-    const auto slh_pk_hex = util::hex_vec(id->slh_root.public_key, false);
+    const auto slh_pk_hex = util::hex_vec(id->slh_root.public_key, true);
 
     const std::string payload = suite + ":" + cert_sha384_hex + ":" + kem_pk_hex + ":" + sig_pk_hex + ":" + slh_pk_hex;
     auto hsig = crypto::hybrid_sign(id->sig, payload);
@@ -276,7 +276,7 @@ namespace http {
       sig_pk_hex,
       slh_pk_hex,
       concat_hex(hsig->ml_dsa_sig, hsig->ed25519_sig),
-      util::hex_vec(*ssig, false),
+      util::hex_vec(*ssig, true),
     };
   }
 

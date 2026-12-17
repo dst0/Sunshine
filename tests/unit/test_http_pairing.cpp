@@ -29,6 +29,7 @@
 #include <boost/property_tree/xml_parser.hpp>
 #include <filesystem>
 #include <fstream>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <Simple-Web-Server/client_http.hpp>
 #include <Simple-Web-Server/client_https.hpp>
@@ -36,10 +37,12 @@
 
 // local includes
 #include <src/config.h>
+#include <src/crypto.h>
 #include <src/httpcommon.h>
 #include <src/nvhttp.h>
 #include <src/rtsp.h>
 #include <src/sds/http.h>
+#include <src/utility.h>
 
 using namespace nvhttp;
 
@@ -1727,7 +1730,7 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
 
   // 2. Unpaired P-384 client gets PairStatus=0 discovery on TLS 1.3 /serverinfo (no paired tags) and 401 on /pair; RSA client gets 403 on /serverinfo
   {
-    const auto unauth_info = send_https_request(https_port, cli_creds, "/serverinfo");
+    const auto unauth_info = send_https_request(https_port, cli_creds, "/serverinfo?sdsPqcManifest=1");
     EXPECT_EQ(unauth_info.status_code, 200);
     const auto unauth_tree = parse_xml_body(unauth_info.body);
     EXPECT_EQ(unauth_tree.get<int>("root.PairStatus"), 0);
@@ -1737,6 +1740,8 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
     EXPECT_EQ(unauth_info.body.find("sdsGcmAad"), std::string::npos);
     EXPECT_EQ(unauth_info.body.find("sdsChannelKdf"), std::string::npos);
     EXPECT_EQ(unauth_info.body.find("sdsCnsa2Suite"), std::string::npos);
+    EXPECT_EQ(unauth_info.body.find("sdsPqcCertSha384"), std::string::npos);
+    EXPECT_EQ(unauth_info.body.find("sdsPqcKemPk"), std::string::npos);
 
     const auto rsa_info = send_https_request(https_port, rsa_creds, "/serverinfo");
     EXPECT_EQ(rsa_info.status_code, 403);
@@ -1932,13 +1937,54 @@ TEST(PairingV2TlsTest, PairV2EndToEndAndFailClosedLegacyGates) {
     ASSERT_EQ(pin_future.wait_for(std::chrono::seconds {5}), std::future_status::ready);
     EXPECT_TRUE(pin_future.get());
 
-    // Subsequent authenticated HTTPS /serverinfo succeeds and emits sdsPairingVersion=2, sdsGcmAad=1 & sdsChannelKdf=1
-    const auto authed_info = send_https_request(https_port, cli_creds, "/serverinfo?uniqueid=p384client01");
+    // Subsequent authenticated HTTPS /serverinfo succeeds and emits sdsPairingVersion=2, sdsGcmAad=1, sdsChannelKdf=1 & PQC manifest
+    const auto authed_info = send_https_request(https_port, cli_creds, "/serverinfo?uniqueid=p384client01&sdsPqcManifest=1");
     ASSERT_EQ(authed_info.status_code, 200);
     const auto authed_tree = parse_xml_body(authed_info.body);
     EXPECT_EQ(authed_tree.get<int>("root.sdsPairingVersion"), 2);
     EXPECT_EQ(authed_tree.get<int>("root.sdsGcmAad"), 1);
     EXPECT_EQ(authed_tree.get<int>("root.sdsChannelKdf"), 1);
+    if (http::cnsa2_host_identity().has_value()) {
+      const auto suite = authed_tree.get<std::string>("root.sdsCnsa2Suite");
+      const auto cert_sha = authed_tree.get<std::string>("root.sdsPqcCertSha384");
+      const auto kem_pk = authed_tree.get<std::string>("root.sdsPqcKemPk");
+      const auto sig_pk = authed_tree.get<std::string>("root.sdsPqcSigPk");
+      const auto slh_pk = authed_tree.get<std::string>("root.sdsSlhDsaPk");
+      const auto hybrid_sig = authed_tree.get<std::string>("root.sdsPqcHybridSig");
+      const auto slh_sig = authed_tree.get<std::string>("root.sdsPqcSlhSig");
+      const auto srv_x509 = crypto::x509(srv_creds.x509);
+      ASSERT_NE(srv_x509, nullptr);
+      const auto srv_sha = crypto::cert_sha384(srv_x509);
+      ASSERT_TRUE(srv_sha.has_value());
+      EXPECT_EQ(cert_sha, util::hex_vec(*srv_sha, true));
+
+      auto split_decode = [](std::string_view combined) {
+        const auto sep = combined.find(':');
+        EXPECT_NE(sep, std::string_view::npos);
+        const auto a = util::from_hex_vec(std::string {combined.substr(0, sep)}, true);
+        const auto b = util::from_hex_vec(std::string {combined.substr(sep + 1)}, true);
+        return std::pair {
+          std::vector<std::uint8_t>(a.begin(), a.end()),
+          std::vector<std::uint8_t>(b.begin(), b.end())
+        };
+      };
+      const auto sig_pair = split_decode(sig_pk);
+      const auto hsig_pair = split_decode(hybrid_sig);
+      const auto slh_pk_str = util::from_hex_vec(slh_pk, true);
+      const auto slh_sig_str = util::from_hex_vec(slh_sig, true);
+      const std::string payload = suite + ":" + cert_sha + ":" + kem_pk + ":" + sig_pk + ":" + slh_pk;
+      EXPECT_TRUE(crypto::hybrid_verify(
+        sig_pair.first,
+        sig_pair.second,
+        payload,
+        crypto::hybrid_signature_t {hsig_pair.first, hsig_pair.second}
+      ));
+      EXPECT_TRUE(crypto::slh_dsa_verify(
+        std::vector<std::uint8_t>(slh_pk_str.begin(), slh_pk_str.end()),
+        payload,
+        std::vector<std::uint8_t>(slh_sig_str.begin(), slh_sig_str.end())
+      ));
+    }
 
     // Paired client still gets 403 on legacy /pair when require_cnsa2=true
     const auto paired_legacy = send_https_request(https_port, cli_creds, "/pair?uniqueid=p384client01&phrase=getservercert");
@@ -2043,6 +2089,95 @@ TEST(PairingV2TlsTest, LaunchSessionUsesDerivedRtspKeyWhenChannelKdfEnabled) {
 
   std::vector<std::uint8_t> out;
   auto [raw_tl, raw_seq, raw_tag, raw_ct] = make_frame(ls->gcm_key, 1, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+  EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(*ls, raw_tl, raw_seq, raw_tag, raw_ct, out));
+
+  auto [kdf_tl, kdf_seq, kdf_tag, kdf_ct] = make_frame(expected_keys->rtsp_key, 2, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+  EXPECT_TRUE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(*ls, kdf_tl, kdf_seq, kdf_tag, kdf_ct, out));
+}
+
+TEST(PairingV2TlsTest, LaunchSessionUsesHybridKemAndDerivesRtspKey) {
+  const auto cli_creds = crypto::gen_cnsa2_tls_creds("PairV2 HybridKem Client");
+  const nvhttp::verified_client_t vc {cli_creds.x509, "VerifiedMacClient"};
+
+  const bool prev_cnsa2 = config::nvhttp.require_cnsa2;
+  const auto restore = util::fail_guard([&]() {
+    config::nvhttp.require_cnsa2 = prev_cnsa2;
+  });
+  config::nvhttp.require_cnsa2 = true;
+
+  const std::string rikey_hex = std::string(64, '3');
+  SimpleWeb::CaseInsensitiveMultimap base_args {
+    {"rikey", rikey_hex},
+    {"rikeyid", "91"},
+    {"corever", "1"},
+    {"mode", "1920x1080x60"},
+    {"sdsGcmAad", "1"},
+    {"sdsChannelKdf", "0"},
+  };
+
+  // Malformed sdsKemCt must always fail closed
+  for (const std::string_view bad : {"badhex", "aa:bb", "zz:11"}) {
+    auto bad_args = base_args;
+    bad_args.emplace("sdsKemCt", std::string {bad});
+    EXPECT_EQ(nvhttp::test_support::make_launch_session_for_test(false, bad_args, vc), nullptr);
+  }
+
+  const auto &host_id = http::cnsa2_host_identity();
+  if (!host_id.has_value()) {
+    return;
+  }
+
+  const auto encap = crypto::hybrid_kem_encapsulate(host_id->kem.ml_kem_1024.public_key, host_id->kem.x25519.public_key);
+  ASSERT_TRUE(encap.has_value());
+  const std::string sds_kem_ct =
+    util::hex_vec(encap->ciphertext.ml_kem_ct, true) + ":" +
+    util::hex_vec(encap->ciphertext.x25519_eph_pub, true);
+
+  auto kem_args = base_args;
+  kem_args.emplace("sdsKemCt", sds_kem_ct);
+  auto ls = nvhttp::test_support::make_launch_session_for_test(false, kem_args, vc);
+  ASSERT_NE(ls, nullptr);
+  EXPECT_TRUE(ls->kem_applied);
+  ASSERT_TRUE(ls->channel_keys.has_value());
+
+  const auto raw_rikey_str = util::from_hex_vec(rikey_hex, true);
+  std::string ikm;
+  ikm.reserve(encap->shared_secret.size() + raw_rikey_str.size());
+  ikm.append(reinterpret_cast<const char *>(encap->shared_secret.data()), encap->shared_secret.size());
+  ikm.append(raw_rikey_str);
+  const auto expected_combined = crypto::hkdf_sha384(ikm, "sds-cnsa2-session-kem-v2", rikey_hex, 32);
+  ASSERT_EQ(expected_combined.size(), 32u);
+  EXPECT_EQ(
+    std::string_view(reinterpret_cast<const char *>(ls->gcm_key.data()), ls->gcm_key.size()),
+    std::string_view(reinterpret_cast<const char *>(expected_combined.data()), expected_combined.size())
+  );
+  EXPECT_NE(
+    std::string_view(reinterpret_cast<const char *>(ls->gcm_key.data()), ls->gcm_key.size()),
+    std::string_view(raw_rikey_str)
+  );
+
+  const std::string_view iv_salt {reinterpret_cast<const char *>(ls->iv.data()), sizeof(std::uint32_t)};
+  const auto expected_keys = crypto::derive_session_stream_keys(expected_combined, iv_salt);
+  ASSERT_TRUE(expected_keys.has_value());
+
+  auto make_frame = [&](const crypto::aes_t &key_vec, std::uint32_t seq, std::string_view pt) {
+    crypto::cipher::gcm_t gcm {key_vec, false};
+    crypto::aes_t iv(12, 0);
+    std::copy_n(reinterpret_cast<const std::uint8_t *>(&seq), sizeof(seq), iv.begin());
+    iv[10] = 'C';
+    iv[11] = 'R';
+    const std::uint32_t wire_tl = rtsp_stream::encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + static_cast<std::uint32_t>(pt.size());
+    const auto aad = crypto::build_gcm_aad('C', 'R', 0, seq, wire_tl);
+    const std::string_view aad_view {reinterpret_cast<const char *>(aad.data()), aad.size()};
+    std::vector<std::uint8_t> ct(pt.size());
+    std::array<std::uint8_t, 16> tag {};
+    EXPECT_EQ(gcm.encrypt(pt, tag.data(), ct.data(), &iv, aad_view), static_cast<int>(pt.size()));
+    return std::tuple {util::endian::big(wire_tl), util::endian::big(seq), tag, std::string(reinterpret_cast<const char *>(ct.data()), ct.size())};
+  };
+
+  const crypto::aes_t raw_rikey_aes(raw_rikey_str.begin(), raw_rikey_str.end());
+  std::vector<std::uint8_t> out;
+  auto [raw_tl, raw_seq, raw_tag, raw_ct] = make_frame(raw_rikey_aes, 1, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
   EXPECT_FALSE(rtsp_stream::test_support::handle_encrypted_rtsp_frame_for_test(*ls, raw_tl, raw_seq, raw_tag, raw_ct, out));
 
   auto [kdf_tl, kdf_seq, kdf_tag, kdf_ct] = make_frame(expected_keys->rtsp_key, 2, "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 2\r\n\r\n");

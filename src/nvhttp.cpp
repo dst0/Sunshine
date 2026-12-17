@@ -858,6 +858,7 @@ namespace nvhttp {
         return nullptr;
       }
       launch_session->gcm_key = std::move(combined);
+      launch_session->kem_applied = true;
     }
 
     launch_session->host_audio = host_audio;
@@ -3131,6 +3132,7 @@ namespace nvhttp {
     tree.put("root.gamesession", 1);
     tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
     tree.put("root.sdsChannelKdf", launch_session->channel_keys.has_value() ? 1 : 0);
+    tree.put("root.sdsKem", launch_session->kem_applied ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);
@@ -3354,6 +3356,7 @@ namespace nvhttp {
     tree.put("root.resume", 1);
     tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
     tree.put("root.sdsChannelKdf", launch_session->channel_keys.has_value() ? 1 : 0);
+    tree.put("root.sdsKem", launch_session->kem_applied ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);

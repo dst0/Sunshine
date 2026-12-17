@@ -86,6 +86,7 @@ namespace rtsp_stream {
     crypto::aes_t gcm_key;  ///< AES-GCM key negotiated for encrypted RTSP messages.
     crypto::aes_t iv;  ///< Initial RTSP AES-GCM IV supplied by the client.
     std::optional<crypto::session_stream_keys_t> channel_keys;  ///< Per-channel HKDF-SHA384 keys when PQC/channel KDF is negotiated.
+    bool kem_applied = false;  ///< Whether `sdsKemCt` hybrid ML-KEM-1024 + X25519 session encapsulation was applied.
 
     std::string av_ping_payload;  ///< AV ping payload.
     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.

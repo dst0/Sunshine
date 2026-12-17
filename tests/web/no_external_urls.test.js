@@ -3,6 +3,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, extname, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
 import { describe, expect, it } from 'vitest'
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -166,11 +167,13 @@ describe('Web UI is compatible with the strict Content-Security-Policy', () => {
   const indexHtml = readFileSync(resolve(webRoot, 'index.html'), 'utf8')
 
   it('has no inline scripts or inline event handlers in the entry page', () => {
-    const scripts = [...indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]
+    const document = new JSDOM(indexHtml).window.document
+    const scripts = [...document.querySelectorAll('script')]
     expect(scripts.length).toBeGreaterThan(0)
-    for (const [, attributes, body] of scripts) {
-      expect(attributes).toMatch(/\bsrc\s*=\s*["']\/[^/]/)
-      expect(body.trim()).toBe('')
+    for (const script of scripts) {
+      const src = script.getAttribute('src') ?? ''
+      expect(src).toMatch(/^\/(?!\/)/)
+      expect((script.textContent ?? '').trim()).toBe('')
     }
     expect(indexHtml).not.toMatch(/\son[a-z]+\s*=/i)
     expect(indexHtml).not.toMatch(/<style\b/i)

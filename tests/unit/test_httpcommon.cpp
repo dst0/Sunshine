@@ -20,12 +20,15 @@
 #include <vector>
 
 // lib includes
+#include <openssl/evp.h>
 #include <Simple-Web-Server/utility.hpp>
 
 // local includes
 #include <src/config.h>
+#include <src/crypto.h>
 #include <src/file_handler.h>
 #include <src/httpcommon.h>
+#include <src/utility.h>
 
 /**
  * @brief Isolate the startup credential check in a temporary credentials file.
@@ -711,3 +714,83 @@ TEST_F(BaseTest, InitRejectsSymlinksDuringRotationAndKeyWrite) {
   EXPECT_FALSE(fs::exists(dangling_target));
 }
 #endif
+
+namespace {
+  bool httpcommon_openssl_has_pqc() {
+    bool available = true;
+    for (const char *name : {"ML-KEM-1024", "X25519", "ML-DSA-87", "ED25519", "SLH-DSA-SHA2-256f"}) {
+      EVP_KEYMGMT *keymgmt = EVP_KEYMGMT_fetch(nullptr, name, nullptr);
+      available = available && keymgmt != nullptr;
+      EVP_KEYMGMT_free(keymgmt);
+    }
+    return available;
+  }
+
+  std::optional<std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>> split_hex_pair(std::string_view combined) {
+    const auto sep = combined.find(':');
+    if (sep == std::string_view::npos || combined.find(':', sep + 1) != std::string_view::npos || sep == 0 || sep + 1 >= combined.size()) {
+      return std::nullopt;
+    }
+    auto decode = [](std::string_view hex) {
+      const auto str = util::from_hex_vec(std::string {hex}, true);
+      return std::vector<std::uint8_t>(str.begin(), str.end());
+    };
+    return std::pair {decode(combined.substr(0, sep)), decode(combined.substr(sep + 1))};
+  }
+}  // namespace
+
+TEST(HttpCommonCnsa2Test, BuildCnsa2SignedManifestProducesForwardHexAndVerifies) {
+  const auto creds = crypto::gen_cnsa2_tls_creds("Manifest Test Server");
+  if (!httpcommon_openssl_has_pqc()) {
+    EXPECT_FALSE(http::build_cnsa2_signed_manifest(creds.x509).has_value());
+    EXPECT_FALSE(http::decapsulate_cnsa2_session_kem("00:11").has_value());
+    return;
+  }
+
+  const auto manifest = http::build_cnsa2_signed_manifest(creds.x509);
+  ASSERT_TRUE(manifest.has_value());
+
+  const auto x509 = crypto::x509(creds.x509);
+  ASSERT_NE(x509, nullptr);
+  const auto expected_sha384 = crypto::cert_sha384(x509);
+  ASSERT_TRUE(expected_sha384.has_value());
+  EXPECT_EQ(manifest->cert_sha384_hex, util::hex_vec(*expected_sha384, true));
+
+  const auto kem_pair = split_hex_pair(manifest->kem_pk_hex);
+  const auto sig_pair = split_hex_pair(manifest->sig_pk_hex);
+  const auto hsig_pair = split_hex_pair(manifest->hybrid_sig_hex);
+  ASSERT_TRUE(kem_pair.has_value());
+  ASSERT_TRUE(sig_pair.has_value());
+  ASSERT_TRUE(hsig_pair.has_value());
+
+  const auto slh_pk_str = util::from_hex_vec(manifest->slh_pk_hex, true);
+  const std::vector<std::uint8_t> slh_pk(slh_pk_str.begin(), slh_pk_str.end());
+  const auto slh_sig_str = util::from_hex_vec(manifest->slh_sig_hex, true);
+  const std::vector<std::uint8_t> slh_sig(slh_sig_str.begin(), slh_sig_str.end());
+
+  const std::string payload =
+    manifest->suite_id + ":" + manifest->cert_sha384_hex + ":" +
+    manifest->kem_pk_hex + ":" + manifest->sig_pk_hex + ":" + manifest->slh_pk_hex;
+  EXPECT_TRUE(crypto::hybrid_verify(
+    sig_pair->first,
+    sig_pair->second,
+    payload,
+    crypto::hybrid_signature_t {hsig_pair->first, hsig_pair->second}
+  ));
+  EXPECT_TRUE(crypto::slh_dsa_verify(slh_pk, payload, slh_sig));
+
+  const auto encap = crypto::hybrid_kem_encapsulate(kem_pair->first, kem_pair->second);
+  ASSERT_TRUE(encap.has_value());
+  const std::string ct_hex =
+    util::hex_vec(encap->ciphertext.ml_kem_ct, true) + ":" +
+    util::hex_vec(encap->ciphertext.x25519_eph_pub, true);
+  const auto decap = http::decapsulate_cnsa2_session_kem(ct_hex);
+  ASSERT_TRUE(decap.has_value());
+  EXPECT_EQ(*decap, encap->shared_secret);
+}
+
+TEST(HttpCommonCnsa2Test, DecapsulateCnsa2SessionKemRejectsMalformedInputs) {
+  for (const std::string_view bad : {"", "abcd", ":aabb", "aabb:", "aa:bb:cc", "a:bb", "zz:bb", "00:11"}) {
+    EXPECT_FALSE(http::decapsulate_cnsa2_session_kem(bad).has_value()) << bad;
+  }
+}
