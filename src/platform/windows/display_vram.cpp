@@ -228,6 +228,9 @@ namespace platf::dxgi {
 
     // Unique identifier for this image
     uint32_t id = 0;  ///< Unique identifier used to cache encoder resources for this image.
+    std::uint64_t adapter_luid = 0;  ///< Packed DXGI adapter LUID owning the capture texture.
+    std::uint64_t display_gen = 0;  ///< Monotonic display capture session ID.
+    DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_UNSPECIFIED;  ///< Capture display rotation.
 
     // DXGI format of this image texture
     DXGI_FORMAT format;  ///< DXGI format of the captured texture.
@@ -2028,7 +2031,12 @@ namespace platf::dxgi {
   capture_e display_wgc_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     texture2d_t src;
     uint64_t frame_qpc;
-    dup.set_cursor_visible(cursor_visible);
+    if (dup.set_cursor_visible(cursor_visible) != 0 && !cursor_visible) {
+      static std::once_flag wgc_cursor_hide_warn_flag;
+      std::call_once(wgc_cursor_hide_warn_flag, []() {
+        BOOST_LOG(warning) << "WGC IsCursorCaptureEnabled(false) unsupported; captured frames may include OS cursor"sv;
+      });
+    }
     auto capture_status = dup.next_frame(timeout, &src, frame_qpc);
     if (capture_status != capture_e::ok) {
       return capture_status;
@@ -2097,6 +2105,17 @@ namespace platf::dxgi {
     img->width = width_before_rotation;
     img->height = height_before_rotation;
     img->id = next_image_id++;
+    std::uint64_t luid = 0;
+    if (adapter) {
+      DXGI_ADAPTER_DESC desc {};
+      if (SUCCEEDED(adapter->GetDesc(&desc))) {
+        luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+               static_cast<std::uint32_t>(desc.AdapterLuid.LowPart);
+      }
+    }
+    img->adapter_luid = luid;
+    img->display_gen = display_gen;
+    img->rotation = display_rotation;
     img->blank = true;
     img->is_vram_only = true;
 
@@ -2385,7 +2404,10 @@ namespace platf {
     out.shared_handle = static_cast<void *>(d3d_img->encoder_texture_handle);
     out.img_id = d3d_img->id;
     out.tex_key = static_cast<const void *>(d3d_img->capture_texture.get());
+    out.adapter_luid = d3d_img->adapter_luid;
+    out.display_gen = d3d_img->display_gen;
     out.dxgi_format = static_cast<std::uint32_t>(d3d_img->format);
+    out.rotation = static_cast<std::uint32_t>(d3d_img->rotation);
     out.width = d3d_img->width;
     out.height = d3d_img->height;
     return true;

@@ -3872,11 +3872,13 @@ namespace video {
           }
           if (use_zero_copy_capture && img->is_vram_only) {
             platf::d3d11_shared_img_t shared_img;
-            if (platf::get_d3d11_shared_img(*img, shared_img) && shared_img.width == disp->width && shared_img.height == disp->height) {
+            if (platf::get_d3d11_shared_img(*img, shared_img) && (shared_img.rotation == 0 || shared_img.rotation == 1) && shared_img.width == disp->width && shared_img.height == disp->height) {
               sds::lossless::d3d11_frame_t frame;
               frame.shared_handle = shared_img.shared_handle;
               frame.img_id = shared_img.img_id;
               frame.tex_key = shared_img.tex_key;
+              frame.adapter_luid = shared_img.adapter_luid;
+              frame.display_gen = shared_img.display_gen;
               frame.dxgi_format = shared_img.dxgi_format;
               frame.width = shared_img.width;
               frame.height = shared_img.height;

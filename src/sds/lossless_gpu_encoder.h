@@ -37,6 +37,8 @@ namespace sds::lossless {
     void *shared_handle {nullptr};  ///< NT shared handle from IDXGIResource1::CreateSharedHandle (caller retains ownership).
     std::uint32_t img_id {0};  ///< Stable capture image pool identifier for shared resource cache keying.
     const void *tex_key {nullptr};  ///< Capture texture pointer used to invalidate cache entries when recreated.
+    std::uint64_t adapter_luid {0};  ///< Packed DXGI adapter LUID owning the capture texture.
+    std::uint64_t display_gen {0};  ///< Monotonic display session generation for shared cache validation.
     std::uint32_t dxgi_format {0};  ///< DXGI_FORMAT of the shared capture texture.
     int width {0};  ///< Frame width in pixels.
     int height {0};  ///< Frame height in pixels.

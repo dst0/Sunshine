@@ -16,6 +16,7 @@
   #include <d3d11.h>
   #include <d3d11_1.h>
   #include <d3dcompiler.h>
+  #include <dxgi1_2.h>
   #include <mutex>
   #include <unordered_map>
   #include <vector>
@@ -475,66 +476,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
     class d3d11_encoder_backend_t final: public encoder_backend_t {
     public:
       d3d11_encoder_backend_t() {
-        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
-        D3D_FEATURE_LEVEL achieved {};
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device_, &achieved, &ctx_))) {
-          return;
-        }
-        auto compile_cs = [&](const char *entry, ComPtr<ID3D11ComputeShader> &out_cs) -> bool {
-          ComPtr<ID3DBlob> blob;
-          ComPtr<ID3DBlob> err;
-          if (FAILED(D3DCompile(kHlslEncoderSource, std::strlen(kHlslEncoderSource), "sds_lossless_encode.hlsl", nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
-            if (err) {
-              BOOST_LOG(warning) << "sds lossless HLSL compile failed (" << entry << "): "
-                                 << static_cast<const char *>(err->GetBufferPointer());
-            }
-            return false;
-          }
-          return SUCCEEDED(device_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out_cs));
-        };
-        if (!compile_cs("cs_copy_rects", cs_copy_rects_) || !compile_cs("cs_encode_tiles", cs_encode_tiles_) || !compile_cs("cs_crc32c_rows", cs_crc32c_)) {
-          return;
-        }
-        if (!compile_cs("cs_unpack_tex_to_bgra", cs_unpack_tex_)) {
-          cs_unpack_tex_.Reset();
-        }
-        if (FAILED(device_->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void **>(device1_.GetAddressOf())))) {
-          device1_.Reset();
-        }
-
-        D3D11_BUFFER_DESC cbd {};
-        cbd.ByteWidth = sizeof(d3d_params_t);
-        cbd.Usage = D3D11_USAGE_DYNAMIC;
-        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(device_->CreateBuffer(&cbd, nullptr, &cb_params_))) {
-          return;
-        }
-
-        std::array<std::uint32_t, 256> tbl {};
-        for (std::uint32_t i = 0; i < 256; ++i) {
-          std::uint32_t c = i;
-          for (int k = 0; k < 8; ++k) {
-            c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
-          }
-          tbl[i] = c;
-        }
-        D3D11_BUFFER_DESC tbd {};
-        tbd.ByteWidth = sizeof(tbl);
-        tbd.Usage = D3D11_USAGE_IMMUTABLE;
-        tbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        tbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-        tbd.StructureByteStride = sizeof(std::uint32_t);
-        D3D11_SUBRESOURCE_DATA init {};
-        init.pSysMem = tbl.data();
-        if (FAILED(device_->CreateBuffer(&tbd, &init, &crc_table_buf_))) {
-          return;
-        }
-        D3D11_SHADER_RESOURCE_VIEW_DESC srvd {};
-        srvd.Format = DXGI_FORMAT_UNKNOWN;
-        srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-        srvd.Buffer.NumElements = 256;
-        ready_ = SUCCEEDED(device_->CreateShaderResourceView(crc_table_buf_.Get(), &srvd, &crc_table_srv_));
+        init_device(0);
       }
 
       [[nodiscard]] bool is_ready() const {
@@ -679,6 +621,16 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         std::vector<std::uint8_t> &out_packet,
         encode_stats_t *out_stats
       ) override {
+        if (frame.adapter_luid != 0 && frame.adapter_luid != device_luid_) {
+          if (!init_device(frame.adapter_luid)) {
+            return false;
+          }
+        }
+        if (frame.display_gen != 0 && frame.display_gen != last_display_gen_) {
+          shared_cache_.clear();
+          has_prev_ = false;
+          last_display_gen_ = frame.display_gen;
+        }
         if (!supports_d3d11_shared() || !frame.shared_handle || !frame.tex_key || frame.width <= 0 || frame.height <= 0 || frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM) {
           return false;
         }
@@ -782,6 +734,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
       struct shared_tex_entry_t {
         void *shared_handle = nullptr;
         const void *tex_key = nullptr;
+        std::uint64_t display_gen = 0;
         std::uint32_t dxgi_format = 0;
         int width = 0;
         int height = 0;
@@ -790,11 +743,160 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         ComPtr<ID3D11ShaderResourceView> srv;
       };
 
+      void reset_device_resources() {
+        ready_ = false;
+        device_luid_ = 0;
+        last_display_gen_ = 0;
+        has_prev_ = false;
+        prev_is_gpu_buf_ = false;
+        width_ = 0;
+        height_ = 0;
+        cap_upload_bytes_ = 0;
+        cap_gpu_bytes_ = 0;
+        cap_slots_bytes_ = 0;
+        cap_row_bytes_ = 0;
+        shared_cache_.clear();
+        row_crc_uav_.Reset();
+        slots_uav_.Reset();
+        prev_gpu_uav_.Reset();
+        curr_gpu_uav_.Reset();
+        pred_uav_.Reset();
+        prev_gpu_srv_.Reset();
+        curr_gpu_srv_.Reset();
+        pred_srv_.Reset();
+        prev_srv_.Reset();
+        curr_srv_.Reset();
+        row_crc_staging_.Reset();
+        row_crc_buf_.Reset();
+        slots_staging_.Reset();
+        slots_buf_.Reset();
+        prev_gpu_buf_.Reset();
+        curr_gpu_buf_.Reset();
+        pred_buf_.Reset();
+        prev_upload_.Reset();
+        curr_upload_.Reset();
+        crc_table_srv_.Reset();
+        crc_table_buf_.Reset();
+        cb_params_.Reset();
+        cs_unpack_tex_.Reset();
+        cs_crc32c_.Reset();
+        cs_encode_tiles_.Reset();
+        cs_copy_rects_.Reset();
+        ctx_.Reset();
+        device1_.Reset();
+        device_.Reset();
+      }
+
+      static std::uint64_t pack_luid(const LUID &luid) {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(luid.HighPart)) << 32) |
+               static_cast<std::uint32_t>(luid.LowPart);
+      }
+
+      bool init_device(std::uint64_t target_luid) {
+        reset_device_resources();
+
+        ComPtr<IDXGIAdapter1> matched_adapter;
+        if (target_luid != 0) {
+          ComPtr<IDXGIFactory1> factory;
+          if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(factory.GetAddressOf())))) {
+            ComPtr<IDXGIAdapter1> cand;
+            for (UINT i = 0; factory->EnumAdapters1(i, cand.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++i) {
+              DXGI_ADAPTER_DESC1 desc {};
+              if (SUCCEEDED(cand->GetDesc1(&desc)) && pack_luid(desc.AdapterLuid) == target_luid) {
+                matched_adapter = cand;
+                break;
+              }
+            }
+          }
+          if (!matched_adapter) {
+            return false;
+          }
+        }
+
+        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL achieved {};
+        const D3D_DRIVER_TYPE drv_type = matched_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+        if (FAILED(D3D11CreateDevice(matched_adapter.Get(), drv_type, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device_, &achieved, &ctx_))) {
+          reset_device_resources();
+          return false;
+        }
+
+        ComPtr<IDXGIDevice> dxgi_dev;
+        ComPtr<IDXGIAdapter> actual_adapter;
+        DXGI_ADAPTER_DESC actual_desc {};
+        if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(dxgi_dev.GetAddressOf()))) && SUCCEEDED(dxgi_dev->GetAdapter(&actual_adapter)) && SUCCEEDED(actual_adapter->GetDesc(&actual_desc))) {
+          device_luid_ = pack_luid(actual_desc.AdapterLuid);
+        }
+
+        auto compile_cs = [&](const char *entry, ComPtr<ID3D11ComputeShader> &out_cs) -> bool {
+          ComPtr<ID3DBlob> blob;
+          ComPtr<ID3DBlob> err;
+          if (FAILED(D3DCompile(kHlslEncoderSource, std::strlen(kHlslEncoderSource), "sds_lossless_encode.hlsl", nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
+            if (err) {
+              BOOST_LOG(warning) << "sds lossless HLSL compile failed (" << entry << "): "
+                                 << static_cast<const char *>(err->GetBufferPointer());
+            }
+            return false;
+          }
+          return SUCCEEDED(device_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out_cs));
+        };
+        if (!compile_cs("cs_copy_rects", cs_copy_rects_) || !compile_cs("cs_encode_tiles", cs_encode_tiles_) || !compile_cs("cs_crc32c_rows", cs_crc32c_)) {
+          reset_device_resources();
+          return false;
+        }
+        if (!compile_cs("cs_unpack_tex_to_bgra", cs_unpack_tex_)) {
+          cs_unpack_tex_.Reset();
+        }
+        if (FAILED(device_->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void **>(device1_.GetAddressOf())))) {
+          device1_.Reset();
+        }
+
+        D3D11_BUFFER_DESC cbd {};
+        cbd.ByteWidth = sizeof(d3d_params_t);
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device_->CreateBuffer(&cbd, nullptr, &cb_params_))) {
+          reset_device_resources();
+          return false;
+        }
+
+        std::array<std::uint32_t, 256> tbl {};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+          std::uint32_t c = i;
+          for (int k = 0; k < 8; ++k) {
+            c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
+          }
+          tbl[i] = c;
+        }
+        D3D11_BUFFER_DESC tbd {};
+        tbd.ByteWidth = sizeof(tbl);
+        tbd.Usage = D3D11_USAGE_IMMUTABLE;
+        tbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        tbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        tbd.StructureByteStride = sizeof(std::uint32_t);
+        D3D11_SUBRESOURCE_DATA init {};
+        init.pSysMem = tbl.data();
+        if (FAILED(device_->CreateBuffer(&tbd, &init, &crc_table_buf_))) {
+          reset_device_resources();
+          return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd {};
+        srvd.Format = DXGI_FORMAT_UNKNOWN;
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        srvd.Buffer.NumElements = 256;
+        ready_ = SUCCEEDED(device_->CreateShaderResourceView(crc_table_buf_.Get(), &srvd, &crc_table_srv_));
+        if (!ready_) {
+          reset_device_resources();
+        }
+        return ready_;
+      }
+
       shared_tex_entry_t *get_or_open_shared_texture(const d3d11_frame_t &frame) {
         auto it = shared_cache_.find(frame.img_id);
         if (it != shared_cache_.end()) {
           const auto &e = it->second;
-          if (e.tex_key == frame.tex_key && e.shared_handle == frame.shared_handle && e.dxgi_format == frame.dxgi_format && e.width == frame.width && e.height == frame.height && e.texture && e.mutex && e.srv) {
+          if (e.tex_key == frame.tex_key && e.shared_handle == frame.shared_handle && e.display_gen == frame.display_gen && e.dxgi_format == frame.dxgi_format && e.width == frame.width && e.height == frame.height && e.texture && e.mutex && e.srv) {
             return &it->second;
           }
           shared_cache_.erase(it);
@@ -806,6 +908,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         shared_tex_entry_t entry;
         entry.shared_handle = frame.shared_handle;
         entry.tex_key = frame.tex_key;
+        entry.display_gen = frame.display_gen;
         entry.dxgi_format = frame.dxgi_format;
         entry.width = frame.width;
         entry.height = frame.height;
@@ -1231,6 +1334,8 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
       std::size_t cap_gpu_bytes_ = 0;
       std::size_t cap_slots_bytes_ = 0;
       std::size_t cap_row_bytes_ = 0;
+      std::uint64_t device_luid_ = 0;
+      std::uint64_t last_display_gen_ = 0;
       int width_ = 0;
       int height_ = 0;
       bool has_prev_ = false;

@@ -284,7 +284,12 @@ namespace platf::dxgi {
     HRESULT status;
     texture2d_t src;
     uint64_t frame_qpc;
-    dup.set_cursor_visible(cursor_visible);
+    if (dup.set_cursor_visible(cursor_visible) != 0 && !cursor_visible) {
+      static std::once_flag wgc_ram_cursor_hide_warn_flag;
+      std::call_once(wgc_ram_cursor_hide_warn_flag, []() {
+        BOOST_LOG(warning) << "WGC IsCursorCaptureEnabled(false) unsupported; captured frames may include OS cursor"sv;
+      });
+    }
     auto capture_status = dup.next_frame(timeout, &src, frame_qpc);
     if (capture_status != capture_e::ok) {
       return capture_status;

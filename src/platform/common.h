@@ -575,7 +575,10 @@ namespace platf {
     void *shared_handle {nullptr};  ///< NT shared handle opened with ID3D11Device1::OpenSharedResource1.
     std::uint32_t img_id {0};  ///< Stable capture image pool identifier.
     const void *tex_key {nullptr};  ///< Capture texture pointer used to invalidate cache entries on recreation.
+    std::uint64_t adapter_luid {0};  ///< Packed DXGI adapter LUID owning the capture texture.
+    std::uint64_t display_gen {0};  ///< Monotonic display session generation to prevent stale handle cache reuse.
     std::uint32_t dxgi_format {0};  ///< DXGI_FORMAT of the shared capture texture.
+    std::uint32_t rotation {0};  ///< DXGI_MODE_ROTATION reported by the capture output.
     int width {0};  ///< Texture width in pixels.
     int height {0};  ///< Texture height in pixels.
   };
