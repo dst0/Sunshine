@@ -77,7 +77,7 @@ namespace video {
 
   bool validate_packed_ycocgr_request(
     std::string_view mode,
-    bool is_vaapi,
+    bool packed_encoder_supported,
     bool hevc_10bit_supported,
     int video_format,
     int dynamic_range,
@@ -92,7 +92,7 @@ namespace video {
     if (mode != PACKED_YCOCGR_MODE_NAME) {
       return false;
     }
-    if (!is_vaapi || !hevc_10bit_supported || video_format != 1 || dynamic_range != 0) {
+    if (!packed_encoder_supported || !hevc_10bit_supported || video_format != 1 || dynamic_range != 0) {
       return false;
     }
     if (!compute_ycocgr_a1_layout(logical_w, logical_h).has_value()) {

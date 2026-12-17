@@ -384,6 +384,32 @@ INSTANTIATE_TEST_SUITE_P(
     std::make_tuple(&video::amdvce.av1, false)
   )
 );
+
+TEST(AmfHevcOptionsTest, LevelUsesAutoInPackedYCoCgRMode) {
+  const auto level_option = std::ranges::find(video::amdvce.hevc.common_options, "level"sv, &video::encoder_t::option_t::name);
+  ASSERT_NE(video::amdvce.hevc.common_options.end(), level_option);
+  using level_fn_t = std::function<const std::string(const video::config_t &)>;
+  ASSERT_TRUE(std::holds_alternative<level_fn_t>(level_option->value));
+  const auto &level_fn = std::get<level_fn_t>(level_option->value);
+
+  video::config_t sdr_1440p {};
+  sdr_1440p.width = 2560;
+  sdr_1440p.height = 1440;
+  sdr_1440p.framerate = 60;
+  sdr_1440p.packed_ycocgr_mode = 0;
+  EXPECT_EQ(level_fn(sdr_1440p), "5.1"s);
+
+  video::config_t packed_1440p = sdr_1440p;
+  packed_1440p.packed_ycocgr_mode = 1;
+  EXPECT_EQ(level_fn(packed_1440p), "auto"s);
+
+  video::config_t packed_1080p {};
+  packed_1080p.width = 1920;
+  packed_1080p.height = 1080;
+  packed_1080p.framerate = 120;
+  packed_1080p.packed_ycocgr_mode = 1;
+  EXPECT_EQ(level_fn(packed_1080p), "auto"s);
+}
 #endif
 
 using AmfMaxAuSizeConfigParam = std::tuple<std::string_view, std::optional<int>>;

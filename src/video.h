@@ -776,25 +776,25 @@ namespace video {
 
   extern int active_hevc_mode;
   extern int active_av1_mode;
-  extern bool last_encoder_probe_is_vaapi;
+  extern bool last_encoder_probe_supports_packed_ycocgr;
   extern bool last_encoder_probe_supported_ref_frames_invalidation;
   extern std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
   extern std::array<bool, 3> last_encoder_probe_supported_dynamic_range_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
   extern std::array<bool, 3> last_encoder_probe_supported_dynamic_range_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
 
   /**
-   * @brief Check whether the active probed encoder backend is VAAPI.
+   * @brief Check whether the active probed encoder backend supports packed YCoCg-R 4:4:4 (`vaapi`, `amdvce`, or `quicksync`).
    *
-   * @return `true` when the most recently selected/probed encoder is `vaapi`.
+   * @return `true` when the most recently selected/probed encoder supports packed YCoCg-R 4:4:4.
    */
-  bool is_vaapi_encoder_active();
+  bool is_packed_ycocgr_encoder_active();
 
   /**
-   * @brief Check whether VAAPI HEVC 10-bit (`DYNAMIC_RANGE`) is active and supported.
+   * @brief Check whether packed YCoCg-R 4:4:4 over 10-bit HEVC P010 is active and supported.
    *
-   * @return `true` when VAAPI is active and passed the HEVC `DYNAMIC_RANGE` probe.
+   * @return `true` when a packed-capable encoder is active and passed the HEVC `DYNAMIC_RANGE` probe.
    */
-  bool is_vaapi_hevc_10bit_supported();
+  bool is_packed_ycocgr_supported();
 
   /**
    * @brief Resolve a client-requested dynamic range against probed encoder capabilities.

@@ -71,8 +71,8 @@ namespace video {
    * @brief Validate a client packed YCoCg-R request against encoder capabilities and bounds.
    *
    * @param mode Requested `sdsChromaMode` string (empty disables packed mode).
-   * @param is_vaapi Whether the active hardware encoder is VAAPI.
-   * @param hevc_10bit_supported Whether VAAPI HEVC 10-bit (`DYNAMIC_RANGE`) is supported.
+   * @param packed_encoder_supported Whether the active hardware encoder supports packed YCoCg-R (`vaapi`, `amdvce`, or `quicksync`).
+   * @param hevc_10bit_supported Whether HEVC 10-bit (`DYNAMIC_RANGE`) is supported.
    * @param video_format Negotiated codec (`1` = HEVC).
    * @param dynamic_range Requested dynamic range (`0` = SDR; HDR is rejected).
    * @param logical_w Logical stream width in pixels.
@@ -82,7 +82,7 @@ namespace video {
    */
   bool validate_packed_ycocgr_request(
     std::string_view mode,
-    bool is_vaapi,
+    bool packed_encoder_supported,
     bool hevc_10bit_supported,
     int video_format,
     int dynamic_range,
