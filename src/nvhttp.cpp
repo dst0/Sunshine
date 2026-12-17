@@ -530,6 +530,10 @@ namespace nvhttp {
         continue;
       }
 
+      if (config::nvhttp.require_cnsa2 && !crypto::is_cnsa2_compliant_cert(certificate)) {
+        continue;
+      }
+
       cert_chain.add(std::move(certificate));
     }
   }
@@ -648,6 +652,18 @@ namespace nvhttp {
     std::lock_guard lock {client_auth_mutex()};
     client_root = std::move(client);
     rebuild_client_cert_chain();
+    if (config::nvhttp.require_cnsa2) {
+      std::size_t legacy_count = 0;
+      for (const auto &named_cert : client_root.named_devices) {
+        if (const auto cert = crypto::x509(named_cert.cert); cert && !crypto::is_cnsa2_compliant_cert(cert)) {
+          ++legacy_count;
+        }
+      }
+      if (legacy_count > 0) {
+        BOOST_LOG(warning) << legacy_count
+                           << " paired client(s) use non-CNSA-2.0 certificates and are disabled while require_cnsa2 is enabled; re-pair or remove them"sv;
+      }
+    }
   }
 
   /**
@@ -2827,11 +2843,13 @@ namespace nvhttp {
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     std::lock_guard lock {client_auth_mutex()};
     for (const auto &named_cert : client_root.named_devices) {
+      const auto certificate = crypto::x509(named_cert.cert);
       nlohmann::json named_cert_node;
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
       named_cert_node["enabled"] = named_cert.enabled;
       named_cert_node["permissions"] = named_cert.permissions;
+      named_cert_node["cnsa2_compliant"] = certificate && crypto::is_cnsa2_compliant_cert(certificate);
       named_cert_nodes.push_back(named_cert_node);
     }
 
@@ -3453,7 +3471,11 @@ namespace nvhttp {
     std::lock_guard lock {client_auth_mutex()};
     auto err_str = verify_client_certificate(x509.get());
     if (err_str) {
-      BOOST_LOG(warning) << "SSL Verification error :: "sv << err_str;
+      if (std::string_view(err_str) == crypto::UNPAIRED_CERTIFICATE_ERROR) {
+        BOOST_LOG(debug) << "SSL Verification :: "sv << err_str;
+      } else {
+        BOOST_LOG(warning) << "SSL Verification error :: "sv << err_str;
+      }
 
       return std::nullopt;
     }
@@ -3827,6 +3849,16 @@ namespace nvhttp {
 
       std::lock_guard lock {client_auth_mutex()};
       return verify_client_certificate(certificate.get()) == nullptr;
+    }
+
+    const char *verify_client_certificate_error(const std::string_view cert) {
+      auto certificate = crypto::x509(cert);
+      std::lock_guard lock {client_auth_mutex()};
+      return verify_client_certificate(certificate.get());
+    }
+
+    std::optional<verified_client_t> verify_client_connection(const std::uint8_t *cert_der, const std::size_t cert_der_len) {
+      return nvhttp::verify_client_connection(cert_der, cert_der_len);
     }
 
     bool complete_pairing(const std::string_view pairing_id, const bool success) {

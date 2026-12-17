@@ -755,6 +755,23 @@ namespace nvhttp {
     bool authorize_client_certificate(std::string_view cert);
 
     /**
+     * @brief Return the exact verification error string for a PEM-encoded client certificate.
+     *
+     * @param cert PEM-encoded certificate presented by a client.
+     * @return `nullptr` when authorized, otherwise the error string returned by @ref verify_client_certificate.
+     */
+    const char *verify_client_certificate_error(std::string_view cert);
+
+    /**
+     * @brief Invoke the TLS connection client-certificate verifier directly for unit testing.
+     *
+     * @param cert_der DER-encoded leaf certificate bytes.
+     * @param cert_der_len Length of `cert_der` in bytes.
+     * @return Verified client identity, or no value when denied.
+     */
+    std::optional<verified_client_t> verify_client_connection(const std::uint8_t *cert_der, std::size_t cert_der_len);
+
+    /**
      * @brief Complete and remove a pairing session without running the protocol phases.
      *
      * @param pairing_id Operator approval identifier of the test session.

@@ -18,11 +18,14 @@ namespace crypto {
    * @brief OpenSSL X.509 subject/issuer name pointer with automatic release.
    */
   using x509_name_t = util::safe_ptr<X509_NAME, &X509_NAME_free>;
-  constexpr char UNPAIRED_CERTIFICATE_ERROR[] = "Client certificate identity is not paired";  ///< Error returned when no exact stored certificate matches.
 
   cert_chain_t::cert_chain_t() = default;
 
   void cert_chain_t::add(x509_t &&cert) {
+    if (!cert) {
+      return;
+    }
+
     x509_store_t x509_store {X509_STORE_new()};
 
     X509_STORE_add_cert(x509_store.get(), cert.get());
@@ -50,8 +53,15 @@ namespace crypto {
   }
 
   const char *cert_chain_t::verify(x509_t::element_type *cert) {
-    int err_code = 0;
+    if (!cert) {
+      return UNPAIRED_CERTIFICATE_ERROR;
+    }
+
     for (auto &[trusted_cert, x509_store] : _certs) {
+      if (!trusted_cert || X509_cmp(trusted_cert.get(), cert) != 0) {
+        continue;
+      }
+
       auto fg = util::fail_guard([this]() {
         X509_STORE_CTX_cleanup(_cert_ctx.get());
       });
@@ -65,22 +75,14 @@ namespace crypto {
       X509_STORE_CTX_set_flags(_cert_ctx.get(), X509_V_FLAG_PARTIAL_CHAIN);
 
       if (auto err = X509_verify_cert(_cert_ctx.get()); err == 1) {
-        if (X509_cmp(trusted_cert.get(), cert) == 0) {
-          return nullptr;
-        }
-
-        err_code = X509_V_ERR_CERT_REJECTED;
-        continue;
+        return nullptr;
       }
 
-      err_code = X509_STORE_CTX_get_error(_cert_ctx.get());
-
-      if (err_code != X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT && err_code != X509_V_ERR_INVALID_CA) {
-        return X509_verify_cert_error_string(err_code);
-      }
+      const int err_code = X509_STORE_CTX_get_error(_cert_ctx.get());
+      return X509_verify_cert_error_string(err_code);
     }
 
-    return err_code == 0 ? UNPAIRED_CERTIFICATE_ERROR : X509_verify_cert_error_string(err_code);
+    return UNPAIRED_CERTIFICATE_ERROR;
   }
 
   namespace cipher {

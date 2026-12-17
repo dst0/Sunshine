@@ -147,6 +147,16 @@ namespace confighttp {
   void savePin(const resp_https_t &response, const req_https_t &request);
 
   /**
+   * @brief Get the list of paired clients.
+   *
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/clients/list|:| GET|:| null}
+   */
+  void getClients(const resp_https_t &response, const req_https_t &request);
+
+  /**
    * @brief Unpair a single paired client and terminate its active sessions.
    *
    * @param response The HTTP response object.

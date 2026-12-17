@@ -8,14 +8,21 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
 // local includes
 #include <src/config.h>
+#include <src/crypto.h>
+#include <src/logging.h>
 #include <src/nvhttp.h>
 
 namespace fs = std::filesystem;
@@ -34,10 +41,12 @@ protected:
     BaseTest::SetUp();
     original_state_file = config::nvhttp.file_state;
     original_fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];
+    original_require_cnsa2 = config::nvhttp.require_cnsa2;
     state_file = fs::path {SUNSHINE_TEST_BIN_DIR} / "client_authorization_state.json";
 
     config::nvhttp.file_state = state_file.string();
     config::sunshine.flags[config::flag::FRESH_STATE] = false;
+    config::nvhttp.require_cnsa2 = false;
     nvhttp::test_support::reset_client_state();
 
     std::error_code remove_error;
@@ -54,6 +63,7 @@ protected:
 
     config::nvhttp.file_state = original_state_file;
     config::sunshine.flags[config::flag::FRESH_STATE] = original_fresh_state;
+    config::nvhttp.require_cnsa2 = original_require_cnsa2;
     BaseTest::TearDown();
   }
 
@@ -61,6 +71,15 @@ private:
   fs::path state_file;  ///< Task-specific persisted state fixture.
   std::string original_state_file;  ///< State-file setting restored after each test.
   bool original_fresh_state;  ///< Fresh-state flag restored after each test.
+  bool original_require_cnsa2;  ///< CNSA 2.0 requirement flag restored after each test.
+};
+
+class Cnsa2ClientAuthorizationTest: public ClientAuthorizationTest {
+protected:
+  void SetUp() override {
+    ClientAuthorizationTest::SetUp();
+    config::nvhttp.require_cnsa2 = true;
+  }
 };
 
 TEST_F(ClientAuthorizationTest, CanonicalIdentityFailsClosedAndTracksEnableState) {
@@ -249,4 +268,86 @@ TEST(NvhttpSurroundParamsTest, AcceptsOnlyOneToSixteenAsciiDigits) {
   EXPECT_FALSE(nvhttp::test_support::is_valid_surround_params("12a"));
   EXPECT_TRUE(nvhttp::test_support::sanitize_surround_params("12;echo").empty());
   EXPECT_TRUE(nvhttp::test_support::sanitize_surround_params("12345678901234567").empty());
+}
+
+namespace {
+  std::streampos current_log_end() {
+    logging::log_flush();
+    std::ifstream input {"test_sunshine.log", std::ios::binary | std::ios::ate};
+    return input.is_open() ? input.tellg() : std::streampos {0};
+  }
+
+  std::string read_log_from(const std::streampos start_pos) {
+    logging::log_flush();
+    std::ifstream input {"test_sunshine.log", std::ios::binary};
+    if (!input.is_open()) {
+      return {};
+    }
+    if (start_pos > 0) {
+      input.seekg(start_pos);
+    }
+    return {std::istreambuf_iterator<char> {input}, std::istreambuf_iterator<char> {}};
+  }
+}  // namespace
+
+TEST_F(Cnsa2ClientAuthorizationTest, ExcludesLegacyClientFromAuthWhileKeepingItListedAndUnpairable) {
+  const auto rsa_credentials = crypto::gen_creds("Legacy RSA Client", 2048);
+  const auto p384_credentials = crypto::gen_cnsa2_tls_creds("Modern P384 Client");
+
+  const auto rsa_uuid = nvhttp::test_support::add_client("legacy-rsa", rsa_credentials.x509, true);
+  const auto p384_uuid = nvhttp::test_support::add_client("modern-p384", p384_credentials.x509, true);
+  ASSERT_FALSE(rsa_uuid.empty());
+  ASSERT_FALSE(p384_uuid.empty());
+
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(rsa_credentials.x509));
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(p384_credentials.x509));
+
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2u);
+  const auto rsa_it = std::ranges::find_if(clients, [&](const auto &entry) {
+    return entry.at("uuid") == rsa_uuid;
+  });
+  const auto p384_it = std::ranges::find_if(clients, [&](const auto &entry) {
+    return entry.at("uuid") == p384_uuid;
+  });
+  ASSERT_NE(rsa_it, clients.end());
+  ASSERT_NE(p384_it, clients.end());
+  EXPECT_FALSE(rsa_it->at("cnsa2_compliant").get<bool>());
+  EXPECT_TRUE(p384_it->at("cnsa2_compliant").get<bool>());
+
+  // Reloading persisted state under require_cnsa2 logs one summary warning for the legacy client.
+  const auto log_start = current_log_end();
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto reload_log = read_log_from(log_start);
+  EXPECT_TRUE(reload_log.contains("1 paired client(s) use non-CNSA-2.0 certificates"));
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(rsa_credentials.x509));
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(p384_credentials.x509));
+
+  // Legacy client remains unpairable via its UUID.
+  EXPECT_TRUE(nvhttp::unpair_client(rsa_uuid));
+  EXPECT_EQ(nvhttp::get_all_clients().size(), 1u);
+  EXPECT_TRUE(nvhttp::get_cert_by_uuid(rsa_uuid).empty());
+}
+
+TEST_F(Cnsa2ClientAuthorizationTest, UnpairedP384ClientReturnsUnpairedErrorWithoutWarningLog) {
+  const auto paired_p384 = crypto::gen_cnsa2_tls_creds("Paired P384 Client");
+  const auto unpaired_p384 = crypto::gen_cnsa2_tls_creds("Unpaired P384 Client");
+
+  ASSERT_FALSE(nvhttp::test_support::add_client("paired-p384", paired_p384.x509, true).empty());
+  EXPECT_STREQ(
+    nvhttp::test_support::verify_client_certificate_error(unpaired_p384.x509),
+    crypto::UNPAIRED_CERTIFICATE_ERROR
+  );
+
+  const auto unpaired_der = crypto::x509_der(crypto::x509(unpaired_p384.x509));
+  ASSERT_TRUE(unpaired_der.has_value());
+
+  const auto log_start = current_log_end();
+  const auto verified = nvhttp::test_support::verify_client_connection(unpaired_der->data(), unpaired_der->size());
+  EXPECT_FALSE(verified.has_value());
+
+  const auto new_log = read_log_from(log_start);
+  EXPECT_FALSE(new_log.contains("Warning: SSL Verification error"));
+  EXPECT_TRUE(new_log.contains("Debug: SSL Verification :: Client certificate identity is not paired"));
 }

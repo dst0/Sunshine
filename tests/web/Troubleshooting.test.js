@@ -21,7 +21,7 @@ import en from '../../src_assets/common/assets/web/public/assets/locale/en.json'
  * @param {object|null} i18n Optional Vue I18n plugin.
  * @return {Promise<object>} Mounted troubleshooting wrapper.
  */
-async function mountTroubleshooting(platform, gamepadDriver, licenseStatus = {}, permissions = [], i18n = null) {
+async function mountTroubleshooting(platform, gamepadDriver, licenseStatus = {}, permissions = [], i18n = null, clientsResponse = { status: true, named_certs: [] }) {
   vi.stubGlobal('fetch', vi.fn(async (url) => {
     if (url === '/api/config') {
       return { json: async () => ({ platform, gamepad_driver: gamepadDriver }) }
@@ -52,7 +52,7 @@ async function mountTroubleshooting(platform, gamepadDriver, licenseStatus = {},
       return { text: async () => '' }
     }
     if (url === './api/clients/list') {
-      return { json: async () => ({ status: true, named_certs: [] }) }
+      return { json: async () => clientsResponse }
     }
     if (url === './api/csrf-token') {
       return { ok: true, status: 200, json: async () => ({ csrf_token: 'test-csrf-token' }) }
@@ -400,5 +400,49 @@ describe('apiFetch CSRF handling', () => {
     expect(response.status).toBe(400)
     expect(postCalls).toBe(1)
     expect(notifySpy).toHaveBeenCalledWith('_common.csrf_error_desc', '_common.csrf_error')
+  })
+})
+
+describe('CNSA 2.0 client compatibility badge', () => {
+  it('renders warning badge only when cnsa2_required is true and cnsa2_compliant is false', async () => {
+    const wrapper = await mountTroubleshooting('linux', 'none', {}, [], null, {
+      status: true,
+      cnsa2_required: true,
+      named_certs: [
+        { uuid: 'legacy-1', name: 'Legacy Client', enabled: true, permissions: [], cnsa2_compliant: false },
+        { uuid: 'modern-1', name: 'Modern Client', enabled: true, permissions: [], cnsa2_compliant: true },
+        { uuid: 'unknown-1', name: 'Unknown Field Client', enabled: true, permissions: [] },
+      ],
+    })
+
+    const badges = wrapper.findAll('[data-testid="client-cnsa2-incompatible"]')
+    expect(badges).toHaveLength(1)
+    expect(badges[0].text()).toBe('troubleshooting.cnsa2_incompatible_badge')
+    const rows = wrapper.findAll('.list-group-item')
+    const legacyRow = rows.find(row => row.text().includes('Legacy Client'))
+    const modernRow = rows.find(row => row.text().includes('Modern Client'))
+    const unknownRow = rows.find(row => row.text().includes('Unknown Field Client'))
+    expect(legacyRow.find('[data-testid="client-cnsa2-incompatible"]').exists()).toBe(true)
+    expect(modernRow.find('[data-testid="client-cnsa2-incompatible"]').exists()).toBe(false)
+    expect(unknownRow.find('[data-testid="client-cnsa2-incompatible"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('hides warning badge when cnsa2_required is false or omitted', async () => {
+    for (const clientsResponse of [
+      {
+        status: true,
+        cnsa2_required: false,
+        named_certs: [{ uuid: 'legacy-1', name: 'Legacy Client', enabled: true, permissions: [], cnsa2_compliant: false }],
+      },
+      {
+        status: true,
+        named_certs: [{ uuid: 'legacy-2', name: 'Legacy Client 2', enabled: true, permissions: [], cnsa2_compliant: false }],
+      },
+    ]) {
+      const wrapper = await mountTroubleshooting('linux', 'none', {}, [], null, clientsResponse)
+      expect(wrapper.findAll('[data-testid="client-cnsa2-incompatible"]')).toHaveLength(0)
+      wrapper.unmount()
+    }
   })
 })
