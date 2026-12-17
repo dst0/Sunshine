@@ -22,6 +22,10 @@ namespace crypto {
   cert_chain_t::cert_chain_t() = default;
 
   void cert_chain_t::add(x509_t &&cert) {
+    if (!cert) {
+      return;
+    }
+
     x509_store_t x509_store {X509_STORE_new()};
 
     X509_STORE_add_cert(x509_store.get(), cert.get());
@@ -54,7 +58,7 @@ namespace crypto {
     }
 
     for (auto &[trusted_cert, x509_store] : _certs) {
-      if (X509_cmp(trusted_cert.get(), cert) != 0) {
+      if (!trusted_cert || X509_cmp(trusted_cert.get(), cert) != 0) {
         continue;
       }
 

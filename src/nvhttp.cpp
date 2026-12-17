@@ -655,7 +655,7 @@ namespace nvhttp {
     if (config::nvhttp.require_cnsa2) {
       std::size_t legacy_count = 0;
       for (const auto &named_cert : client_root.named_devices) {
-        if (!crypto::is_cnsa2_compliant_cert(crypto::x509(named_cert.cert))) {
+        if (const auto cert = crypto::x509(named_cert.cert); cert && !crypto::is_cnsa2_compliant_cert(cert)) {
           ++legacy_count;
         }
       }

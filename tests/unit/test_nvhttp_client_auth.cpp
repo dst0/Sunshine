@@ -273,13 +273,13 @@ TEST(NvhttpSurroundParamsTest, AcceptsOnlyOneToSixteenAsciiDigits) {
 namespace {
   std::streampos current_log_end() {
     logging::log_flush();
-    std::ifstream input {"test_sunshine.log", std::ios::ate};
+    std::ifstream input {"test_sunshine.log", std::ios::binary | std::ios::ate};
     return input.is_open() ? input.tellg() : std::streampos {0};
   }
 
   std::string read_log_from(const std::streampos start_pos) {
     logging::log_flush();
-    std::ifstream input {"test_sunshine.log"};
+    std::ifstream input {"test_sunshine.log", std::ios::binary};
     if (!input.is_open()) {
       return {};
     }

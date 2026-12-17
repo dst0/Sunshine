@@ -459,7 +459,7 @@
           <div class="d-flex align-items-center">
             <div class="flex-grow-1">
               {{ client.name !== "" ? client.name : $t('troubleshooting.unpair_single_unknown') }}
-              <span class="badge bg-warning text-dark ms-2" data-testid="client-cnsa2-incompatible" v-if="cnsa2Required && client.cnsa2_compliant === false">{{ $t('troubleshooting.cnsa2_incompatible_badge') }}</span>
+              <span class="badge bg-warning text-dark text-wrap ms-2" data-testid="client-cnsa2-incompatible" v-if="cnsa2Required && client.cnsa2_compliant === false">{{ $t('troubleshooting.cnsa2_incompatible_badge') }}</span>
             </div>
             <div class="form-check form-switch ms-2 mb-0">
               <input class="form-check-input" type="checkbox" role="switch"

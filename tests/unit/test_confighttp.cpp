@@ -3016,7 +3016,8 @@ TEST_F(ConfigHttpTest, UnpairAndUnpairAllRevokePairedClients) {
   nvhttp::test_support::reset_client_state();
   const auto restore = util::fail_guard([&]() {
     nvhttp::test_support::reset_client_state();
-    std::filesystem::remove(state_file);
+    std::error_code ec;
+    std::filesystem::remove(state_file, ec);
     config::nvhttp.file_state = saved_state_file;
     config::sunshine.flags[config::flag::FRESH_STATE] = saved_fresh_state;
   });
@@ -3210,7 +3211,8 @@ TEST_F(ConfigHttpTest, ClientsListReportsCnsa2RequiredAndClientCompliance) {
   nvhttp::test_support::reset_client_state();
   const auto restore = util::fail_guard([&]() {
     nvhttp::test_support::reset_client_state();
-    std::filesystem::remove(state_file);
+    std::error_code ec;
+    std::filesystem::remove(state_file, ec);
     config::nvhttp.file_state = saved_state_file;
     config::sunshine.flags[config::flag::FRESH_STATE] = saved_fresh_state;
     config::nvhttp.require_cnsa2 = saved_require_cnsa2;
