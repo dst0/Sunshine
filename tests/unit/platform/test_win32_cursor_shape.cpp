@@ -19,8 +19,14 @@ TEST(Win32CursorShapeTest, ConvertsAlphaColorCursorAndUnpremultiplies) {
   // pixel 0: alpha=128, R=64, G=0, B=32 -> straight alpha R~=128, G=0, B~=64, A=128
   // pixel 1: alpha=0, R=0, G=0, B=0 -> transparent
   const std::array<std::uint8_t, 8> pixels {
-    32u, 0u, 64u, 128u,
-    0u, 0u, 0u, 0u,
+    32u,
+    0u,
+    64u,
+    128u,
+    0u,
+    0u,
+    0u,
+    0u,
   };
   platf::cursor_shape_t shape;
   platf::cursor_shape_from_win32_color(pixels.data(), 8, nullptr, 0, 2, 1, 5, -2, 11u, shape);
@@ -46,13 +52,31 @@ TEST(Win32CursorShapeTest, MaskedColorCursorDerivesAlphaFromAndMaskWhenAlphaByte
   // 3x2 color buffer with all alpha bytes == 0, stride = 16 (padded), mask_stride = 4 (DWORD-aligned)
   std::vector<std::uint8_t> color(2u * 16u, 0u);
   // Row 0: (0,0) blue=(10,20,30), (1,0) green=(40,50,60), (2,0) red=(70,80,90)
-  color[0] = 10u; color[1] = 20u; color[2] = 30u; color[3] = 0u;
-  color[4] = 40u; color[5] = 50u; color[6] = 60u; color[7] = 0u;
-  color[8] = 70u; color[9] = 80u; color[10] = 90u; color[11] = 0u;
+  color[0] = 10u;
+  color[1] = 20u;
+  color[2] = 30u;
+  color[3] = 0u;
+  color[4] = 40u;
+  color[5] = 50u;
+  color[6] = 60u;
+  color[7] = 0u;
+  color[8] = 70u;
+  color[9] = 80u;
+  color[10] = 90u;
+  color[11] = 0u;
   // Row 1: (0,1) cyan=(11,22,33), (1,1) yellow=(44,55,66), (2,1) white=(77,88,99)
-  color[16] = 11u; color[17] = 22u; color[18] = 33u; color[19] = 0u;
-  color[20] = 44u; color[21] = 55u; color[22] = 66u; color[23] = 0u;
-  color[24] = 77u; color[25] = 88u; color[26] = 99u; color[27] = 0u;
+  color[16] = 11u;
+  color[17] = 22u;
+  color[18] = 33u;
+  color[19] = 0u;
+  color[20] = 44u;
+  color[21] = 55u;
+  color[22] = 66u;
+  color[23] = 0u;
+  color[24] = 77u;
+  color[25] = 88u;
+  color[26] = 99u;
+  color[27] = 0u;
 
   // AND mask (MSB = x=0):
   // Row 0: x=0 -> 0 (opaque), x=1 -> 1 (transparent), x=2 -> 0 (opaque) => 0b01000000 = 0x40
@@ -73,15 +97,37 @@ TEST(Win32CursorShapeTest, MaskedColorCursorDerivesAlphaFromAndMaskWhenAlphaByte
   ASSERT_EQ(shape.bgra.size(), 3u * 2u * 4u);
 
   const std::array<std::uint8_t, 24> expected {
-    10u, 20u, 30u, 255u,  0u, 0u, 0u, 0u,     70u, 80u, 90u, 255u,
-    0u, 0u, 0u, 0u,       44u, 55u, 66u, 255u, 0u, 0u, 0u, 0u,
+    10u,
+    20u,
+    30u,
+    255u,
+    0u,
+    0u,
+    0u,
+    0u,
+    70u,
+    80u,
+    90u,
+    255u,
+    0u,
+    0u,
+    0u,
+    0u,
+    44u,
+    55u,
+    66u,
+    255u,
+    0u,
+    0u,
+    0u,
+    0u,
   };
   EXPECT_TRUE(std::equal(shape.bgra.begin(), shape.bgra.end(), expected.begin()));
 }
 
 TEST(Win32CursorShapeTest, MaskedColorCursorAllMaskedOutBecomesInvisible) {
   const std::vector<std::uint8_t> color(2u * 8u, 0x11u * 0u);  // all zeros (alpha == 0)
-  const std::vector<std::uint8_t> and_mask(2u * 4u, 0xFFu);    // all transparent
+  const std::vector<std::uint8_t> and_mask(2u * 4u, 0xFFu);  // all transparent
 
   platf::cursor_shape_t shape;
   platf::cursor_shape_from_win32_color(color.data(), 8, and_mask.data(), 4, 2, 2, 0, 0, 22u, shape);

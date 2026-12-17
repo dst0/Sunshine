@@ -2379,9 +2379,7 @@ namespace platf {
   bool get_d3d11_shared_img(const img_t &img, d3d11_shared_img_t &out) {
     out = d3d11_shared_img_t {};
     const auto *d3d_img = dynamic_cast<const dxgi::img_d3d_t *>(&img);
-    if (!d3d_img || !d3d_img->is_vram_only || d3d_img->blank ||
-        !d3d_img->capture_texture || !d3d_img->encoder_texture_handle ||
-        d3d_img->width <= 0 || d3d_img->height <= 0) {
+    if (!d3d_img || !d3d_img->is_vram_only || d3d_img->blank || !d3d_img->capture_texture || !d3d_img->encoder_texture_handle || d3d_img->width <= 0 || d3d_img->height <= 0) {
       return false;
     }
     out.shared_handle = static_cast<void *>(d3d_img->encoder_texture_handle);

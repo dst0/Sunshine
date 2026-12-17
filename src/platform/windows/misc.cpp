@@ -2067,10 +2067,12 @@ namespace platf {
               const int mask_h = mask_bm.bmHeight < 0 ? -mask_bm.bmHeight : mask_bm.bmHeight;
               if (mask_w >= crop_w && mask_h >= crop_h) {
                 mask_stride = ((mask_w + 31) / 32) * 4;
+
                 struct {
                   BITMAPINFOHEADER bmiHeader;
                   RGBQUAD bmiColors[2];
                 } mask_bi {};
+
                 mask_bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
                 mask_bi.bmiHeader.biWidth = mask_w;
                 mask_bi.bmiHeader.biHeight = -mask_h;  // Top-down 1-bpp AND mask
@@ -2115,10 +2117,12 @@ namespace platf {
           }
 
           const int mask_stride = ((raw_w + 31) / 32) * 4;
+
           struct {
             BITMAPINFOHEADER bmiHeader;
             RGBQUAD bmiColors[2];
           } mask_bi {};
+
           mask_bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
           mask_bi.bmiHeader.biWidth = raw_w;
           mask_bi.bmiHeader.biHeight = -total_h;  // Top-down: AND mask then XOR mask

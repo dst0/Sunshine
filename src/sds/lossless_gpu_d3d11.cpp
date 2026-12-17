@@ -679,8 +679,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         std::vector<std::uint8_t> &out_packet,
         encode_stats_t *out_stats
       ) override {
-        if (!supports_d3d11_shared() || !frame.shared_handle || !frame.tex_key ||
-            frame.width <= 0 || frame.height <= 0 || frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM) {
+        if (!supports_d3d11_shared() || !frame.shared_handle || !frame.tex_key || frame.width <= 0 || frame.height <= 0 || frame.width > MAX_FRAME_DIM || frame.height > MAX_FRAME_DIM) {
           return false;
         }
         if (hash_algo == hash_algo_e::blake3) {
@@ -718,9 +717,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         }
 
         const float inv_sdr_white =
-          (is_fp16 && std::isfinite(frame.inv_sdr_white_scale) && frame.inv_sdr_white_scale > 0.0f)
-            ? frame.inv_sdr_white_scale
-            : 1.0f;
+          (is_fp16 && std::isfinite(frame.inv_sdr_white_scale) && frame.inv_sdr_white_scale > 0.0f) ? frame.inv_sdr_white_scale : 1.0f;
         const std::vector<copy_rect_t> no_copy_rects;
         if (!update_params(width, height, tiles_x, tiles_y, is_keyframe, no_copy_rects, is_fp16, inv_sdr_white)) {
           return false;
@@ -797,12 +794,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         auto it = shared_cache_.find(frame.img_id);
         if (it != shared_cache_.end()) {
           const auto &e = it->second;
-          if (e.tex_key == frame.tex_key &&
-              e.shared_handle == frame.shared_handle &&
-              e.dxgi_format == frame.dxgi_format &&
-              e.width == frame.width &&
-              e.height == frame.height &&
-              e.texture && e.mutex && e.srv) {
+          if (e.tex_key == frame.tex_key && e.shared_handle == frame.shared_handle && e.dxgi_format == frame.dxgi_format && e.width == frame.width && e.height == frame.height && e.texture && e.mutex && e.srv) {
             return &it->second;
           }
           shared_cache_.erase(it);
@@ -834,9 +826,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
 
         D3D11_TEXTURE2D_DESC desc {};
         entry.texture->GetDesc(&desc);
-        if (static_cast<int>(desc.Width) != frame.width ||
-            static_cast<int>(desc.Height) != frame.height ||
-            static_cast<std::uint32_t>(desc.Format) != frame.dxgi_format) {
+        if (static_cast<int>(desc.Width) != frame.width || static_cast<int>(desc.Height) != frame.height || static_cast<std::uint32_t>(desc.Format) != frame.dxgi_format) {
           return nullptr;
         }
 
@@ -1101,8 +1091,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
         pud.Format = DXGI_FORMAT_UNKNOWN;
         pud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
         pud.Buffer.NumElements = static_cast<UINT>(frame_bytes / 4u);
-        if (FAILED(device_->CreateShaderResourceView(pred_buf_.Get(), &psd, &pred_srv_)) ||
-            FAILED(device_->CreateUnorderedAccessView(pred_buf_.Get(), &pud, &pred_uav_))) {
+        if (FAILED(device_->CreateShaderResourceView(pred_buf_.Get(), &psd, &pred_srv_)) || FAILED(device_->CreateUnorderedAccessView(pred_buf_.Get(), &pud, &pred_uav_))) {
           return false;
         }
         cap_upload_bytes_ = frame_bytes;
@@ -1138,8 +1127,7 @@ void cs_unpack_tex_to_bgra(uint3 gid : SV_DispatchThreadID) {
           return SUCCEEDED(device_->CreateShaderResourceView(buf.Get(), &sd, &srv)) &&
                  SUCCEEDED(device_->CreateUnorderedAccessView(buf.Get(), &ud, &uav));
         };
-        if (!make_rw_buf(curr_gpu_buf_, curr_gpu_srv_, curr_gpu_uav_) ||
-            !make_rw_buf(prev_gpu_buf_, prev_gpu_srv_, prev_gpu_uav_)) {
+        if (!make_rw_buf(curr_gpu_buf_, curr_gpu_srv_, curr_gpu_uav_) || !make_rw_buf(prev_gpu_buf_, prev_gpu_srv_, prev_gpu_uav_)) {
           return false;
         }
         cap_gpu_bytes_ = frame_bytes;
