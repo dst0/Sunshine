@@ -537,7 +537,7 @@ namespace system_tray {
     const bool version_compatible,
     const std::string_view supported_versions
   ) {
-    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE || !installed || version_compatible) {
+    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE || !installed || version_compatible) {
       return;
     }
     #ifdef _WIN32
@@ -854,7 +854,9 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[2];
     tray.notification_title = "Stream Started";
 
-    static std::string msg = std::format("Streaming started for {}", app_name);
+    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
+    static std::string msg;
+    msg = std::format("Streaming started for {}", app_name);
     tray.notification_text = msg.c_str();
     tray.tooltip = msg.c_str();
     tray.notification_icon = tray.allIconPaths[2];
@@ -874,7 +876,9 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[3];
     tray_update(&tray);
 
-    static std::string msg = std::format("Streaming paused for {}", app_name);
+    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
+    static std::string msg;
+    msg = std::format("Streaming paused for {}", app_name);
     tray.icon = tray.allIconPaths[3];
     tray.notification_title = "Stream Paused";
     tray.notification_text = msg.c_str();
@@ -896,7 +900,9 @@ namespace system_tray {
     tray.icon = tray.allIconPaths[0];
     tray_update(&tray);
 
-    static std::string msg = std::format("Application {} successfully stopped", app_name);
+    // The tray keeps a pointer to the text, so it lives in static storage; set it on every call.
+    static std::string msg;
+    msg = std::format("Application {} successfully stopped", app_name);
     tray.icon = tray.allIconPaths[0];
     tray.notification_icon = tray.allIconPaths[0];
     tray.notification_title = "Application Stopped";

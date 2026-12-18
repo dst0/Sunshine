@@ -1101,7 +1101,7 @@ namespace rtsp_stream {
     std::stringstream ss;
 
     // Tell the client about our supported features
-    auto feature_flags = (uint32_t) platf::get_capabilities();
+    auto feature_flags = static_cast<uint32_t>(platf::get_capabilities() | platf::platform_caps::controller_model);
     if (sds::mic::should_advertise(session.client_cert)) {
       feature_flags |= sds::mic::FEATURE_FLAG;
     }
