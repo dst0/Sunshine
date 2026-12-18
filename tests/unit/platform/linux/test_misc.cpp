@@ -114,6 +114,7 @@ namespace {
      * @brief Restore the real KMS check, the configured capture method, and an unchosen capture method.
      */
     void TearDown() override {
+      platf::set_display_backend_ensurer_for_testing({});
       platf::set_kms_verifier_for_testing({});
       platf::reset_capture_sources_for_testing();
       config::video.capture = saved_capture_;
@@ -437,6 +438,47 @@ TEST_F(CaptureSources, DisplayRetriesKmsInAutomaticMode) {
   EXPECT_EQ(platf::display(platf::mem_type_e::unknown, {}, video::config_t {}), nullptr);
   EXPECT_EQ(checks, 1);
 }
+
+    #if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
+// Automatic capture with no capture source yet and no lit KMS display still invokes the display
+// backend switcher before falling back to KMS retry.
+TEST_F(CaptureSources, DisplayEnsuresDisplayBackendInAutomaticModeWhenNoKmsDisplayIsLit) {
+  config::video.capture.clear();
+  int kms_checks = 0;
+  int ensurer_calls = 0;
+  platf::set_kms_verifier_for_testing([&kms_checks] {
+    ++kms_checks;
+    return false;
+  });
+  platf::set_display_backend_ensurer_for_testing([&ensurer_calls] {
+    ++ensurer_calls;
+    return false;
+  });
+
+  EXPECT_EQ(platf::display(platf::mem_type_e::unknown, {}, video::config_t {}), nullptr);
+  EXPECT_EQ(kms_checks, 1);
+  EXPECT_EQ(ensurer_calls, 1);
+}
+
+// Explicit KMS capture does not invoke the X11/Wayland display backend switcher when no display is lit.
+TEST_F(CaptureSources, DisplaySkipsDisplayBackendSwitchWhenKmsCaptureSelected) {
+  config::video.capture = "kms";
+  int kms_checks = 0;
+  int ensurer_calls = 0;
+  platf::set_kms_verifier_for_testing([&kms_checks] {
+    ++kms_checks;
+    return false;
+  });
+  platf::set_display_backend_ensurer_for_testing([&ensurer_calls] {
+    ++ensurer_calls;
+    return false;
+  });
+
+  EXPECT_EQ(platf::display(platf::mem_type_e::unknown, {}, video::config_t {}), nullptr);
+  EXPECT_EQ(kms_checks, 1);
+  EXPECT_EQ(ensurer_calls, 0);
+}
+    #endif
   #endif
 
 #endif  // __linux__

@@ -858,6 +858,7 @@ namespace nvhttp {
         return nullptr;
       }
       launch_session->gcm_key = std::move(combined);
+      launch_session->kem_applied = true;
     }
 
     launch_session->host_audio = host_audio;
@@ -3131,6 +3132,7 @@ namespace nvhttp {
     tree.put("root.gamesession", 1);
     tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
     tree.put("root.sdsChannelKdf", launch_session->channel_keys.has_value() ? 1 : 0);
+    tree.put("root.sdsKem", launch_session->kem_applied ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);
@@ -3354,6 +3356,7 @@ namespace nvhttp {
     tree.put("root.resume", 1);
     tree.put("root.sdsGcmAad", launch_session->rtsp_gcm_aad ? 1 : 0);
     tree.put("root.sdsChannelKdf", launch_session->channel_keys.has_value() ? 1 : 0);
+    tree.put("root.sdsKem", launch_session->kem_applied ? 1 : 0);
     if (const auto dims = resolve_negotiated_stream_dimensions(*launch_session)) {
       tree.put("root.sdsStreamWidth", dims->first);
       tree.put("root.sdsStreamHeight", dims->second);
@@ -3416,6 +3419,13 @@ namespace nvhttp {
     auto app_image = proc::proc.get_app_image((int) util::from_view(get_arg(args, "appid")));
 
     std::ifstream in(app_image, std::ios::binary);
+    if (!in.is_open()) {
+      BOOST_LOG(warning) << "Couldn't open app image at path ["sv << app_image << ']';
+      response->write(SimpleWeb::StatusCode::client_error_not_found);
+      response->close_connection_after_response = true;
+      return;
+    }
+
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
     response->write(SimpleWeb::StatusCode::success_ok, in, headers);

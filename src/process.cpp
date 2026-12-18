@@ -846,7 +846,8 @@ namespace proc {
     }
 
     // check if image is in assets directory
-    if (auto full_image_path = std::filesystem::path(config::assets_dir()) / app_image_path; std::filesystem::exists(full_image_path)) {
+    auto full_image_path = std::filesystem::path(config::assets_dir()) / app_image_path;
+    if (std::error_code ec; std::filesystem::exists(full_image_path, ec) && !ec) {
       // Validate PNG signature
       if (!check_valid_png(full_image_path)) {
         BOOST_LOG(warning) << "Invalid PNG file at path ["sv << full_image_path << ']';
