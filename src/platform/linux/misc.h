@@ -181,6 +181,13 @@ namespace platf {
   bool kms_capture_chosen_for_testing();
 
   /**
+   * @brief Replace the display backend switch ensurer used by ensure_active_display_backend(), for tests.
+   *
+   * @param ensurer Returns whether an active display backend is ready; an empty function restores the real check.
+   */
+  void set_display_backend_ensurer_for_testing(std::function<bool()> ensurer);
+
+  /**
    * @brief Open a DRM card node and drop implicit DRM master, if any.
    *
    * Performs `open(path, flags | O_CLOEXEC)` and probes the resulting fd with

@@ -1479,6 +1479,16 @@ namespace platf {
     return verifier;
   }
 
+  /**
+   * @brief Replacement for ensure_active_display_backend(), set by tests.
+   *
+   * @return Reference to the replacement, empty outside of tests.
+   */
+  static std::function<bool()> &display_backend_ensurer_for_testing() {
+    static std::function<bool()> ensurer;
+    return ensurer;
+  }
+
 #ifdef SUNSHINE_BUILD_CUDA
   std::vector<std::string> nvfbc_display_names();
   std::shared_ptr<display_t> nvfbc_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
@@ -1661,6 +1671,11 @@ namespace platf {
 #endif
   }
 
+  static bool display_switch_allowed_for_capture_config() {
+    const auto &capture = config::video.capture;
+    return capture.empty() || capture == "auto" || capture == "dual" || capture == "wlr" || capture == "x11";
+  }
+
   /**
    * @brief Log why no capture method was found at startup and whether initialization can go on.
    *
@@ -1696,6 +1711,10 @@ namespace platf {
 
   void set_kms_verifier_for_testing(std::function<bool()> verifier) {
     kms_verifier_for_testing() = std::move(verifier);
+  }
+
+  void set_display_backend_ensurer_for_testing(std::function<bool()> ensurer) {
+    display_backend_ensurer_for_testing() = std::move(ensurer);
   }
 
   void reset_capture_sources_for_testing() {
@@ -1779,9 +1798,20 @@ namespace platf {
   }
 
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
-    if (!choose_kms_capture_if_none() && kms_retry_allowed()) {
-      // Nothing to capture yet: keep the privileges dropped below, which KMS needs once a display is lit.
-      return nullptr;
+#if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
+    bool ensured_display_backend = false;
+#endif
+    if (!choose_kms_capture_if_none()) {
+#if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
+      if ((display_backend_ensurer_for_testing() || has_valid_display_switch_cmd()) && display_switch_allowed_for_capture_config()) {
+        ensure_active_display_backend();
+        ensured_display_backend = true;
+      }
+#endif
+      if (sources.none() && kms_retry_allowed()) {
+        // Nothing to capture yet: keep the privileges dropped below, which KMS needs once a display is lit.
+        return nullptr;
+      }
     }
 
     // Please ensure that KMS followed by CUDA remains at the top so that we can
@@ -1807,7 +1837,7 @@ namespace platf {
 #endif
 
 #if defined(SUNSHINE_BUILD_X11) || defined(SUNSHINE_BUILD_WAYLAND)
-    if (has_valid_display_switch_cmd()) {
+    if (!ensured_display_backend && (display_backend_ensurer_for_testing() || has_valid_display_switch_cmd())) {
       ensure_active_display_backend();
     }
     const auto backend = active_display_backend();
@@ -2796,6 +2826,9 @@ namespace platf {
   }
 
   bool ensure_active_display_backend() {
+    if (display_backend_ensurer_for_testing()) {
+      return display_backend_ensurer_for_testing()();
+    }
     if (!has_valid_display_switch_cmd()) {
       return true;
     }
