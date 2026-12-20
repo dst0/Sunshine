@@ -584,14 +584,14 @@ TEST(WaylandVirtualInputTest, CompilesKeymapWithXkbCommonAndAppliesNumLockAndCap
   struct xkb_keymap;
   struct xkb_state;
 
-  using xkb_context_new_fn = xkb_context *(*) (int);
-  using xkb_context_unref_fn = void (*) (xkb_context *);
-  using xkb_keymap_new_from_string_fn = xkb_keymap *(*) (xkb_context *, const char *, int, int);
-  using xkb_keymap_unref_fn = void (*) (xkb_keymap *);
-  using xkb_state_new_fn = xkb_state *(*) (xkb_keymap *);
-  using xkb_state_unref_fn = void (*) (xkb_state *);
-  using xkb_state_update_mask_fn = int (*) (xkb_state *, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
-  using xkb_state_key_get_one_sym_fn = std::uint32_t (*) (xkb_state *, std::uint32_t);
+  using xkb_context_new_fn = xkb_context *(*)(int);
+  using xkb_context_unref_fn = void (*)(xkb_context *);
+  using xkb_keymap_new_from_string_fn = xkb_keymap *(*)(xkb_context *, const char *, int, int);
+  using xkb_keymap_unref_fn = void (*)(xkb_keymap *);
+  using xkb_state_new_fn = xkb_state *(*)(xkb_keymap *);
+  using xkb_state_unref_fn = void (*)(xkb_state *);
+  using xkb_state_update_mask_fn = int (*)(xkb_state *, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+  using xkb_state_key_get_one_sym_fn = std::uint32_t (*)(xkb_state *, std::uint32_t);
 
   void *handle = ::dlopen("libxkbcommon.so.0", RTLD_LAZY | RTLD_LOCAL);
   ASSERT_NE(handle, nullptr) << ::dlerror();
