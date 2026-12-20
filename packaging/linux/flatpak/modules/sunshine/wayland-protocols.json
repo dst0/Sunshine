@@ -1,0 +1,16 @@
+[
+  {
+    "type": "git",
+    "x-renovate": {
+      "datasource": "git-refs",
+      "depName": "wayland/wayland-protocols",
+      "packageName": "https://github.com/LizardByte-infrastructure/wayland-protocols.git",
+      "versioning": "exact",
+      "ref": "main"
+    },
+    "url": "https://github.com/LizardByte-infrastructure/wayland-protocols.git",
+    "commit": "18c75ca1ac8eb1aaa5f9ef0bb0ceaf01bf4fec95",
+    "dest": "flatpak-cpm/wayland_protocols",
+    "disable-submodules": true
+  }
+]
