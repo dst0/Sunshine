@@ -31,6 +31,96 @@
 #include <wayland-client.h>
 
 namespace platf::wayland_virtual_input {
+  inline constexpr std::uint32_t kShiftMask = (1u << 0);  ///< XKB Shift modifier mask.
+  inline constexpr std::uint32_t kCapsLockMask = (1u << 1);  ///< XKB Lock (Caps Lock) modifier mask.
+  inline constexpr std::uint32_t kControlMask = (1u << 2);  ///< XKB Control modifier mask.
+  inline constexpr std::uint32_t kAltMask = (1u << 3);  ///< XKB Mod1 (Alt) modifier mask.
+  inline constexpr std::uint32_t kNumLockMask = (1u << 4);  ///< XKB Mod2 (Num Lock) modifier mask.
+  inline constexpr std::uint32_t kSuperMask = (1u << 6);  ///< XKB Mod4 (Super/Meta) modifier mask.
+
+  /** @brief Track depressed and locked XKB modifier masks with rising-edge lock toggles. */
+  struct modifier_state_tracker_t {
+    std::uint32_t lr_mod_bits = 0;  ///< Independent held bits for left/right depressed modifiers.
+    std::uint32_t held_lock_bits = 0;  ///< Currently held lock keys to suppress repeat toggling.
+    std::uint32_t mods_depressed = 0;  ///< Active XKB depressed modifier mask.
+    std::uint32_t mods_locked = kNumLockMask;  ///< Active XKB locked modifier mask (Num Lock enabled by default).
+
+    /** @brief Clear depressed modifiers and held lock keys while preserving locked state across reconnects. */
+    void reset_depressed() {
+      lr_mod_bits = 0;
+      held_lock_bits = 0;
+      mods_depressed = 0;
+    }
+
+    /** @brief Update modifier masks for a Linux evdev key press or release event. */
+    void update(std::uint32_t ev, bool release) {
+      auto set_bit = [&](std::uint32_t &mask, std::uint32_t bit, bool down) {
+        if (down) {
+          mask |= bit;
+        } else {
+          mask &= ~bit;
+        }
+      };
+      auto update_lock = [&](std::uint32_t held_bit, std::uint32_t lock_mask) {
+        if (!release) {
+          if (!(held_lock_bits & held_bit)) {
+            mods_locked ^= lock_mask;
+          }
+          held_lock_bits |= held_bit;
+        } else {
+          held_lock_bits &= ~held_bit;
+        }
+      };
+      switch (ev) {
+        case KEY_LEFTSHIFT:
+          set_bit(lr_mod_bits, 1u << 0, !release);
+          break;
+        case KEY_RIGHTSHIFT:
+          set_bit(lr_mod_bits, 1u << 1, !release);
+          break;
+        case KEY_LEFTCTRL:
+          set_bit(lr_mod_bits, 1u << 2, !release);
+          break;
+        case KEY_RIGHTCTRL:
+          set_bit(lr_mod_bits, 1u << 3, !release);
+          break;
+        case KEY_LEFTALT:
+          set_bit(lr_mod_bits, 1u << 4, !release);
+          break;
+        case KEY_RIGHTALT:
+          set_bit(lr_mod_bits, 1u << 5, !release);
+          break;
+        case KEY_LEFTMETA:
+          set_bit(lr_mod_bits, 1u << 6, !release);
+          break;
+        case KEY_RIGHTMETA:
+          set_bit(lr_mod_bits, 1u << 7, !release);
+          break;
+        case KEY_CAPSLOCK:
+          update_lock(1u << 0, kCapsLockMask);
+          break;
+        case KEY_NUMLOCK:
+          update_lock(1u << 1, kNumLockMask);
+          break;
+        default:
+          break;
+      }
+      mods_depressed = 0;
+      if (lr_mod_bits & ((1u << 0) | (1u << 1))) {
+        mods_depressed |= kShiftMask;
+      }
+      if (lr_mod_bits & ((1u << 2) | (1u << 3))) {
+        mods_depressed |= kControlMask;
+      }
+      if (lr_mod_bits & ((1u << 4) | (1u << 5))) {
+        mods_depressed |= kAltMask;
+      }
+      if (lr_mod_bits & ((1u << 6) | (1u << 7))) {
+        mods_depressed |= kSuperMask;
+      }
+    }
+  };
+
   /** @brief Validate SUNSHINE_PRIVATE_WAYLAND_INPUT / WAYLAND_DISPLAY confinement under /run/user/<uid>/<instance>-wayland/. */
   inline bool validate_private_socket_paths(
     uid_t uid,
@@ -406,8 +496,10 @@ namespace platf::wayland_virtual_input {
       "  };\n"
       "  type \"ALPHABETIC\" {\n"
       "    modifiers = Shift + Lock;\n"
+      "    map[none] = Level1;\n"
       "    map[Shift] = Level2;\n"
       "    map[Lock] = Level2;\n"
+      "    map[Shift+Lock] = Level1;\n"
       "    level_name[Level1] = \"Base\";\n"
       "    level_name[Level2] = \"Caps\";\n"
       "  };\n"
@@ -434,7 +526,7 @@ namespace platf::wayland_virtual_input {
       "  interpret Super_L+AnyOf(all) { action = SetMods(modifiers=Mod4); };\n"
       "  interpret Super_R+AnyOf(all) { action = SetMods(modifiers=Mod4); };\n"
       "  interpret Caps_Lock+AnyOf(all) { action = LockMods(modifiers=Lock); };\n"
-      "  interpret Num_Lock+AnyOf(all) { action = LockMods(modifiers=NumLock); };\n"
+      "  interpret Num_Lock+AnyOf(all) { virtualModifier = NumLock; action = LockMods(modifiers=NumLock); };\n"
       "};\n"
       "xkb_symbols \"sds\" {\n"
       "  key <ESC>  { [ Escape ] };\n"
@@ -628,8 +720,8 @@ namespace platf::wayland_virtual_input {
           ev,
           release ? WL_KEYBOARD_KEY_STATE_RELEASED : WL_KEYBOARD_KEY_STATE_PRESSED
         );
-        update_modifiers(ev, release);
-        zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
+        mods_.update(ev, release);
+        zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_.mods_depressed, 0, mods_.mods_locked, 0);
         return true;
       });
     }
@@ -650,7 +742,7 @@ namespace platf::wayland_virtual_input {
               return false;
             }
             last_unicode_cp_ = cp;
-            zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_depressed_, 0, mods_locked_, 0);
+            zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_.mods_depressed, 0, mods_.mods_locked, 0);
           }
           const auto t = now_ms();
           zwp_virtual_keyboard_v1_key(keyboard_, t, unicode_evdev_key, WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -703,67 +795,6 @@ namespace platf::wayland_virtual_input {
       }
       ::close(fd);
       return ok;
-    }
-
-    void update_modifiers(std::uint32_t ev, bool release) {
-      auto set_bit = [&](std::uint32_t &mask, std::uint32_t bit, bool down) {
-        if (down) {
-          mask |= bit;
-        } else {
-          mask &= ~bit;
-        }
-      };
-      switch (ev) {
-        case KEY_LEFTSHIFT:
-          set_bit(lr_mod_bits_, 1u << 0, !release);
-          break;
-        case KEY_RIGHTSHIFT:
-          set_bit(lr_mod_bits_, 1u << 1, !release);
-          break;
-        case KEY_LEFTCTRL:
-          set_bit(lr_mod_bits_, 1u << 2, !release);
-          break;
-        case KEY_RIGHTCTRL:
-          set_bit(lr_mod_bits_, 1u << 3, !release);
-          break;
-        case KEY_LEFTALT:
-          set_bit(lr_mod_bits_, 1u << 4, !release);
-          break;
-        case KEY_RIGHTALT:
-          set_bit(lr_mod_bits_, 1u << 5, !release);
-          break;
-        case KEY_LEFTMETA:
-          set_bit(lr_mod_bits_, 1u << 6, !release);
-          break;
-        case KEY_RIGHTMETA:
-          set_bit(lr_mod_bits_, 1u << 7, !release);
-          break;
-        case KEY_CAPSLOCK:
-          if (!release) {
-            mods_locked_ ^= (1u << 1);  // Lock
-          }
-          break;
-        case KEY_NUMLOCK:
-          if (!release) {
-            mods_locked_ ^= (1u << 4);  // Mod2
-          }
-          break;
-        default:
-          break;
-      }
-      mods_depressed_ = 0;
-      if (lr_mod_bits_ & ((1u << 0) | (1u << 1))) {
-        mods_depressed_ |= (1u << 0);  // Shift
-      }
-      if (lr_mod_bits_ & ((1u << 2) | (1u << 3))) {
-        mods_depressed_ |= (1u << 2);  // Control
-      }
-      if (lr_mod_bits_ & ((1u << 4) | (1u << 5))) {
-        mods_depressed_ |= (1u << 3);  // Mod1
-      }
-      if (lr_mod_bits_ & ((1u << 6) | (1u << 7))) {
-        mods_depressed_ |= (1u << 6);  // Mod4
-      }
     }
 
     bool is_connection_alive_locked() const {
@@ -903,6 +934,7 @@ namespace platf::wayland_virtual_input {
         reconnect_throttle_.record_failure();
         return false;
       }
+      zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_.mods_depressed, 0, mods_.mods_locked, 0);
       if (wl_display_roundtrip(display_.get()) < 0) {
         reset_all();
         reconnect_throttle_.record_failure();
@@ -999,9 +1031,7 @@ namespace platf::wayland_virtual_input {
       display_.reset();
       vertical_remainder_ = 0;
       horizontal_remainder_ = 0;
-      lr_mod_bits_ = 0;
-      mods_depressed_ = 0;
-      mods_locked_ = 0;
+      mods_.reset_depressed();
       last_unicode_cp_ = 0;
     }
 
@@ -1016,9 +1046,7 @@ namespace platf::wayland_virtual_input {
     platf::private_input::reconnect_throttle_t reconnect_throttle_;
     int vertical_remainder_ = 0;
     int horizontal_remainder_ = 0;
-    std::uint32_t lr_mod_bits_ = 0;
-    std::uint32_t mods_depressed_ = 0;
-    std::uint32_t mods_locked_ = 0;
+    modifier_state_tracker_t mods_;
     std::uint32_t last_unicode_cp_ = 0;
   };
 }  // namespace platf::wayland_virtual_input

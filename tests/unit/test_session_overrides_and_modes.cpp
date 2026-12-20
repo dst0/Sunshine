@@ -47,6 +47,9 @@
   #include <src/platform/linux/xdnd_x11.h>
 #endif
 #ifdef SUNSHINE_BUILD_WAYLAND
+  // standard includes
+  #include <dlfcn.h>
+
   // local includes
   #include <src/platform/linux/clipboard_linux.h>
   #include <src/platform/linux/wayland_display_mode.h>
@@ -513,9 +516,154 @@ TEST(WaylandVirtualInputTest, MapsKeysDecodesUtf8AndBuildsKeymap) {
   const auto base_map = build_xkb_keymap(0);
   EXPECT_NE(base_map.find("xkb_keymap"), std::string::npos);
   EXPECT_NE(base_map.find("<I248> { [ NoSymbol ] }"), std::string::npos);
+  EXPECT_NE(base_map.find("virtualModifier = NumLock;"), std::string::npos);
+  EXPECT_NE(base_map.find("map[Shift+Lock] = Level1;"), std::string::npos);
+  const auto alpha_pos = base_map.find("type \"ALPHABETIC\"");
+  ASSERT_NE(alpha_pos, std::string::npos);
+  const auto alpha_end = base_map.find("};", alpha_pos);
+  ASSERT_NE(alpha_end, std::string::npos);
+  const auto alpha_block = base_map.substr(alpha_pos, alpha_end - alpha_pos);
+  EXPECT_NE(alpha_block.find("map[none] = Level1;"), std::string::npos);
+  EXPECT_NE(alpha_block.find("map[Shift+Lock] = Level1;"), std::string::npos);
 
   const auto uni_map = build_xkb_keymap(0x041Fu);
   EXPECT_NE(uni_map.find("<I248> { type=\"ONE_LEVEL\", [ U041F ] }"), std::string::npos);
+}
+
+TEST(WaylandVirtualInputTest, TracksLockModifiersWithRisingEdgeAndPreservesAcrossReset) {
+  using namespace platf::wayland_virtual_input;
+
+  modifier_state_tracker_t tracker;
+  EXPECT_EQ(tracker.mods_depressed, 0u);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+
+  // Num Lock toggles once on rising edge; repeated presses while held do not flicker state.
+  tracker.update(KEY_NUMLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, 0u);
+  EXPECT_NE(tracker.held_lock_bits, 0u);
+  tracker.update(KEY_NUMLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, 0u);
+  tracker.update(KEY_NUMLOCK, true);
+  EXPECT_EQ(tracker.mods_locked, 0u);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+  tracker.update(KEY_NUMLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+  tracker.update(KEY_NUMLOCK, true);
+
+  // Caps Lock toggles once on rising edge and suppresses key-repeat presses while held.
+  tracker.update(KEY_CAPSLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask | kCapsLockMask);
+  tracker.update(KEY_CAPSLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask | kCapsLockMask);
+  tracker.update(KEY_CAPSLOCK, true);
+  tracker.update(KEY_CAPSLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+  tracker.update(KEY_CAPSLOCK, true);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+
+  // Depressed modifiers and held lock keys clear on reset_depressed() while mods_locked persists.
+  tracker.update(KEY_LEFTSHIFT, false);
+  tracker.update(KEY_LEFTCTRL, false);
+  tracker.update(KEY_CAPSLOCK, false);
+  EXPECT_EQ(tracker.mods_depressed, kShiftMask | kControlMask);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask | kCapsLockMask);
+  EXPECT_NE(tracker.held_lock_bits, 0u);
+
+  tracker.reset_depressed();
+  EXPECT_EQ(tracker.lr_mod_bits, 0u);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+  EXPECT_EQ(tracker.mods_depressed, 0u);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask | kCapsLockMask);
+}
+
+TEST(WaylandVirtualInputTest, CompilesKeymapWithXkbCommonAndAppliesNumLockAndCapsLock) {
+  using namespace platf::wayland_virtual_input;
+
+  struct xkb_context;
+  struct xkb_keymap;
+  struct xkb_state;
+
+  using xkb_context_new_fn = xkb_context *(*)(int);
+  using xkb_context_unref_fn = void (*)(xkb_context *);
+  using xkb_keymap_new_from_string_fn = xkb_keymap *(*)(xkb_context *, const char *, int, int);
+  using xkb_keymap_unref_fn = void (*)(xkb_keymap *);
+  using xkb_state_new_fn = xkb_state *(*)(xkb_keymap *);
+  using xkb_state_unref_fn = void (*)(xkb_state *);
+  using xkb_state_update_mask_fn = int (*)(xkb_state *, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+  using xkb_state_key_get_one_sym_fn = std::uint32_t (*)(xkb_state *, std::uint32_t);
+
+  void *handle = ::dlopen("libxkbcommon.so.0", RTLD_LAZY | RTLD_LOCAL);
+  ASSERT_NE(handle, nullptr) << ::dlerror();
+  auto dl_guard = util::fail_guard([handle]() {
+    ::dlclose(handle);
+  });
+
+  auto xkb_context_new = reinterpret_cast<xkb_context_new_fn>(::dlsym(handle, "xkb_context_new"));
+  auto xkb_context_unref = reinterpret_cast<xkb_context_unref_fn>(::dlsym(handle, "xkb_context_unref"));
+  auto xkb_keymap_new_from_string = reinterpret_cast<xkb_keymap_new_from_string_fn>(::dlsym(handle, "xkb_keymap_new_from_string"));
+  auto xkb_keymap_unref = reinterpret_cast<xkb_keymap_unref_fn>(::dlsym(handle, "xkb_keymap_unref"));
+  auto xkb_state_new = reinterpret_cast<xkb_state_new_fn>(::dlsym(handle, "xkb_state_new"));
+  auto xkb_state_unref = reinterpret_cast<xkb_state_unref_fn>(::dlsym(handle, "xkb_state_unref"));
+  auto xkb_state_update_mask = reinterpret_cast<xkb_state_update_mask_fn>(::dlsym(handle, "xkb_state_update_mask"));
+  auto xkb_state_key_get_one_sym = reinterpret_cast<xkb_state_key_get_one_sym_fn>(::dlsym(handle, "xkb_state_key_get_one_sym"));
+  ASSERT_NE(xkb_context_new, nullptr);
+  ASSERT_NE(xkb_context_unref, nullptr);
+  ASSERT_NE(xkb_keymap_new_from_string, nullptr);
+  ASSERT_NE(xkb_keymap_unref, nullptr);
+  ASSERT_NE(xkb_state_new, nullptr);
+  ASSERT_NE(xkb_state_unref, nullptr);
+  ASSERT_NE(xkb_state_update_mask, nullptr);
+  ASSERT_NE(xkb_state_key_get_one_sym, nullptr);
+
+  constexpr int kXkbContextNoFlags = 0;
+  constexpr int kXkbKeymapFormatTextV1 = 1;
+  constexpr int kXkbKeymapCompileNoFlags = 0;
+
+  xkb_context *ctx = xkb_context_new(kXkbContextNoFlags);
+  ASSERT_NE(ctx, nullptr);
+  auto ctx_guard = util::fail_guard([ctx, xkb_context_unref]() {
+    xkb_context_unref(ctx);
+  });
+
+  const std::string keymap_str = build_xkb_keymap(0);
+  xkb_keymap *keymap = xkb_keymap_new_from_string(ctx, keymap_str.c_str(), kXkbKeymapFormatTextV1, kXkbKeymapCompileNoFlags);
+  ASSERT_NE(keymap, nullptr);
+  auto keymap_guard = util::fail_guard([keymap, xkb_keymap_unref]() {
+    xkb_keymap_unref(keymap);
+  });
+
+  xkb_state *state = xkb_state_new(keymap);
+  ASSERT_NE(state, nullptr);
+  auto state_guard = util::fail_guard([state, xkb_state_unref]() {
+    xkb_state_unref(state);
+  });
+
+  constexpr std::uint32_t kKeyKp7 = KEY_KP7 + 8;  // <KP7> = 79
+  constexpr std::uint32_t kKeyKp0 = KEY_KP0 + 8;  // <KP0> = 90
+  constexpr std::uint32_t kKeyKpDot = KEY_KPDOT + 8;  // <KPDL> = 91
+  constexpr std::uint32_t kKeyA = KEY_A + 8;  // <AC01> = 38
+
+  modifier_state_tracker_t tracker;
+  // Num Lock ON by default -> keypad produces digits and decimal.
+  xkb_state_update_mask(state, tracker.mods_depressed, 0, tracker.mods_locked, 0, 0, 0);
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyKp7), 0xffb7u);  // XKB_KEY_KP_7
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyKp0), 0xffb0u);  // XKB_KEY_KP_0
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyKpDot), 0xffaeu);  // XKB_KEY_KP_Decimal
+
+  // Num Lock toggled OFF -> keypad produces navigation keysyms.
+  tracker.update(KEY_NUMLOCK, false);
+  tracker.update(KEY_NUMLOCK, true);
+  xkb_state_update_mask(state, tracker.mods_depressed, 0, tracker.mods_locked, 0, 0, 0);
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyKp7), 0xff95u);  // XKB_KEY_KP_Home
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyKp0), 0xff9eu);  // XKB_KEY_KP_Insert
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyKpDot), 0xff9fu);  // XKB_KEY_KP_Delete
+
+  // Caps Lock ON -> uppercase 'A'; Shift + Caps Lock -> lowercase 'a'.
+  xkb_state_update_mask(state, 0, 0, kCapsLockMask, 0, 0, 0);
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyA), 0x0041u);
+  xkb_state_update_mask(state, kShiftMask, 0, kCapsLockMask, 0, 0, 0);
+  EXPECT_EQ(xkb_state_key_get_one_sym(state, kKeyA), 0x0061u);
 }
 
 TEST(WaylandDisplayModeAndClipboardTest, ValidatesModesAndUriHelpers) {
