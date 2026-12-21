@@ -2,11 +2,12 @@
   {
     "type": "git",
     "x-renovate": {
-      "datasource": "github-tags",
-      "depName": "LizardByte/libvirtualhid"
+      "datasource": "git-refs",
+      "depName": "LizardByte/libvirtualhid",
+      "versioning": "exact",
+      "ref": "master"
     },
     "url": "https://github.com/LizardByte/libvirtualhid.git",
-    "tag": "v2026.1209.17.19",
     "commit": "140cb3de0a1f8980cfe24768f474ef4b47f8ae76",
     "dest": "flatpak-cpm/libvirtualhid",
     "disable-submodules": true
