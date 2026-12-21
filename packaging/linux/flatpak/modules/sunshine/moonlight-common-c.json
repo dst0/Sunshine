@@ -1,0 +1,14 @@
+[
+  {
+    "type": "git",
+    "x-renovate": {
+      "datasource": "git-refs",
+      "depName": "dst0/moonlight-common-c",
+      "versioning": "exact",
+      "ref": "main"
+    },
+    "url": "https://github.com/dst0/moonlight-common-c.git",
+    "commit": "ddc1afb45333d82cb680843ae01223d2aa8a8316",
+    "dest": "flatpak-cpm/moonlight-common-c"
+  }
+]
