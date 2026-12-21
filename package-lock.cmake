@@ -82,8 +82,8 @@ CPMDeclarePackage(libdisplaydevice
 )
 
 # libvirtualhid
-# renovate: datasource=github-tags depName=LizardByte/libvirtualhid
-set(LIBVIRTUALHID_TAG v2026.1209.17.19)
+# renovate: datasource=git-refs depName=LizardByte/libvirtualhid
+# ref=master
 set(LIBVIRTUALHID_COMMIT 140cb3de0a1f8980cfe24768f474ef4b47f8ae76)
 CPMDeclarePackage(libvirtualhid
         NAME libvirtualhid
