@@ -413,7 +413,7 @@ TEST(SdsBuildInfoTest, GeneratesBuildInfoFromVersionFileWithEnvPrecedence) {
   ASSERT_TRUE(fs::exists(script_path));
 
   const auto repo_version_raw = read_text_file(repo_version_path);
-  EXPECT_EQ(sds::sanitize_build_version(repo_version_raw), "0.1.2");
+  EXPECT_EQ(sds::sanitize_build_version(repo_version_raw), "0.1.3");
 
   const auto cmake_exe = find_cmake_executable();
   if (cmake_exe.empty()) {
@@ -482,15 +482,15 @@ TEST(SdsBuildInfoTest, GeneratesBuildInfoFromVersionFileWithEnvPrecedence) {
   // Repo VERSION.txt file is used when env overrides are unset or empty, before SDS_PROJECT_VERSION.
   const auto tmp_version_path = src_dir / "VERSION.txt";
   ASSERT_TRUE(fs::copy_file(repo_version_path, tmp_version_path, fs::copy_options::overwrite_existing));
-  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.1.2");
-  EXPECT_EQ(run_generate("0.0.0-deadbeef", "", ""), "0.1.2");
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.1.3");
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", "", ""), "0.1.3");
 
   // Whitespace in VERSION.txt is trimmed before validation.
   {
     std::ofstream out(tmp_version_path, std::ios::binary | std::ios::trunc);
-    out << "  0.1.2 \r\n";
+    out << "  0.1.3 \r\n";
   }
-  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.1.2");
+  EXPECT_EQ(run_generate("0.0.0-deadbeef", std::nullopt, std::nullopt), "0.1.3");
 
   // Precedence: ENV{SDS_BUILD_VERSION} > ENV{BUILD_VERSION} > SDS_CONFIGURED_VERSION > VERSION.txt > SDS_PROJECT_VERSION.
   EXPECT_EQ(run_generate("0.0.0-deadbeef", "9.8.7", "v2026.1.1", "0.2.0"), "9.8.7");
