@@ -20,7 +20,9 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
 
     # Use the release pinned alongside the build-deps-owned codec headers.
     set(FFMPEG_GITHUB_REPO "LizardByte/build-deps")
-    set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/download/${BUILD_DEPS_TAG}")
+    if(NOT DEFINED FFMPEG_RELEASE_URL)
+        set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/download/${BUILD_DEPS_TAG}")
+    endif()
     set(FFMPEG_VERSION_DIR "${FFMPEG_DOWNLOAD_DIR}/ffmpeg-${BUILD_DEPS_TAG}")
     message(STATUS "Using FFmpeg from build-deps tag: ${BUILD_DEPS_TAG}")
 
@@ -37,8 +39,29 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
     set(FFMPEG_ARCHIVE_PATH "${FFMPEG_VERSION_DIR}/${FFMPEG_ARCHIVE_NAME}")
     set(FFMPEG_DOWNLOAD_URL "${FFMPEG_RELEASE_URL}/${FFMPEG_ARCHIVE_NAME}")
 
-    # Check if already downloaded and extracted
-    if(NOT EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libavcodec.a")
+    # Only the archive reviewed together with BUILD_DEPS_TAG may enter the build.
+    set(_sunshine_ffmpeg_sha256 "")
+    list(FIND BUILD_DEPS_FFMPEG_SHA256 "${FFMPEG_ARCHIVE_NAME}" _sunshine_ffmpeg_pin_index)
+    list(LENGTH BUILD_DEPS_FFMPEG_SHA256 _sunshine_ffmpeg_pin_count)
+    math(EXPR _sunshine_ffmpeg_hash_index "${_sunshine_ffmpeg_pin_index} + 1")
+    if(_sunshine_ffmpeg_pin_index GREATER_EQUAL 0 AND _sunshine_ffmpeg_hash_index LESS _sunshine_ffmpeg_pin_count)
+        list(GET BUILD_DEPS_FFMPEG_SHA256 ${_sunshine_ffmpeg_hash_index} _sunshine_ffmpeg_sha256)
+    endif()
+    string(LENGTH "${_sunshine_ffmpeg_sha256}" _sunshine_ffmpeg_sha256_length)
+    if(NOT _sunshine_ffmpeg_sha256 MATCHES "^[0-9a-f]+$" OR NOT _sunshine_ffmpeg_sha256_length EQUAL 64)
+        message(FATAL_ERROR "No SHA-256 is pinned for ${FFMPEG_ARCHIVE_NAME} from build-deps ${BUILD_DEPS_TAG}. "
+                "Add the reviewed hash to BUILD_DEPS_FFMPEG_SHA256 in package-lock.cmake, "
+                "or set FFMPEG_PREPARED_BINARIES to your own FFmpeg build.")
+    endif()
+
+    # The stamp names the verified archive that the extracted tree came from. A tree without it is extracted again.
+    set(_sunshine_ffmpeg_stamp "${FFMPEG_VERSION_DIR}/ffmpeg.sha256")
+    set(_sunshine_ffmpeg_extracted_sha256 "")
+    if(EXISTS "${_sunshine_ffmpeg_stamp}" AND EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libavcodec.a")
+        file(READ "${_sunshine_ffmpeg_stamp}" _sunshine_ffmpeg_extracted_sha256)
+    endif()
+
+    if(NOT "${_sunshine_ffmpeg_extracted_sha256}" STREQUAL "${_sunshine_ffmpeg_sha256}")
         # Check if we need to download the archive
         if(NOT EXISTS "${FFMPEG_ARCHIVE_PATH}")
             message(STATUS "Downloading FFmpeg binaries from ${FFMPEG_DOWNLOAD_URL}")
@@ -57,25 +80,44 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
             list(GET FFMPEG_DOWNLOAD_STATUS 1 FFMPEG_DOWNLOAD_STATUS_MESSAGE)
 
             if(NOT FFMPEG_DOWNLOAD_STATUS_CODE EQUAL 0)
+                # CMake leaves an incomplete file behind, which the next run would take for a cached archive.
+                file(REMOVE "${FFMPEG_ARCHIVE_PATH}")
                 message(FATAL_ERROR "Failed to download FFmpeg binaries: ${FFMPEG_DOWNLOAD_STATUS_MESSAGE}")
             endif()
         else()
             message(STATUS "Using cached FFmpeg archive at ${FFMPEG_ARCHIVE_PATH}")
         endif()
 
+        # Verify downloaded and cached archives alike, before anything reads their content
+        file(SHA256 "${FFMPEG_ARCHIVE_PATH}" _sunshine_ffmpeg_actual_sha256)
+        if(NOT "${_sunshine_ffmpeg_actual_sha256}" STREQUAL "${_sunshine_ffmpeg_sha256}")
+            message(FATAL_ERROR "The FFmpeg archive does not have the SHA-256 pinned in package-lock.cmake.\n"
+                    "  File:     ${FFMPEG_ARCHIVE_PATH}\n"
+                    "  Expected: ${_sunshine_ffmpeg_sha256}\n"
+                    "  Actual:   ${_sunshine_ffmpeg_actual_sha256}\n"
+                    "Delete the file to download it again. If the hash still differs, the release file has changed: "
+                    "do not update the pin without a review.")
+        endif()
+
+        # Drop everything taken from an earlier tree. TOUCH makes the build redo what used the old files.
+        file(REMOVE_RECURSE "${FFMPEG_PREPARED_BINARIES}" "${CMAKE_BINARY_DIR}/_deps/ffmpeg-system-includes")
+        file(REMOVE "${_sunshine_ffmpeg_stamp}")
+
         # Extract the archive
         message(STATUS "Extracting FFmpeg binaries to ${FFMPEG_EXTRACT_DIR}")
         file(ARCHIVE_EXTRACT  # cmake-lint: disable=E1126
             INPUT "${FFMPEG_ARCHIVE_PATH}"
             DESTINATION "${FFMPEG_EXTRACT_DIR}"
+            TOUCH
         )
 
         # Verify extraction
         if(NOT EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libavcodec.a")
             message(FATAL_ERROR "FFmpeg extraction failed or unexpected directory structure")
         endif()
+        file(WRITE "${_sunshine_ffmpeg_stamp}" "${_sunshine_ffmpeg_sha256}")
 
-        message(STATUS "FFmpeg binaries successfully downloaded and extracted")
+        message(STATUS "FFmpeg binaries successfully verified and extracted")
     else()
         message(STATUS "Using existing FFmpeg binaries at ${FFMPEG_PREPARED_BINARIES}")
     endif()

@@ -58,6 +58,19 @@ CPMDeclarePackage(build_deps
         GIT_TAG ${BUILD_DEPS_COMMIT}
         DOWNLOAD_ONLY YES
 )
+# SHA-256 of each prebuilt FFmpeg archive in the BUILD_DEPS_TAG release, as name and hash pairs.
+# Renovate does not update this list. Raise the tag, the commit and all hashes together, as docs/building.md describes.
+set(BUILD_DEPS_FFMPEG_SHA256
+        Alpine-aarch64-ffmpeg.tar.gz 5426fe5bd125ae675e523333de278f216821e2efc67f5bc7654b45c66dbe8bdb
+        Alpine-x86_64-ffmpeg.tar.gz d4e8e44f1a517bc3fda6845e995ad3d4c92b21b60dbbab39061658c485903978
+        Darwin-arm64-ffmpeg.tar.gz b0f936d78f0dc3b1436d1269d1d111a317d1998a7e037b86f86b4421d3b6d413
+        Darwin-x86_64-ffmpeg.tar.gz eaea446013ab6e03ae5956589b51684f1273ae35ad927a07c7cbc84f59e07a57
+        FreeBSD-amd64-ffmpeg.tar.gz ccaa02994177682cfdc4ebcf361958ab27b82ee9e69ec2c81756f26ab792b586
+        Linux-aarch64-ffmpeg.tar.gz 6f2c48d43b4a8ab131eb04a6f76eacfc5c7f08ef3986db72e610b65d98ca0b74
+        Linux-ppc64le-ffmpeg.tar.gz b4d741ce6dc5ce29d91192cf9d034e0d05def909073624d8ea21aa75671f96b2
+        Linux-x86_64-ffmpeg.tar.gz 12fec0d8ef20dddf32cca2a6d5bd12abdfb1a5a0f0339c5ed138129496ceccb7
+        Windows-AMD64-ffmpeg.tar.gz 9789bee7dbac5acb94b305dd35d43add4ba13ac4aaea42d5b30f708875b9bcb7
+        Windows-ARM64-ffmpeg.tar.gz b9859f5ac039567eb640b83122325200434951b610e6e2aa4a8f9f4a9b6f0161)
 
 # glad
 # renovate: datasource=github-tags depName=Dav1dde/glad

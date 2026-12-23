@@ -31,6 +31,40 @@ the system libva headers so its compatibility shims match the installed API. Bun
 are excluded from the build. The system provides libdrm, the GPU's VA-API driver, and libva's driver configuration.
 AppImages use the same system libraries at runtime; they do not bundle libva.
 
+#### Prebuilt FFmpeg
+
+CMake downloads a prebuilt FFmpeg archive for the target platform from the
+[LizardByte/build-deps](https://github.com/LizardByte/build-deps/releases) release named by `BUILD_DEPS_TAG` in
+`package-lock.cmake`. `BUILD_DEPS_FFMPEG_SHA256` in the same file holds the reviewed SHA-256 of each archive.
+Configuring stops when a downloaded or cached archive has another hash, or when no hash is pinned for the platform.
+
+- `-DFFMPEG_PREPARED_BINARIES=<directory>` uses your own FFmpeg build instead. CMake does not check it.
+- `-DFFMPEG_RELEASE_URL=<url>` downloads the archive from a mirror. The hash check stays in force.
+
+To raise the build-deps version:
+
+1. Set `BUILD_DEPS_TAG`, and set `BUILD_DEPS_COMMIT` to the commit of that tag:
+   ```sh
+   tag=v2026.1207.15500
+   gh api "repos/LizardByte/build-deps/commits/${tag}" --jq .sha
+   ```
+2. Read the hashes from the release metadata and compare them with the downloaded files (about 1.3 GB, nothing is
+   written to disk):
+   ```sh
+   gh api "repos/LizardByte/build-deps/releases/tags/${tag}" --jq '.assets[]
+       | select(.name | endswith("-ffmpeg.tar.gz")) | "\(.name) \(.digest | ltrimstr("sha256:"))"' |
+     while read -r name digest; do
+       actual=$(curl -fsSL "https://github.com/LizardByte/build-deps/releases/download/${tag}/${name}" |
+         sha256sum | cut -d ' ' -f 1)
+       if [ "${actual}" = "${digest}" ]; then echo "${name} ${digest}"; else echo "MISMATCH ${name}"; fi
+     done
+   ```
+3. If nothing differs, replace the whole `BUILD_DEPS_FFMPEG_SHA256` list with the output. An update of the tag alone,
+   for example by Renovate, does not configure until the hashes are updated too.
+4. Run `cmake -P tests/scripts/test_ffmpeg_archive_hash.cmake`.
+
+The Flatpak package pins its FFmpeg archive separately in `packaging/linux/flatpak/modules/ffmpeg.json`.
+
 #### Prebuilt Web UI
 
 Sunshine releases publish the platform-independent Web UI as the `@lizardbyte/sunshine` package to npm and GitHub
