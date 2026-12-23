@@ -616,6 +616,8 @@ TEST(WaylandVirtualInputTest, StagesLockModifiersAcrossRetryWithoutDoubleToggle)
   EXPECT_EQ(staged_caps.mods_locked, kCapsLockMask);
   tracker = staged_caps;
   EXPECT_EQ(tracker.mods_locked, kCapsLockMask);
+  tracker.update(KEY_CAPSLOCK, true);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
 
   // A failed retry without committing leaves locked state untouched.
   const auto uncommitted = tracker.updated(KEY_CAPSLOCK, false);
