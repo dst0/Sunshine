@@ -577,6 +577,54 @@ TEST(WaylandVirtualInputTest, TracksLockModifiersWithRisingEdgeAndPreservesAcros
   EXPECT_EQ(tracker.mods_locked, kNumLockMask | kCapsLockMask);
 }
 
+TEST(WaylandVirtualInputTest, StagesLockModifiersAcrossRetryWithoutDoubleToggle) {
+  using namespace platf::wayland_virtual_input;
+
+  modifier_state_tracker_t tracker;
+  tracker.update(KEY_LEFTSHIFT, false);
+  ASSERT_EQ(tracker.mods_depressed, kShiftMask);
+  ASSERT_EQ(tracker.mods_locked, kNumLockMask);
+
+  // Attempt 1 stages Num Lock press without mutating tracker, then simulates flush failure + reset_depressed().
+  auto staged_num = tracker.updated(KEY_NUMLOCK, false);
+  EXPECT_EQ(staged_num.mods_depressed, kShiftMask);
+  EXPECT_EQ(staged_num.mods_locked, 0u);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+  tracker.reset_depressed();
+  EXPECT_EQ(tracker.mods_depressed, 0u);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+
+  // Retry recomputes against reset state: drops stale depressed Shift and toggles Num Lock strictly once.
+  staged_num = tracker.updated(KEY_NUMLOCK, false);
+  EXPECT_EQ(staged_num.mods_depressed, 0u);
+  EXPECT_EQ(staged_num.mods_locked, 0u);
+  EXPECT_NE(staged_num.held_lock_bits, 0u);
+  tracker = staged_num;
+  tracker.update(KEY_NUMLOCK, true);
+  EXPECT_EQ(tracker.mods_locked, 0u);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+
+  // Repeat the same staged failure + retry cycle for Caps Lock with a stale Ctrl modifier.
+  tracker.update(KEY_LEFTCTRL, false);
+  auto staged_caps = tracker.updated(KEY_CAPSLOCK, false);
+  EXPECT_EQ(staged_caps.mods_depressed, kControlMask);
+  EXPECT_EQ(staged_caps.mods_locked, kCapsLockMask);
+  EXPECT_EQ(tracker.mods_locked, 0u);
+  tracker.reset_depressed();
+  staged_caps = tracker.updated(KEY_CAPSLOCK, false);
+  EXPECT_EQ(staged_caps.mods_depressed, 0u);
+  EXPECT_EQ(staged_caps.mods_locked, kCapsLockMask);
+  tracker = staged_caps;
+  EXPECT_EQ(tracker.mods_locked, kCapsLockMask);
+  tracker.update(KEY_CAPSLOCK, true);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+
+  // A failed retry without committing leaves locked state untouched.
+  const auto uncommitted = tracker.updated(KEY_CAPSLOCK, false);
+  EXPECT_EQ(uncommitted.mods_locked, 0u);
+  EXPECT_EQ(tracker.mods_locked, kCapsLockMask);
+}
+
 TEST(WaylandVirtualInputTest, CompilesKeymapWithXkbCommonAndAppliesNumLockAndCapsLock) {
   using namespace platf::wayland_virtual_input;
 

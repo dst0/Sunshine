@@ -52,6 +52,13 @@ namespace platf::wayland_virtual_input {
       mods_depressed = 0;
     }
 
+    /** @brief Return a copy updated for a Linux evdev key press or release event without mutating this tracker. */
+    [[nodiscard]] modifier_state_tracker_t updated(std::uint32_t ev, bool release) const {
+      modifier_state_tracker_t next = *this;
+      next.update(ev, release);
+      return next;
+    }
+
     /** @brief Update modifier masks for a Linux evdev key press or release event. */
     void update(std::uint32_t ev, bool release) {
       auto set_bit = [&](std::uint32_t &mask, std::uint32_t bit, bool down) {
@@ -713,17 +720,20 @@ namespace platf::wayland_virtual_input {
       if (!ev) {
         return;
       }
-      send_with_retry_locked([&] {
-        zwp_virtual_keyboard_v1_key(
-          keyboard_,
-          now_ms(),
-          ev,
-          release ? WL_KEYBOARD_KEY_STATE_RELEASED : WL_KEYBOARD_KEY_STATE_PRESSED
-        );
-        mods_.update(ev, release);
-        zwp_virtual_keyboard_v1_modifiers(keyboard_, mods_.mods_depressed, 0, mods_.mods_locked, 0);
-        return true;
-      });
+      modifier_state_tracker_t committed_mods {};
+      if (send_with_retry_locked([&] {
+            zwp_virtual_keyboard_v1_key(
+              keyboard_,
+              now_ms(),
+              ev,
+              release ? WL_KEYBOARD_KEY_STATE_RELEASED : WL_KEYBOARD_KEY_STATE_PRESSED
+            );
+            committed_mods = mods_.updated(ev, release);
+            zwp_virtual_keyboard_v1_modifiers(keyboard_, committed_mods.mods_depressed, 0, committed_mods.mods_locked, 0);
+            return true;
+          })) {
+        mods_ = committed_mods;
+      }
     }
 
     /** @brief Type UTF-8 codepoints via a temporary XKB binding, retrying once on disconnect. */
