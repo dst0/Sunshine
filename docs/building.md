@@ -39,7 +39,8 @@ CMake downloads a prebuilt FFmpeg archive for the target platform from the
 Configuring stops when a downloaded or cached archive has another hash, or when no hash is pinned for the platform.
 
 - `-DFFMPEG_PREPARED_BINARIES=<directory>` uses your own FFmpeg build instead. CMake does not check it.
-- `-DFFMPEG_RELEASE_URL=<url>` downloads the archive from a mirror. The hash check stays in force.
+- `-DFFMPEG_RELEASE_URL=<url>` downloads the archive from a mirror. The URL is the directory with the archives of this
+  tag; CMake appends the archive name. The hash check stays in force.
 
 To raise the build-deps version:
 

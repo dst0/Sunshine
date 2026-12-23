@@ -29,6 +29,8 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
     # Set extraction directory and prepared binaries path
     set(FFMPEG_EXTRACT_DIR "${FFMPEG_VERSION_DIR}")
     set(FFMPEG_PREPARED_BINARIES "${FFMPEG_EXTRACT_DIR}/ffmpeg")
+    # Each tag has its own copy of the headers: a changed include path makes the build recompile.
+    set(_sunshine_ffmpeg_system_includes "${FFMPEG_VERSION_DIR}/system-includes")
 
     # Set the archive filename based on architecture
     if(NOT DEFINED FFMPEG_RELEASE_ASSET_NAME)
@@ -91,16 +93,18 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
         # Verify downloaded and cached archives alike, before anything reads their content
         file(SHA256 "${FFMPEG_ARCHIVE_PATH}" _sunshine_ffmpeg_actual_sha256)
         if(NOT "${_sunshine_ffmpeg_actual_sha256}" STREQUAL "${_sunshine_ffmpeg_sha256}")
-            message(FATAL_ERROR "The FFmpeg archive does not have the SHA-256 pinned in package-lock.cmake.\n"
+            message(FATAL_ERROR "The FFmpeg archive does not have the SHA-256 that package-lock.cmake pins for "
+                    "build-deps ${BUILD_DEPS_TAG}.\n"
                     "  File:     ${FFMPEG_ARCHIVE_PATH}\n"
                     "  Expected: ${_sunshine_ffmpeg_sha256}\n"
                     "  Actual:   ${_sunshine_ffmpeg_actual_sha256}\n"
-                    "Delete the file to download it again. If the hash still differs, the release file has changed: "
-                    "do not update the pin without a review.")
+                    "If BUILD_DEPS_TAG was just raised, update the hashes as docs/building.md describes. "
+                    "Otherwise delete the file to download it again. If the hash still differs, the release file "
+                    "has changed: do not update the pin without a review.")
         endif()
 
         # Drop everything taken from an earlier tree. TOUCH makes the build redo what used the old files.
-        file(REMOVE_RECURSE "${FFMPEG_PREPARED_BINARIES}" "${CMAKE_BINARY_DIR}/_deps/ffmpeg-system-includes")
+        file(REMOVE_RECURSE "${FFMPEG_PREPARED_BINARIES}" "${_sunshine_ffmpeg_system_includes}")
         file(REMOVE "${_sunshine_ffmpeg_stamp}")
 
         # Extract the archive
@@ -141,6 +145,7 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
 else()
     # User provided FFMPEG_PREPARED_BINARIES path
     message(STATUS "Using user-specified FFmpeg binaries at ${FFMPEG_PREPARED_BINARIES}")
+    set(_sunshine_ffmpeg_system_includes "${CMAKE_BINARY_DIR}/_deps/ffmpeg-system-includes")
 
     # Set platform-specific libraries
     if(NOT DEFINED FFMPEG_PLATFORM_LIBRARIES)
@@ -293,7 +298,7 @@ if(UNIX AND NOT APPLE)
     # directory cannot override bundled VA headers. Expose a header tree without
     # va/ so Sunshine's compatibility shims follow the host libva version.
     if(IS_DIRECTORY "${FFMPEG_INCLUDE_DIRS}/va")
-        set(FFMPEG_INCLUDE_DIRS "${CMAKE_BINARY_DIR}/_deps/ffmpeg-system-includes")
+        set(FFMPEG_INCLUDE_DIRS "${_sunshine_ffmpeg_system_includes}")
         file(COPY "${FFMPEG_PREPARED_BINARIES}/include/" DESTINATION "${FFMPEG_INCLUDE_DIRS}" PATTERN "va" EXCLUDE)
     endif()
     set(_sunshine_bundled_include "${FFMPEG_PREPARED_BINARIES}/include")
