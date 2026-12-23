@@ -28,6 +28,9 @@ jobs:
       - name: Check no external URLs or unapproved network APIs
         run: ./scripts/check-no-external-urls.sh .
 
+      - name: Check that only pinned FFmpeg archives enter the build
+        run: cmake -P tests/scripts/test_ffmpeg_archive_hash.cmake
+
       - name: Run sds-http-rs Rust tests
         run: cargo test --manifest-path third-party/sds-http-rs/Cargo.toml
 
