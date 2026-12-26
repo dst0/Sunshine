@@ -900,4 +900,28 @@ TEST(SessionOverrideTest, WaylandModifierTrackerSyncLocksAndResyncHelpers) {
   EXPECT_TRUE(is_focus_changing_key(KEY_F4, kAltMask));
   EXPECT_FALSE(is_focus_changing_key(KEY_A, kAltMask));
 }
+
+TEST(SessionOverrideTest, WaylandKeyPressDeduperSuppressesDuplicatePresses) {
+  using namespace platf::wayland_virtual_input;
+  key_press_deduper_t deduper;
+
+  EXPECT_TRUE(deduper.should_emit(KEY_A, false));
+  deduper.record(KEY_A, false);
+  EXPECT_FALSE(deduper.should_emit(KEY_A, false));
+  EXPECT_TRUE(deduper.should_emit(KEY_B, false));
+
+  EXPECT_TRUE(deduper.should_emit(KEY_A, true));
+  deduper.record(KEY_A, true);
+  EXPECT_TRUE(deduper.should_emit(KEY_A, false));
+
+  deduper.record(KEY_A, false);
+  EXPECT_FALSE(deduper.should_emit(KEY_A, false));
+  deduper.reset();
+  EXPECT_TRUE(deduper.should_emit(KEY_A, false));
+
+  // Keycodes outside the 256-slot table always emit.
+  EXPECT_TRUE(deduper.should_emit(256, false));
+  deduper.record(256, false);
+  EXPECT_TRUE(deduper.should_emit(256, false));
+}
 #endif

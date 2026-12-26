@@ -155,6 +155,31 @@ namespace platf::wayland_virtual_input {
     }
   };
 
+  /** @brief Track pressed Linux evdev keycodes so host-side repeat never emits duplicate Wayland key presses. */
+  struct key_press_deduper_t {
+    std::array<bool, 256> pressed_ {};  ///< Pressed state indexed by Linux evdev keycode.
+
+    /** @brief Return whether a press or release event for `ev` should be emitted to the Wayland compositor. */
+    [[nodiscard]] bool should_emit(std::uint32_t ev, bool release) const noexcept {
+      if (!release && ev < pressed_.size() && pressed_[ev]) {
+        return false;
+      }
+      return true;
+    }
+
+    /** @brief Record a successfully emitted key press or release event. */
+    void record(std::uint32_t ev, bool release) noexcept {
+      if (ev < pressed_.size()) {
+        pressed_[ev] = !release;
+      }
+    }
+
+    /** @brief Clear all tracked pressed key states on disconnect or session reset. */
+    void reset() noexcept {
+      pressed_.fill(false);
+    }
+  };
+
   /** @brief Return whether a locked-modifier resync should pulse `0 -> mods_locked` so wlroots emits an update. */
   [[nodiscard]] inline bool should_pulse_locked_resync(std::uint32_t mods_locked, bool force_resync) noexcept {
     return force_resync && mods_locked != 0;
@@ -769,7 +794,7 @@ namespace platf::wayland_virtual_input {
     void key(std::uint16_t vk, bool release, bool extended) {
       const std::lock_guard lock {mutex_};
       const auto ev = vk_to_evdev(vk, extended);
-      if (!ev) {
+      if (!ev || !key_deduper_.should_emit(ev, release)) {
         return;
       }
       const bool is_lock_key = (ev == KEY_NUMLOCK || ev == KEY_CAPSLOCK);
@@ -794,6 +819,7 @@ namespace platf::wayland_virtual_input {
             emit_modifiers_locked(committed_mods, false);
             return true;
           })) {
+        key_deduper_.record(ev, release);
         mods_ = committed_mods;
         last_key_time_ = now;
         if (pulsed || is_lock_key) {
@@ -1154,6 +1180,7 @@ namespace platf::wayland_virtual_input {
       vertical_remainder_ = 0;
       horizontal_remainder_ = 0;
       mods_.reset_depressed();
+      key_deduper_.reset();
       last_unicode_cp_ = 0;
       locked_resync_pending_ = false;
       last_key_time_ = {};
@@ -1173,6 +1200,7 @@ namespace platf::wayland_virtual_input {
     int vertical_remainder_ = 0;
     int horizontal_remainder_ = 0;
     modifier_state_tracker_t mods_;
+    key_press_deduper_t key_deduper_;
     std::uint32_t last_unicode_cp_ = 0;
     bool locked_resync_pending_ = false;
     std::chrono::steady_clock::time_point last_key_time_ {};
