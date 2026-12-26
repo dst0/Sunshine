@@ -29,6 +29,7 @@
 // local includes
 #include "focus_linux.h"
 #include "src/logging.h"
+#include "src/platform/common.h"
 #include "wlr-foreign-toplevel-management-unstable-v1.h"
 
 using namespace std::literals;
@@ -167,6 +168,7 @@ namespace sds::focus_context::wl {
 
         manager_ = nullptr;
         toplevels_.clear();
+        active_toplevel_ = nullptr;
 
         static constexpr wl_registry_listener reg_listener {
           .global = &wl_focus_backend_t::on_registry_global,
@@ -236,6 +238,7 @@ namespace sds::focus_context::wl {
           delete ctx.handle_ctx;
         }
         toplevels_.clear();
+        active_toplevel_ = nullptr;
         recompute_kind();
         if (manager_) {
           zwlr_foreign_toplevel_manager_v1_stop(manager_);
@@ -258,10 +261,21 @@ namespace sds::focus_context::wl {
 
       void recompute_kind() {
         kind_e next = kind_e::normal;
+        zwlr_foreign_toplevel_handle_v1 *next_active = nullptr;
         for (const auto &[handle, entry] : toplevels_) {
-          if (entry.state.activated && is_linux_terminal_app_id(entry.state.app_id)) {
-            next = kind_e::terminal;
-            break;
+          if (entry.state.activated) {
+            if (!next_active) {
+              next_active = handle;
+            }
+            if (is_linux_terminal_app_id(entry.state.app_id)) {
+              next = kind_e::terminal;
+            }
+          }
+        }
+        if (next_active != active_toplevel_) {
+          active_toplevel_ = next_active;
+          if (next_active != nullptr) {
+            platf::resync_wayland_keyboard_locks();
           }
         }
         const kind_e prev = current_.exchange(next, std::memory_order_acq_rel);
@@ -401,6 +415,7 @@ namespace sds::focus_context::wl {
       std::function<void(kind_e)> on_change_;
 
       zwlr_foreign_toplevel_manager_v1 *manager_ = nullptr;
+      zwlr_foreign_toplevel_handle_v1 *active_toplevel_ = nullptr;
       std::unordered_map<zwlr_foreign_toplevel_handle_v1 *, tracked_toplevel_t> toplevels_;
     };
   }  // namespace

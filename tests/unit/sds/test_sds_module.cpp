@@ -2086,3 +2086,74 @@ TEST_F(SdsModuleTest, LazyClipboardOffersIsolateClientsAndPreventDuplicateComple
   ASSERT_EQ(rep_a.status, 200);
   EXPECT_EQ(rep_a.body, host_bytes);
 }
+
+TEST_F(SdsModuleTest, InputLocksEndpointValidatesPayloadAndInvokesBackend) {
+  sds::stop();
+  std::mutex lock_mutex;
+  std::vector<std::pair<std::optional<bool>, std::optional<bool>>> calls;
+  bool next_applied = true;
+
+  options.clipboard = false;
+  options.file_transfer = false;
+  options.input_locks = true;
+
+  sds::dependencies_t deps;
+  deps.stream_active = [this](std::string_view cert) {
+    std::lock_guard lock {mutex};
+    return streaming.contains(std::string {cert});
+  };
+  deps.find_client = [this](std::string_view cert) -> std::optional<sds::client_t> {
+    std::lock_guard lock {mutex};
+    const auto it = clients.find(std::string {cert});
+    return it == clients.end() ? std::nullopt : std::optional<sds::client_t> {it->second};
+  };
+  deps.sync_keyboard_locks = [&](std::optional<bool> num_lock, std::optional<bool> caps_lock) {
+    std::lock_guard lock {lock_mutex};
+    calls.emplace_back(num_lock, caps_lock);
+    return next_applied;
+  };
+  deps.observe_sessions = false;
+  ASSERT_EQ(sds::start(options, std::move(deps)), 0);
+
+  EXPECT_EQ(sds::server_features(), "input_locks");
+  const auto caps = call(sds::op_e::capabilities);
+  ASSERT_EQ(caps.status, 200);
+  EXPECT_EQ((*caps.json)["features"], nlohmann::json::array({"input_locks"}));
+
+  auto make_put = [&](std::string body, std::string content_type = "application/json") {
+    auto r = req(CERT_A);
+    r.content_type = std::move(content_type);
+    r.body = std::move(body);
+    return r;
+  };
+
+  EXPECT_EQ(call(sds::op_e::input_locks_put, make_put(R"({"num_lock":true})", "text/plain")).status, 415);
+  EXPECT_EQ(call(sds::op_e::input_locks_put, make_put("not json")).status, 400);
+  EXPECT_EQ(call(sds::op_e::input_locks_put, make_put("[]")).status, 400);
+  EXPECT_EQ(call(sds::op_e::input_locks_put, make_put("{}")).status, 400);
+  EXPECT_EQ(call(sds::op_e::input_locks_put, make_put(R"({"num_lock":1})")).status, 400);
+  EXPECT_EQ(call(sds::op_e::input_locks_put, make_put(R"({"scroll_lock":true})")).status, 400);
+
+  {
+    std::lock_guard lock {lock_mutex};
+    EXPECT_TRUE(calls.empty());
+  }
+
+  const auto both = call(sds::op_e::input_locks_put, make_put(R"({"num_lock":true,"caps_lock":false})"));
+  ASSERT_EQ(both.status, 200);
+  EXPECT_EQ(*both.json, (nlohmann::json {{"ok", true}, {"applied", true}}));
+
+  const auto num_only = call(sds::op_e::input_locks_put, make_put(R"({"num_lock":false})"));
+  ASSERT_EQ(num_only.status, 200);
+
+  next_applied = false;
+  const auto caps_only = call(sds::op_e::input_locks_put, make_put(R"({"caps_lock":true})", "application/json; charset=utf-8"));
+  ASSERT_EQ(caps_only.status, 200);
+  EXPECT_EQ(*caps_only.json, (nlohmann::json {{"ok", true}, {"applied", false}}));
+
+  std::lock_guard lock {lock_mutex};
+  ASSERT_EQ(calls.size(), 3u);
+  EXPECT_EQ(calls[0], (std::pair<std::optional<bool>, std::optional<bool>> {true, false}));
+  EXPECT_EQ(calls[1], (std::pair<std::optional<bool>, std::optional<bool>> {false, std::nullopt}));
+  EXPECT_EQ(calls[2], (std::pair<std::optional<bool>, std::optional<bool>> {std::nullopt, true}));
+}

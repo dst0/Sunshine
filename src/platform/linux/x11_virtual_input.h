@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -19,6 +20,7 @@
 #include <X11/extensions/XTest.h>
 #include <X11/keysym.h>
 #include <X11/XF86keysym.h>
+#include <X11/XKBlib.h>
 #include <X11/Xlib.h>
 
 namespace platf::x11_virtual_input {
@@ -206,6 +208,39 @@ namespace platf::x11_virtual_input {
         XTestFakeKeyEvent(connection.get(), code, !release, CurrentTime);
         XFlush(connection.get());
       }
+    }
+
+    /** @brief Synchronize locked Num Lock and/or Caps Lock modifiers via XKB. */
+    bool sync_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock) {
+      if (!num_lock.has_value() && !caps_lock.has_value()) {
+        return true;
+      }
+      const std::lock_guard lock {mutex};
+      if (!ensure_connected_locked()) {
+        return false;
+      }
+      auto *d = connection.get();
+      unsigned int affect = 0;
+      unsigned int values = 0;
+      if (caps_lock.has_value()) {
+        affect |= LockMask;
+        if (*caps_lock) {
+          values |= LockMask;
+        }
+      }
+      if (num_lock.has_value()) {
+        unsigned int num_mask = XkbKeysymToModifiers(d, XK_Num_Lock);
+        if (num_mask == 0) {
+          num_mask = Mod2Mask;
+        }
+        affect |= num_mask;
+        if (*num_lock) {
+          values |= num_mask;
+        }
+      }
+      const Bool ok = XkbLockModifiers(d, XkbUseCoreKbd, affect, values);
+      XFlush(d);
+      return ok == True;
     }
 
     /** @brief Send a relative move within the private display. */

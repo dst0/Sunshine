@@ -59,6 +59,33 @@ namespace platf::wayland_virtual_input {
       return next;
     }
 
+    /** @brief Synchronize locked Num Lock and/or Caps Lock bits without altering depressed modifiers. */
+    void sync_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock) {
+      if (num_lock.has_value()) {
+        if (*num_lock) {
+          mods_locked |= kNumLockMask;
+        } else {
+          mods_locked &= ~kNumLockMask;
+        }
+        held_lock_bits &= ~(1u << 1);
+      }
+      if (caps_lock.has_value()) {
+        if (*caps_lock) {
+          mods_locked |= kCapsLockMask;
+        } else {
+          mods_locked &= ~kCapsLockMask;
+        }
+        held_lock_bits &= ~(1u << 0);
+      }
+    }
+
+    /** @brief Return a copy with locked Num Lock and/or Caps Lock bits synchronized without mutating this tracker. */
+    [[nodiscard]] modifier_state_tracker_t synced_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock) const {
+      modifier_state_tracker_t next = *this;
+      next.sync_locks(num_lock, caps_lock);
+      return next;
+    }
+
     /** @brief Update modifier masks for a Linux evdev key press or release event. */
     void update(std::uint32_t ev, bool release) {
       auto set_bit = [&](std::uint32_t &mask, std::uint32_t bit, bool down) {
@@ -127,6 +154,28 @@ namespace platf::wayland_virtual_input {
       }
     }
   };
+
+  /** @brief Return whether a locked-modifier resync should pulse `0 -> mods_locked` so wlroots emits an update. */
+  [[nodiscard]] inline bool should_pulse_locked_resync(std::uint32_t mods_locked, bool force_resync) noexcept {
+    return force_resync && mods_locked != 0;
+  }
+
+  /** @brief Return whether a pressed evdev key may change window focus in the compositor. */
+  [[nodiscard]] inline bool is_focus_changing_key(std::uint32_t ev, std::uint32_t mods_depressed) noexcept {
+    switch (ev) {
+      case KEY_LEFTMETA:
+      case KEY_RIGHTMETA:
+      case KEY_ESC:
+      case KEY_ENTER:
+      case KEY_KPENTER:
+        return true;
+      case KEY_TAB:
+      case KEY_F4:
+        return (mods_depressed & kAltMask) != 0;
+      default:
+        return false;
+    }
+  }
 
   /** @brief Validate SUNSHINE_PRIVATE_WAYLAND_INPUT / WAYLAND_DISPLAY confinement under /run/user/<uid>/<instance>-wayland/. */
   inline bool validate_private_socket_paths(
@@ -676,6 +725,9 @@ namespace platf::wayland_virtual_input {
       if (button < 1 || button > static_cast<int>(buttons.size())) {
         return;
       }
+      if (!release) {
+        locked_resync_pending_ = true;
+      }
       send_with_retry_locked([&] {
         zwlr_virtual_pointer_v1_button(
           pointer_,
@@ -720,8 +772,18 @@ namespace platf::wayland_virtual_input {
       if (!ev) {
         return;
       }
+      const bool is_lock_key = (ev == KEY_NUMLOCK || ev == KEY_CAPSLOCK);
+      const auto now = std::chrono::steady_clock::now();
+      if (!release && !is_lock_key && last_key_time_ != std::chrono::steady_clock::time_point {} && (now - last_key_time_) >= kLockedResyncIdleThreshold) {
+        locked_resync_pending_ = true;
+      }
       modifier_state_tracker_t committed_mods {};
+      bool pulsed = false;
       if (send_with_retry_locked([&] {
+            pulsed = !release && !is_lock_key && should_pulse_locked_resync(mods_.mods_locked, locked_resync_pending_);
+            if (pulsed) {
+              emit_modifiers_locked(mods_, true);
+            }
             zwp_virtual_keyboard_v1_key(
               keyboard_,
               now_ms(),
@@ -729,10 +791,48 @@ namespace platf::wayland_virtual_input {
               release ? WL_KEYBOARD_KEY_STATE_RELEASED : WL_KEYBOARD_KEY_STATE_PRESSED
             );
             committed_mods = mods_.updated(ev, release);
-            zwp_virtual_keyboard_v1_modifiers(keyboard_, committed_mods.mods_depressed, 0, committed_mods.mods_locked, 0);
+            emit_modifiers_locked(committed_mods, false);
             return true;
           })) {
         mods_ = committed_mods;
+        last_key_time_ = now;
+        if (pulsed || is_lock_key) {
+          locked_resync_pending_ = false;
+        }
+        if (!release && is_focus_changing_key(ev, committed_mods.mods_depressed)) {
+          locked_resync_pending_ = true;
+        }
+      }
+    }
+
+    /** @brief Synchronize locked Num Lock and/or Caps Lock state with the private Wayland compositor. */
+    bool sync_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock) {
+      if (!num_lock.has_value() && !caps_lock.has_value()) {
+        return true;
+      }
+      const std::lock_guard lock {mutex_};
+      modifier_state_tracker_t committed_mods {};
+      if (send_with_retry_locked([&] {
+            committed_mods = mods_.synced_locks(num_lock, caps_lock);
+            emit_modifiers_locked(committed_mods, true);
+            return true;
+          })) {
+        mods_ = committed_mods;
+        locked_resync_pending_ = false;
+        return true;
+      }
+      return false;
+    }
+
+    /** @brief Mark locked modifiers stale and immediately pulse them if connected with non-zero locked state. */
+    void resync_locked_modifiers() {
+      const std::lock_guard lock {mutex_};
+      locked_resync_pending_ = true;
+      if (is_connection_alive_locked() && mods_.mods_locked != 0) {
+        emit_modifiers_locked(mods_, true);
+        if (flush_or_reset_locked()) {
+          locked_resync_pending_ = false;
+        }
       }
     }
 
@@ -876,6 +976,16 @@ namespace platf::wayland_virtual_input {
       return connect_locked();
     }
 
+    void emit_modifiers_locked(const modifier_state_tracker_t &mods, bool force_locked_resync) {
+      if (should_pulse_locked_resync(mods.mods_locked, force_locked_resync)) {
+        // Pulse 0 -> mods_locked so wlroots emits wl_keyboard.modifiers even when the virtual
+        // keyboard already held the same locked mask (works around compositors whose seat
+        // focus path resets newly focused windows from an empty physical keyboard_group).
+        zwp_virtual_keyboard_v1_modifiers(keyboard_, mods.mods_depressed, 0, 0, 0);
+      }
+      zwp_virtual_keyboard_v1_modifiers(keyboard_, mods.mods_depressed, 0, mods.mods_locked, 0);
+    }
+
     bool connect_locked() {
       const auto *target = std::getenv("SUNSHINE_PRIVATE_WAYLAND_INPUT");
       const auto *display = std::getenv("WAYLAND_DISPLAY");
@@ -951,6 +1061,8 @@ namespace platf::wayland_virtual_input {
         return false;
       }
       reconnect_throttle_.record_success();
+      locked_resync_pending_ = true;
+      last_key_time_ = {};
       return true;
     }
 
@@ -1043,7 +1155,11 @@ namespace platf::wayland_virtual_input {
       horizontal_remainder_ = 0;
       mods_.reset_depressed();
       last_unicode_cp_ = 0;
+      locked_resync_pending_ = false;
+      last_key_time_ = {};
     }
+
+    static constexpr auto kLockedResyncIdleThreshold = std::chrono::milliseconds(500);
 
     std::unique_ptr<wl_display, wl_disconnect_t> display_;
     wl_registry *registry_ = nullptr;
@@ -1058,5 +1174,7 @@ namespace platf::wayland_virtual_input {
     int horizontal_remainder_ = 0;
     modifier_state_tracker_t mods_;
     std::uint32_t last_unicode_cp_ = 0;
+    bool locked_resync_pending_ = false;
+    std::chrono::steady_clock::time_point last_key_time_ {};
   };
 }  // namespace platf::wayland_virtual_input

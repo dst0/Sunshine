@@ -535,3 +535,31 @@ TEST_F(SdsAuthorizeTest, MetricsNeedAPairedStreamingClientAndTheirOwnRateLimit) 
   clients.clear();
   EXPECT_EQ(sds::authorize(context, deferred, sds::op_e::metrics, false).status, 401);
 }
+
+TEST_F(SdsAuthorizeTest, InputLocksRequireFeatureStreamRateLimitAndSmallBody) {
+  features.clear();
+  clients[PAIRED].permissions.reset();
+  EXPECT_EQ(check(sds::op_e::input_locks_put, 16, "application/json").status, 404);
+  EXPECT_EQ(check(sds::op_e::capabilities).status, 404);
+
+  features.insert(sds::feature_e::input_locks);
+  EXPECT_TRUE(check(sds::op_e::capabilities).ok());
+  EXPECT_TRUE(check(sds::op_e::events).ok());
+  EXPECT_TRUE(check(sds::op_e::input_locks_put, 16, "application/json").ok());
+
+  EXPECT_EQ(check(sds::op_e::input_locks_put, sds::SMALL_BODY_MAX + 1, "application/json").status, 413);
+
+  streaming.clear();
+  EXPECT_EQ(check(sds::op_e::input_locks_put, 16, "application/json").status, 409);
+  streaming.insert(PAIRED);
+
+  sds::request_view_t anon;
+  anon.body_size = 16;
+  anon.content_type = "application/json";
+  EXPECT_EQ(sds::authorize(context, anon, sds::op_e::input_locks_put).status, 401);
+
+  rate_per_second = 1;
+  rebuild();
+  EXPECT_TRUE(check(sds::op_e::input_locks_put, 16, "application/json").ok());
+  EXPECT_EQ(check(sds::op_e::input_locks_put, 16, "application/json").status, 429);
+}

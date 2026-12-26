@@ -597,6 +597,9 @@ namespace sds {
         if (!deps_.make_focus_context_backend) {
           deps_.make_focus_context_backend = focus_context::make_backend;
         }
+        if (!deps_.sync_keyboard_locks) {
+          deps_.sync_keyboard_locks = platf::sync_keyboard_locks;
+        }
         if (!deps_.stage_file_clipboard) {
           deps_.stage_file_clipboard = file_clipboard::stage;
         }
@@ -772,6 +775,8 @@ namespace sds {
             return options_.lossless_video && lossless_stream_ != nullptr;
           case feature_e::focus_context:
             return options_.focus_context && focus_context_ != nullptr && focus_context_->available();
+          case feature_e::input_locks:
+            return options_.input_locks;
         }
         return false;
       }
@@ -803,6 +808,9 @@ namespace sds {
         }
         if (feature_available(feature_e::focus_context)) {
           add("focus_context"sv);
+        }
+        if (feature_available(feature_e::input_locks)) {
+          add("input_locks"sv);
         }
         return out;
       }
@@ -864,6 +872,9 @@ namespace sds {
             return;
           case op_e::clipboard_put:
             clipboard_put(client, std::move(request), authority, std::move(respond));
+            return;
+          case op_e::input_locks_put:
+            put_input_locks(client, std::move(request), authority, std::move(respond));
             return;
           case op_e::file_clipboard_baseline:
           case op_e::file_clipboard_get:
@@ -1171,7 +1182,7 @@ namespace sds {
        */
       reply_t capabilities(const client_t &client) const {
         nlohmann::json features = nlohmann::json::array();
-        for (const auto &[feature, name] : {std::pair {feature_e::clipboard, "clipboard"sv}, std::pair {feature_e::files, "files"sv}, std::pair {feature_e::file_clipboard, "file_clipboard"sv}, std::pair {feature_e::mic, "mic"sv}, std::pair {feature_e::focus_context, "focus_context"sv}}) {
+        for (const auto &[feature, name] : {std::pair {feature_e::clipboard, "clipboard"sv}, std::pair {feature_e::files, "files"sv}, std::pair {feature_e::file_clipboard, "file_clipboard"sv}, std::pair {feature_e::mic, "mic"sv}, std::pair {feature_e::focus_context, "focus_context"sv}, std::pair {feature_e::input_locks, "input_locks"sv}}) {
           if (feature_available(feature)) {
             features.push_back(name);
             if (feature == feature_e::file_clipboard) {
@@ -1467,6 +1478,61 @@ namespace sds {
                 return;
               }
               respond(to_reply(clipboard_->put(cert, content_type, std::move(body), client_seq)));
+            })) {
+          respond(unavailable());
+        }
+      }
+
+      /**
+       * @brief `PUT /sds/v1/input/locks`.
+       *
+       * @param client Caller.
+       * @param request Request.
+       * @param authority Authority captured before initial authorization.
+       * @param respond Completion callback.
+       */
+      void put_input_locks(const client_t &client, request_t request, const authority_t &authority, reply_fn respond) {
+        if (parse_content_type(request.content_type).first != "application/json") {
+          respond(reply_t::failure(415, "unsupported_media_type", "expected application/json"));
+          return;
+        }
+        const auto json = nlohmann::json::parse(request.body, nullptr, false);
+        if (json.is_discarded() || !json.is_object()) {
+          respond(reply_t::failure(400, "bad_request", "invalid JSON object"));
+          return;
+        }
+        std::optional<bool> num_lock;
+        std::optional<bool> caps_lock;
+        for (const auto &[key, value] : json.items()) {
+          if (!value.is_boolean()) {
+            respond(reply_t::failure(400, "bad_request", "lock values must be booleans"));
+            return;
+          }
+          if (key == "num_lock") {
+            num_lock = value.get<bool>();
+          } else if (key == "caps_lock") {
+            caps_lock = value.get<bool>();
+          } else {
+            respond(reply_t::failure(400, "bad_request", "unknown lock field"));
+            return;
+          }
+        }
+        if (!num_lock.has_value() && !caps_lock.has_value()) {
+          respond(reply_t::failure(400, "bad_request", "at least one lock field is required"));
+          return;
+        }
+        const auto reservation = reserve_work(client.cert, 0);
+        if (!reservation) {
+          admission_rejected(respond);
+          return;
+        }
+        if (!control_->post([this, cert = client.cert, num_lock, caps_lock, authority, reservation, respond]() mutable {
+              if (auto failure = deferred_failure(cert, op_e::input_locks_put, authority)) {
+                respond(std::move(*failure));
+                return;
+              }
+              const bool applied = deps_.sync_keyboard_locks ? deps_.sync_keyboard_locks(num_lock, caps_lock) : false;
+              respond(reply_t::success(200, nlohmann::json {{"ok", true}, {"applied", applied}}));
             })) {
           respond(unavailable());
         }
@@ -3187,6 +3253,7 @@ namespace sds {
     options.mic_passthrough = config::sds.mic_passthrough;
     options.lossless_video = config::sds.lossless_video;
     options.focus_context = true;
+    options.input_locks = config::input.keyboard;
     options.lossless_encoder = config::sds.lossless_encoder;
     options.lossless_hybrid_max_cpu_tiles = config::sds.lossless_hybrid_max_cpu_tiles;
     options.clipboard_text_max = config::sds.clipboard_text_max;

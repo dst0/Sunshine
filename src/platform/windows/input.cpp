@@ -1348,4 +1348,33 @@ namespace platf {
 
     return caps;
   }
+
+  /**
+   * @brief Synchronize locked Num Lock and/or Caps Lock state on Windows via `SendInput`.
+   *
+   * @param num_lock Desired Num Lock state, or `std::nullopt` to leave unchanged.
+   * @param caps_lock Desired Caps Lock state, or `std::nullopt` to leave unchanged.
+   * @return `true` when all requested lock states match or were successfully toggled.
+   */
+  bool sync_keyboard_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock) {
+    const auto toggle_if_needed = [](WORD vk, std::optional<bool> desired) -> bool {
+      if (!desired.has_value()) {
+        return true;
+      }
+      const bool current = (GetKeyState(vk) & 1) != 0;
+      if (current == *desired) {
+        return true;
+      }
+      INPUT inputs[2] {};
+      inputs[0].type = INPUT_KEYBOARD;
+      inputs[0].ki.wVk = vk;
+      inputs[1].type = INPUT_KEYBOARD;
+      inputs[1].ki.wVk = vk;
+      inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+      return SendInput(2, inputs, sizeof(INPUT)) == 2;
+    };
+    const bool num_ok = toggle_if_needed(VK_NUMLOCK, num_lock);
+    const bool caps_ok = toggle_if_needed(VK_CAPITAL, caps_lock);
+    return num_ok && caps_ok;
+  }
 }  // namespace platf
