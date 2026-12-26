@@ -174,6 +174,7 @@ namespace sds::http {
         list.push_back({"GET", std::regex {"^/sds/v1/lossless-stream$"}, op_e::lossless_stream});
         list.push_back({"GET", std::regex {"^/sds/v1/clipboard$"}, op_e::clipboard_get});
         list.push_back({"PUT", std::regex {"^/sds/v1/clipboard$"}, op_e::clipboard_put});
+        list.push_back({"PUT", std::regex {"^/sds/v1/input/locks$"}, op_e::input_locks_put});
         list.push_back({"GET", std::regex {"^/sds/v1/file-clipboard$"}, op_e::file_clipboard_get});
         list.push_back({"PUT", std::regex {"^/sds/v1/file-clipboard$"}, op_e::file_clipboard_put});
         list.push_back({"PUT", std::regex {"^/sds/v1/clipboard-offer$"}, op_e::clipboard_offer_put});
@@ -323,7 +324,7 @@ namespace sds::http {
           return;
         }
       }
-      if (matched->op == op_e::clipboard_put || matched->op == op_e::upload_create || matched->op == op_e::upload_chunk || matched->op == op_e::upload_cancel || matched->op == op_e::upload_complete || matched->op == op_e::clipboard_offer_put || matched->op == op_e::clipboard_offer_entry_start || matched->op == op_e::clipboard_offer_entry_chunk || matched->op == op_e::clipboard_offer_complete || matched->op == op_e::drop_create || matched->op == op_e::drop_chunk || matched->op == op_e::drop_complete) {
+      if (matched->op == op_e::clipboard_put || matched->op == op_e::input_locks_put || matched->op == op_e::upload_create || matched->op == op_e::upload_chunk || matched->op == op_e::upload_cancel || matched->op == op_e::upload_complete || matched->op == op_e::clipboard_offer_put || matched->op == op_e::clipboard_offer_entry_start || matched->op == op_e::clipboard_offer_entry_chunk || matched->op == op_e::clipboard_offer_complete || matched->op == op_e::drop_create || matched->op == op_e::drop_chunk || matched->op == op_e::drop_complete) {
         if (request->header.count("Content-Type") > 1 || request->header.count("X-SDS-Client-Seq") > 1) {
           respond(reply_t::failure(400, "bad_request", "duplicate header"));
           return;

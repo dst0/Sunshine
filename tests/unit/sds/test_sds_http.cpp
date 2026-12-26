@@ -1438,6 +1438,7 @@ TEST_F(SdsHttpTest, UnknownEndpointsMethodsAndDuplicateParameters) {
   EXPECT_EQ(unknown.status, 404);
   EXPECT_EQ(nlohmann::json::parse(unknown.body)["error"], "not_found");
   EXPECT_EQ(send(*a, "DELETE", "/sds/v1/capabilities").status, 405);
+  EXPECT_EQ(send(*a, "GET", "/sds/v1/input/locks").status, 405);
   EXPECT_EQ(send(*a, "GET", "/sds/v1/files/uploads/0123456789ABCDEF0123456789abcdef").status, 404);
   EXPECT_EQ(send(*a, "GET", "/sds/v1/events?timeout=1&timeout=2").status, 400);
 }

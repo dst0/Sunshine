@@ -29,6 +29,9 @@
 // local includes
 #include "focus_linux.h"
 #include "src/logging.h"
+#ifdef __linux__
+  #include "src/platform/common.h"
+#endif
 #include "wlr-foreign-toplevel-management-unstable-v1.h"
 
 using namespace std::literals;
@@ -167,6 +170,9 @@ namespace sds::focus_context::wl {
 
         manager_ = nullptr;
         toplevels_.clear();
+#ifdef __linux__
+        active_toplevel_ = nullptr;
+#endif
 
         static constexpr wl_registry_listener reg_listener {
           .global = &wl_focus_backend_t::on_registry_global,
@@ -236,6 +242,9 @@ namespace sds::focus_context::wl {
           delete ctx.handle_ctx;
         }
         toplevels_.clear();
+#ifdef __linux__
+        active_toplevel_ = nullptr;
+#endif
         recompute_kind();
         if (manager_) {
           zwlr_foreign_toplevel_manager_v1_stop(manager_);
@@ -258,12 +267,29 @@ namespace sds::focus_context::wl {
 
       void recompute_kind() {
         kind_e next = kind_e::normal;
+#ifdef __linux__
+        zwlr_foreign_toplevel_handle_v1 *next_active = nullptr;
+#endif
         for (const auto &[handle, entry] : toplevels_) {
-          if (entry.state.activated && is_linux_terminal_app_id(entry.state.app_id)) {
-            next = kind_e::terminal;
-            break;
+          if (entry.state.activated) {
+#ifdef __linux__
+            if (!next_active) {
+              next_active = handle;
+            }
+#endif
+            if (is_linux_terminal_app_id(entry.state.app_id)) {
+              next = kind_e::terminal;
+            }
           }
         }
+#ifdef __linux__
+        if (next_active != active_toplevel_) {
+          active_toplevel_ = next_active;
+          if (next_active != nullptr) {
+            platf::resync_wayland_keyboard_locks();
+          }
+        }
+#endif
         const kind_e prev = current_.exchange(next, std::memory_order_acq_rel);
         if (prev != next) {
           std::function<void(kind_e)> cb;
@@ -401,6 +427,9 @@ namespace sds::focus_context::wl {
       std::function<void(kind_e)> on_change_;
 
       zwlr_foreign_toplevel_manager_v1 *manager_ = nullptr;
+#ifdef __linux__
+      zwlr_foreign_toplevel_handle_v1 *active_toplevel_ = nullptr;
+#endif
       std::unordered_map<zwlr_foreign_toplevel_handle_v1 *, tracked_toplevel_t> toplevels_;
     };
   }  // namespace

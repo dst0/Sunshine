@@ -2026,7 +2026,21 @@ namespace platf {
    * @param target_backend Target display backend name ("wayland" or "x11").
    */
   void reconnect_private_input_backend(std::string_view target_backend);
+
+  /**
+   * @brief Re-push locked keyboard modifiers on the private Wayland backend after focus changes.
+   */
+  void resync_wayland_keyboard_locks();
 #endif
+
+  /**
+   * @brief Synchronize locked Num Lock and/or Caps Lock state on the host keyboard backend.
+   *
+   * @param num_lock Desired Num Lock state, or `std::nullopt` to leave unchanged.
+   * @param caps_lock Desired Caps Lock state, or `std::nullopt` to leave unchanged.
+   * @return `true` when the active backend accepted the lock update.
+   */
+  bool sync_keyboard_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock);
 
   /**
    * @brief Gets the supported gamepads for this platform backend.

@@ -26,6 +26,7 @@ namespace sds {
       file_clipboard,  ///< The explicitly enabled native file clipboard.
       tile_refinement,  ///< Adaptive dirty-tile refinement.
       lossless_video,  ///< Bit-exact SDLL v1 lossless video mode.
+      input_locks,  ///< Client-to-host keyboard lock synchronization.
     };
 
     /**
@@ -81,6 +82,8 @@ namespace sds {
           return {feature_rule_e::clipboard, permission_e::clipboard_read, limit_rule_e::clipboard_rate, size_rule_e::small};
         case op_e::clipboard_put:
           return {feature_rule_e::clipboard, permission_e::clipboard_write, limit_rule_e::clipboard_rate, size_rule_e::clipboard};
+        case op_e::input_locks_put:
+          return {feature_rule_e::input_locks, std::nullopt, limit_rule_e::clipboard_rate, size_rule_e::small};
         case op_e::file_clipboard_baseline:
         case op_e::file_clipboard_get:
           return {feature_rule_e::file_clipboard, std::nullopt, limit_rule_e::clipboard_rate, size_rule_e::small};
@@ -149,9 +152,9 @@ namespace sds {
         case feature_rule_e::always:
           return true;
         case feature_rule_e::any_feature:
-          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::mic) || available(feature_e::focus_context);
+          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::mic) || available(feature_e::focus_context) || available(feature_e::input_locks);
         case feature_rule_e::any_data_feature:
-          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::focus_context);
+          return available(feature_e::clipboard) || available(feature_e::files) || available(feature_e::focus_context) || available(feature_e::input_locks);
         case feature_rule_e::clipboard:
           return available(feature_e::clipboard);
         case feature_rule_e::files:
@@ -162,6 +165,8 @@ namespace sds {
           return available(feature_e::tile_refinement);
         case feature_rule_e::lossless_video:
           return available(feature_e::lossless_video);
+        case feature_rule_e::input_locks:
+          return available(feature_e::input_locks);
       }
       return false;
     }

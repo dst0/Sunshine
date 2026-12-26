@@ -1243,6 +1243,7 @@ namespace platf {
     #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
       if (backend == "wayland" && input->wayland) {
         input->wayland->ensure_connected();
+        input->wayland->resync_locked_modifiers();
       }
     #endif
     #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
@@ -1304,7 +1305,44 @@ namespace platf {
     #endif
     }
   }
+
+  void resync_wayland_keyboard_locks() {
+    const std::lock_guard lock {g_private_input_mutex};
+    if (!g_active_private_input || !g_active_private_input->private_input || platf::active_display_backend() != "wayland") {
+      return;
+    }
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+    if (g_active_private_input->wayland) {
+      g_active_private_input->wayland->resync_locked_modifiers();
+    }
+    #endif
+  }
   #endif
+
+  bool sync_keyboard_locks(std::optional<bool> num_lock, std::optional<bool> caps_lock) {
+  #ifdef __linux__
+    const std::lock_guard lock {g_private_input_mutex};
+    if (!g_active_private_input || !g_active_private_input->private_input) {
+      return false;
+    }
+    const auto backend = platf::active_display_backend();
+    #ifdef SUNSHINE_BUILD_PRIVATE_WAYLAND_INPUT
+    if (backend == "wayland" && g_active_private_input->wayland) {
+      return g_active_private_input->wayland->sync_locks(num_lock, caps_lock);
+    }
+    #endif
+    #ifdef SUNSHINE_BUILD_PRIVATE_X11_INPUT
+    if (backend != "wayland" && g_active_private_input->x11) {
+      return g_active_private_input->x11->sync_locks(num_lock, caps_lock);
+    }
+    #endif
+    return false;
+  #else
+    (void) num_lock;
+    (void) caps_lock;
+    return false;
+  #endif
+  }
 
   virtualhid::input_context_t &virtualhid::get_input_context(input_t &input) {
     return input->virtualhid;

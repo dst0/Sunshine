@@ -856,3 +856,48 @@ TEST(SessionOverrideTest, PrivateInputLifecycleHooksAreSafeWithoutActiveInput) {
   active_input.reset();
 }
 #endif
+
+#ifdef SUNSHINE_BUILD_WAYLAND
+TEST(SessionOverrideTest, WaylandModifierTrackerSyncLocksAndResyncHelpers) {
+  using namespace platf::wayland_virtual_input;
+  modifier_state_tracker_t tracker;
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+
+  // Depressed Alt stays intact while syncing Num Lock and Caps Lock.
+  tracker.update(KEY_LEFTALT, false);
+  EXPECT_EQ(tracker.mods_depressed, kAltMask);
+
+  // Hold both lock keys so held_lock_bits is populated before sync_locks clears the synced bits.
+  tracker.update(KEY_NUMLOCK, false);
+  tracker.update(KEY_CAPSLOCK, false);
+  EXPECT_EQ(tracker.mods_locked, kCapsLockMask);
+  EXPECT_EQ(tracker.held_lock_bits, (1u << 0) | (1u << 1));
+
+  // Immutable synced_locks() leaves original tracker unchanged.
+  const auto staged = tracker.synced_locks(true, std::nullopt);
+  EXPECT_EQ(tracker.mods_locked, kCapsLockMask);
+  EXPECT_EQ(staged.mods_locked, kCapsLockMask | kNumLockMask);
+  EXPECT_EQ(staged.mods_depressed, kAltMask);
+  EXPECT_EQ(staged.held_lock_bits, (1u << 0));
+
+  tracker.sync_locks(true, false);
+  EXPECT_EQ(tracker.mods_locked, kNumLockMask);
+  EXPECT_EQ(tracker.mods_depressed, kAltMask);
+  EXPECT_EQ(tracker.held_lock_bits, 0u);
+
+  EXPECT_TRUE(should_pulse_locked_resync(kNumLockMask, true));
+  EXPECT_FALSE(should_pulse_locked_resync(kNumLockMask, false));
+  EXPECT_FALSE(should_pulse_locked_resync(0, true));
+
+  EXPECT_TRUE(is_focus_changing_key(KEY_LEFTMETA, 0));
+  EXPECT_TRUE(is_focus_changing_key(KEY_RIGHTMETA, 0));
+  EXPECT_TRUE(is_focus_changing_key(KEY_ESC, 0));
+  EXPECT_TRUE(is_focus_changing_key(KEY_ENTER, 0));
+  EXPECT_TRUE(is_focus_changing_key(KEY_KPENTER, 0));
+  EXPECT_FALSE(is_focus_changing_key(KEY_TAB, 0));
+  EXPECT_TRUE(is_focus_changing_key(KEY_TAB, kAltMask));
+  EXPECT_FALSE(is_focus_changing_key(KEY_F4, 0));
+  EXPECT_TRUE(is_focus_changing_key(KEY_F4, kAltMask));
+  EXPECT_FALSE(is_focus_changing_key(KEY_A, kAltMask));
+}
+#endif
