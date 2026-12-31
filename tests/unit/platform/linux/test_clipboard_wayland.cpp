@@ -495,6 +495,104 @@ TEST(ClipboardWaylandBackendTest, ConcurrentPostAndStopDoesNotRaceOrWriteClosedW
   EXPECT_TRUE(sds::clipboard::wl::test_concurrent_post_and_stop(200));
 }
 
+TEST(ClipboardWaylandReadSelectionTest, FallsThroughToTextAndPngWhenFileOfferEnabledWithoutFileMime) {
+  using sds::clipboard::limits_t;
+  using sds::clipboard::wl::select_read_mimes;
+
+  const limits_t limits {.text_max = 1024, .image_max = 4096, .file_offer = true};
+
+  const auto text_only = select_read_mimes({"text/plain;charset=utf-8", "text/plain"}, limits);
+  EXPECT_FALSE(text_only.file_mime.has_value());
+  EXPECT_EQ(text_only.text_mime, "text/plain;charset=utf-8");
+  EXPECT_FALSE(text_only.png_mime.has_value());
+
+  const auto png_only = select_read_mimes({"image/png"}, limits);
+  EXPECT_FALSE(png_only.file_mime.has_value());
+  EXPECT_FALSE(png_only.text_mime.has_value());
+  EXPECT_EQ(png_only.png_mime, "image/png");
+
+  const auto text_and_png = select_read_mimes({"text/plain", "UTF8_STRING", "image/png"}, limits);
+  EXPECT_FALSE(text_and_png.file_mime.has_value());
+  EXPECT_EQ(text_and_png.text_mime, "UTF8_STRING");
+  EXPECT_EQ(text_and_png.png_mime, "image/png");
+
+  const auto gnome_and_text = select_read_mimes({"text/plain;charset=utf-8", "text/uri-list", "x-special/gnome-copied-files"}, limits);
+  EXPECT_EQ(gnome_and_text.file_mime, "x-special/gnome-copied-files");
+  EXPECT_FALSE(gnome_and_text.text_mime.has_value());
+  EXPECT_FALSE(gnome_and_text.png_mime.has_value());
+
+  const auto uri_and_text = select_read_mimes({"text/plain;charset=utf-8", "text/uri-list", "image/png"}, limits);
+  EXPECT_EQ(uri_and_text.file_mime, "text/uri-list");
+  EXPECT_FALSE(uri_and_text.text_mime.has_value());
+  EXPECT_FALSE(uri_and_text.png_mime.has_value());
+}
+
+TEST(ClipboardWaylandReadSelectionTest, FilesOnlyPollIgnoresTextAndReturnsFileMime) {
+  using sds::clipboard::limits_t;
+  using sds::clipboard::wl::select_read_mimes;
+
+  const limits_t files_only {.text_max = 0, .image_max = 0, .file_offer = true};
+
+  const auto text_only = select_read_mimes({"text/plain;charset=utf-8", "image/png"}, files_only);
+  EXPECT_FALSE(text_only.file_mime.has_value());
+  EXPECT_FALSE(text_only.text_mime.has_value());
+  EXPECT_FALSE(text_only.png_mime.has_value());
+
+  const auto file_and_text = select_read_mimes({"text/plain;charset=utf-8", "text/uri-list"}, files_only);
+  EXPECT_EQ(file_and_text.file_mime, "text/uri-list");
+  EXPECT_FALSE(file_and_text.text_mime.has_value());
+  EXPECT_FALSE(file_and_text.png_mime.has_value());
+}
+
+TEST(ClipboardWaylandReadSelectionTest, DisabledFileOfferIgnoresFileMimeAndReadsTextAndPng) {
+  using sds::clipboard::limits_t;
+  using sds::clipboard::wl::select_read_mimes;
+
+  const limits_t text_only_limits {.text_max = 1024, .image_max = 0, .file_offer = false};
+  const auto text_only = select_read_mimes({"x-special/gnome-copied-files", "text/uri-list", "text/plain;charset=utf-8", "image/png"}, text_only_limits);
+  EXPECT_FALSE(text_only.file_mime.has_value());
+  EXPECT_EQ(text_only.text_mime, "text/plain;charset=utf-8");
+  EXPECT_FALSE(text_only.png_mime.has_value());
+
+  const limits_t both_limits {.text_max = 1024, .image_max = 4096, .file_offer = false};
+  const auto both = select_read_mimes({"x-special/gnome-copied-files", "text/plain", "image/png"}, both_limits);
+  EXPECT_FALSE(both.file_mime.has_value());
+  EXPECT_EQ(both.text_mime, "text/plain");
+  EXPECT_EQ(both.png_mime, "image/png");
+}
+
+TEST(ClipboardWaylandReadSelectionTest, ReadOwnedItemPreservesEchoPayloadClearsFileOfferAndAppliesLimits) {
+  using sds::clipboard::item_t;
+  using sds::clipboard::wl::read_owned_item;
+
+  item_t owned;
+  owned.text = "hello";
+  owned.png = std::vector<std::uint8_t> {137, 80, 78, 71, 13, 10, 26, 10};
+  owned.file_offer = "copy\nfile:///tmp/example.txt";
+
+  // With file_offer=true and non-zero limits, preserve text/PNG for echo matching while stripping file_offer.
+  const auto echoed = read_owned_item(owned, {.text_max = 16, .image_max = 16, .file_offer = true});
+  EXPECT_EQ(echoed.text, "hello");
+  ASSERT_TRUE(echoed.png.has_value());
+  EXPECT_EQ(*echoed.png, *owned.png);
+  EXPECT_FALSE(echoed.file_offer.has_value());
+
+  // Files-only poll returns empty even when owned item has text, PNG, and file_offer.
+  const auto files_only = read_owned_item(owned, {.text_max = 0, .image_max = 0, .file_offer = true});
+  EXPECT_TRUE(files_only.empty());
+
+  // Size caps drop oversized representations instead of truncating.
+  const auto text_capped = read_owned_item(owned, {.text_max = 4, .image_max = 16, .file_offer = true});
+  EXPECT_FALSE(text_capped.text.has_value());
+  ASSERT_TRUE(text_capped.png.has_value());
+  EXPECT_FALSE(text_capped.file_offer.has_value());
+
+  const auto png_capped = read_owned_item(owned, {.text_max = 16, .image_max = 4, .file_offer = false});
+  EXPECT_EQ(png_capped.text, "hello");
+  EXPECT_FALSE(png_capped.png.has_value());
+  EXPECT_FALSE(png_capped.file_offer.has_value());
+}
+
 TEST(ClipboardWaylandReconnectTest, BackoffDoublesCapsAndResets) {
   using sds::clipboard::wl::next_reconnect_backoff;
 

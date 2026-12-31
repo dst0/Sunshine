@@ -297,6 +297,42 @@ namespace sds::clipboard {
     );
 
     /**
+     * @brief MIME types selected for a Wayland clipboard read operation.
+     */
+    struct read_selection_t {
+      std::optional<std::string> file_mime;  ///< Preferred native file-copy MIME to read.
+      std::optional<std::string> text_mime;  ///< Preferred UTF-8 text MIME to read.
+      std::optional<std::string> png_mime;  ///< Preferred PNG image MIME to read.
+    };
+
+    /**
+     * @brief Select which offered Wayland MIME types to read for the requested limits.
+     *
+     * Prefers native file-copy MIMEs when `limits.file_offer` is set, falling back to text/PNG
+     * when `limits.text_max > 0` or `limits.image_max > 0` (files-only polls leave both zero).
+     *
+     * @param offered_mimes MIME types advertised on the incoming Wayland offer.
+     * @param limits Requested read limits and file-offer preference.
+     * @return Selected MIME types to request via `zwlr_data_control_offer_v1_receive`.
+     */
+    [[nodiscard]] read_selection_t select_read_mimes(
+      const std::vector<std::string> &offered_mimes,
+      const limits_t &limits
+    );
+
+    /**
+     * @brief Build the read response for content currently owned by the Wayland backend.
+     *
+     * Returns an empty item on files-only polls and always clears `file_offer` so a network
+     * file offer is never re-exported as a local copy or text.
+     *
+     * @param owned_item Payload stored for the currently owned selection.
+     * @param limits Requested read limits and file-offer preference.
+     * @return Filtered owned payload with size caps applied.
+     */
+    [[nodiscard]] item_t read_owned_item(const item_t &owned_item, const limits_t &limits);
+
+    /**
      * @brief Create the Wayland wlr-data-control clipboard backend (own connection to WAYLAND_DISPLAY).
      *
      * @return Backend; start() fails when WAYLAND_DISPLAY or zwlr_data_control_manager_v1 is unavailable.

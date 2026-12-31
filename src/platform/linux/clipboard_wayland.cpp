@@ -213,12 +213,7 @@ namespace sds::clipboard::wl {
             pipe_plan_t plan;
             if (owning_ && owned_) {
               plan.from_owned = true;
-              if (limits.file_offer) {
-                plan.owned_item.file_offer = owned_->item.file_offer;
-              } else {
-                plan.owned_item.text = owned_->item.text;
-                plan.owned_item.png = owned_->item.png;
-              }
+              plan.owned_item = read_owned_item(owned_->item, limits);
               plan_promise->set_value(std::move(plan));
               return;
             }
@@ -238,21 +233,15 @@ namespace sds::clipboard::wl {
               out_fd = fds[0];
             };
 
-            if (limits.file_offer) {
-              if (auto m = util::pick_mime(current_offer_->mimes, {mime_gnome_files, mime_uri_list})) {
-                open_receive(*m, plan.file_mime, plan.file_fd);
-              }
-            } else {
-              if (limits.text_max > 0) {
-                if (auto m = util::pick_mime(current_offer_->mimes, {mime_text_utf8, mime_utf8_string, mime_text_plain})) {
-                  open_receive(*m, plan.text_mime, plan.text_fd);
-                }
-              }
-              if (limits.image_max > 0) {
-                if (auto m = util::pick_mime(current_offer_->mimes, {mime_image_png})) {
-                  open_receive(*m, plan.png_mime, plan.png_fd);
-                }
-              }
+            const auto sel = select_read_mimes(current_offer_->mimes, limits);
+            if (sel.file_mime) {
+              open_receive(*sel.file_mime, plan.file_mime, plan.file_fd);
+            }
+            if (sel.text_mime) {
+              open_receive(*sel.text_mime, plan.text_mime, plan.text_fd);
+            }
+            if (sel.png_mime) {
+              open_receive(*sel.png_mime, plan.png_mime, plan.png_fd);
             }
             wl_display_flush(display_);
             plan_promise->set_value(std::move(plan));
@@ -269,7 +258,6 @@ namespace sds::clipboard::wl {
 
         if (plan.from_owned) {
           plan.close_fds();
-          util::apply_limits(plan.owned_item, limits);
           return plan.owned_item.empty() ? std::nullopt : std::optional {std::move(plan.owned_item)};
         }
 
@@ -1484,6 +1472,35 @@ namespace sds::clipboard::wl {
       }
     }
     return true;
+  }
+
+  read_selection_t select_read_mimes(const std::vector<std::string> &offered_mimes, const limits_t &limits) {
+    read_selection_t sel;
+    if (limits.file_offer) {
+      if (auto m = util::pick_mime(offered_mimes, {mime_gnome_files, mime_uri_list})) {
+        sel.file_mime = std::move(*m);
+        return sel;
+      }
+      if (limits.text_max == 0 && limits.image_max == 0) {
+        return sel;
+      }
+    }
+    if (limits.text_max > 0) {
+      sel.text_mime = util::pick_mime(offered_mimes, {mime_text_utf8, mime_utf8_string, mime_text_plain});
+    }
+    if (limits.image_max > 0) {
+      sel.png_mime = util::pick_mime(offered_mimes, {mime_image_png});
+    }
+    return sel;
+  }
+
+  item_t read_owned_item(const item_t &owned_item, const limits_t &limits) {
+    const bool files_only = limits.file_offer && limits.text_max == 0 && limits.image_max == 0;
+    item_t item = files_only ? item_t {} : owned_item;
+    // Never re-export a network file offer as a local copy or text.
+    item.file_offer.reset();
+    util::apply_limits(item, limits);
+    return item;
   }
 
   std::unique_ptr<backend_t> make_backend() {

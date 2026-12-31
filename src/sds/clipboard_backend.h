@@ -25,7 +25,7 @@ namespace sds::clipboard {
   struct limits_t {
     std::size_t text_max;  ///< maximum UTF-8 bytes
     std::size_t image_max;  ///< maximum PNG bytes
-    bool file_offer = false;  ///< Read only the native file-copy selection.
+    bool file_offer = false;  ///< Prefer native file-copy selection when offered; fall back to text/PNG when text_max > 0 or image_max > 0 (files-only poll sets text_max == 0 && image_max == 0).
   };
 
   struct item_t {
